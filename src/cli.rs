@@ -285,7 +285,7 @@ impl Call<'_> {
             "auth register" => self.register(&args)?,
             "auth login" => self.login(&args)?,
             "auth logout" => self.logout()?,
-            "auth rotate" => self.rotate()?,
+            "auth rotate" => self.rotate(args.flag("show_passcode"))?,
             "wait" => self.wait(&args)?,
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
@@ -348,18 +348,18 @@ impl Call<'_> {
         let created = client.control(&info, "init", &json!({ "username": username }))?;
         if created.get("token").is_none() {
             // An existing user became the administrator; their credentials are unchanged.
-            return Ok(json!({ "user": created["user"], "passcode": "(unchanged)", "profile": null, "next": null }));
+            return Ok(json!({ "user": created["user"], "passcode": null, "passcode_saved_in": null, "profile": null, "next": null }));
         }
-        Ok(self.keep(&client, created, "human", None, true))
+        Ok(self.keep(&client, created, "human", None, true, true))
     }
 
     // Identity
 
-    /// Save fresh credentials and describe them. The passcode is shown whatever happens,
-    /// because it can never be shown again.
-    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool) -> Value {
+    /// Save fresh credentials and describe them. What an agent prints stays in its
+    /// transcript, so its passcode is shown only on request or if this is the only copy.
+    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool, show: bool) -> Value {
         let name = created["user"]["username"].as_str().unwrap_or_default().to_string();
-        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "profile": null, "next": null });
+        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
         if !save {
             return out;
         }
@@ -369,8 +369,12 @@ impl Call<'_> {
             "created_at": created["user"]["created_at"], "directory": directory, "note": note,
         });
         match client.home.save_profile(&name, &profile) {
-            Ok(_) => {
+            Ok(path) => {
                 out["profile"] = json!(name);
+                out["passcode_saved_in"] = json!(path.to_string_lossy());
+                if !show {
+                    out["passcode"] = Value::Null;
+                }
                 if kind == "agent" {
                     out["next"] = next_step(&format!("--as {name}"), "");
                 }
@@ -384,7 +388,7 @@ impl Call<'_> {
         let client = self.client()?;
         let human = args.flag("human");
         let created = client.call("auth.register", None, &json!({ "username": args.str("username"), "human": human }))?;
-        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile")))
+        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile"), human || args.flag("show_passcode")))
     }
 
     fn login(&self, args: &Args) -> Res<Value> {
@@ -424,11 +428,11 @@ impl Call<'_> {
         Ok(session)
     }
 
-    fn rotate(&self) -> Res<Value> {
+    fn rotate(&self, show: bool) -> Res<Value> {
         let client = self.client()?;
         let identity = Identity::resolve(&client.home, self.profile)?;
         let created = client.call("auth.rotate", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
-        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "profile": null, "next": null });
+        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
         let saved = match &identity.source {
             Source::Profile(name) => {
                 let mut profile = client.home.load_profile(name).unwrap_or(json!({}));
@@ -437,7 +441,12 @@ impl Call<'_> {
                 }
                 out["profile"] = json!(name);
                 out["next"] = next_step(&format!("--as {name}"), "");
-                client.home.save_profile(name, &profile).map(drop)
+                client.home.save_profile(name, &profile).map(|path| {
+                    out["passcode_saved_in"] = json!(path.to_string_lossy());
+                    if !show && created["user"]["kind"] == "agent" {
+                        out["passcode"] = Value::Null;
+                    }
+                })
             }
             Source::File(path) => files::write_private(Path::new(path), created["token"].as_str().unwrap_or_default().as_bytes()).map_err(Error::from),
             Source::Token => Err(invalid("LALIA_SESSION is no longer valid")),
@@ -451,8 +460,8 @@ impl Call<'_> {
     // Delivery
 
     fn wait(&self, args: &Args) -> Res<Value> {
-        let mut feed = Feed::open(self, args)?;
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
+        let mut feed = Feed::open(self, args, deadline)?;
         let mut found = match args.opt_int("after") {
             Some(after) => {
                 feed.after = after;
@@ -461,7 +470,7 @@ impl Call<'_> {
             None => {
                 // Unread items first. After that anything new counts, even if another
                 // session of this identity marks it read before we see it.
-                let batch = feed.unread(0, None, 1)?;
+                let batch = feed.ask(json!({ "unread": true, "limit": 1 }), 0)?;
                 feed.after = batch["high_water"].as_i64().unwrap_or_default();
                 batch
             }
@@ -473,8 +482,13 @@ impl Call<'_> {
                 return Ok(notification);
             }
             let hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
-                Some(left) if left.is_zero() => return Err(Error::new("TIMEOUT", "Nothing arrived in time.").with("after", feed.after)),
-                Some(left) => left.as_secs_f64().ceil().min(25.0) as u64,
+                Some(left) if left.is_zero() => return Err(feed.timed_out()),
+                // The daemon counts whole seconds, so look once more after the last part.
+                Some(left) if left.as_secs() == 0 => {
+                    std::thread::sleep(left);
+                    0
+                }
+                Some(left) => left.as_secs().min(25),
                 None => 25,
             };
             found = feed.next(1, hold, true)?;
@@ -482,20 +496,22 @@ impl Call<'_> {
     }
 
     fn listen(&self, args: &Args) -> Res<()> {
-        let mut feed = Feed::open(self, args)?;
+        let mut feed = Feed::open(self, args, None)?;
         match args.opt_int("after") {
             Some(after) => feed.after = after,
             None => {
                 let mut high_water = None;
-                let mut last = 0;
+                let mut query = json!({ "unread": true, "limit": 100 });
                 while args.flag("include_unread") {
-                    let batch = feed.unread(last, high_water, 100)?;
-                    // Later pages stop where the live feed will begin.
-                    high_water = high_water.or(batch["high_water"].as_i64());
-                    match emit(&batch) {
-                        Some(id) => last = id,
-                        None => break,
+                    let batch = feed.ask(query.clone(), 0)?;
+                    let start = *high_water.get_or_insert(batch["high_water"].as_i64().unwrap_or_default());
+                    let Some(last) = emit(&batch) else { break };
+                    if query["unread"] == true {
+                        // Later pages show what was unread at this moment, even if another
+                        // session reads it meanwhile, and stop where the live feed begins.
+                        query = json!({ "unread_at": batch["now"], "limit": 100, "before": start + 1 });
                     }
+                    query["after"] = last.into();
                 }
                 feed.after = match high_water {
                     Some(id) => id,
@@ -527,46 +543,44 @@ struct Feed {
     types: Option<Value>,
     after: i64,
     connected: bool,
+    deadline: Option<Instant>,
 }
 
 impl Feed {
-    fn open(call: &Call, args: &Args) -> Res<Self> {
-        let client = call.client()?;
+    fn open(call: &Call, args: &Args, deadline: Option<Instant>) -> Res<Self> {
+        let mut client = call.client()?;
         let identity = Identity::resolve(&client.home, call.profile)?;
+        client.deadline = deadline;
         client.start()?;
-        Ok(Self { client, identity, types: args.0.get("type").cloned(), after: 0, connected: false })
+        Ok(Self { client, identity, types: args.0.get("type").cloned(), after: 0, connected: false, deadline })
     }
 
-    fn unread(&mut self, after: i64, up_to: Option<i64>, limit: i64) -> Res<Value> {
-        let mut query = json!({ "unread": true, "limit": limit, "before": up_to.map(|id| id + 1) });
-        if after > 0 {
-            query["after"] = after.into();
-        }
-        self.ask(query, 0)
+    fn timed_out(&self) -> Error {
+        Error::new("TIMEOUT", "Nothing arrived in time.").with("after", self.after)
     }
 
     fn next(&mut self, limit: i64, hold: u64, once: bool) -> Res<Value> {
         self.ask(json!({ "after": self.after, "limit": limit, "hold": hold, "once": once }), hold)
     }
 
-    /// Ask until there is an answer, reconnecting for as long as it takes. Each attempt
-    /// ends after `hold`, so a deadline in the caller is still kept while connected.
+    /// Ask until there is an answer, reconnecting for as long as it takes or until the
+    /// deadline. Even a deadline that is already due allows one short attempt.
     fn ask(&mut self, mut query: Value, hold: u64) -> Res<Value> {
         query["type"] = self.types.clone().unwrap_or(Value::Null);
         let mut pause = Duration::from_millis(100);
-        let give_up = Instant::now() + Duration::from_secs(hold);
         loop {
-            match self.client.call_running("inbox.next", Some(&self.identity.token), &query, Duration::from_secs(hold) + self.client.timeout) {
+            let patience = Duration::from_secs(hold) + self.client.timeout;
+            match self.client.call_running("inbox.next", Some(&self.identity.token), &query, patience) {
                 Ok(batch) => {
                     self.connected = true;
                     return Ok(batch);
                 }
                 Err(e) if e.code == "CONNECTION_FAILED" || (self.connected && matches!(e.code, "INTERNAL" | "STORAGE_FULL")) => {
-                    // Nothing can have been seen meanwhile, so the position stays put.
-                    if self.connected && hold > 0 && Instant::now() >= give_up {
-                        return Ok(json!({ "data": [] }));
+                    let left = self.deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+                    if left.is_zero() {
+                        return Err(self.timed_out());
                     }
-                    std::thread::sleep(pause);
+                    std::thread::sleep(pause.min(left));
                     pause = (pause * 2).min(Duration::from_secs(2));
                 }
                 Err(e) => return Err(self.identity.explain(e)),

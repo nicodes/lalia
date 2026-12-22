@@ -154,7 +154,7 @@ fn the_guide_and_schema_are_enough_to_start() {
 #[test]
 fn an_identity_can_be_found_again_but_is_never_assumed() {
     let w = World::new("profiles");
-    let passcode = w.ok(&["auth", "register", "hermes", "--note", "API work"])["passcode"].as_str().unwrap().to_string();
+    let passcode = w.ok(&["auth", "register", "hermes", "--note", "API work", "--show-passcode"])["passcode"].as_str().unwrap().to_string();
     let lost = w.run(&["inbox", "list"]);
     assert_eq!((lost.code, lost.err["error"]["code"].as_str()), (3, Some("AUTH_REQUIRED")));
     assert_eq!(lost.err["error"]["profiles"][0]["name"], "hermes");
@@ -454,4 +454,99 @@ fn one_administrator_is_made_on_purpose() {
     let path = w.0.join("copy.db");
     w.ok(&["--as", "nico", "admin", "backup", path.to_str().unwrap()]);
     assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+/// A daemon that vanishes or stalls must not take a deadline with it.
+#[test]
+fn wait_keeps_its_deadline_whatever_the_daemon_does() {
+    let w = World::new("deadline");
+    w.team(&["atlas"]);
+    for (stalls, seconds) in [(false, "1"), (true, "1"), (true, "2"), (false, "0")] {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        // Answers health checks, then either stalls on the first real request or goes away.
+        let fake = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in server.incoming().take(if stalls { 200 } else { 2 }) {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                let n = stream.read(&mut request).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                if request.starts_with(b"GET /health") {
+                    let body = r#"{"ok":true,"version":"0.1.0","instance":"fake"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+        let started = Instant::now();
+        let mut waiting = w.command(&["--as", "atlas", "wait", "--timeout", seconds]).env("LALIA_URL", &url).spawn().unwrap();
+        while waiting.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(8) {
+                let _ = waiting.kill();
+                panic!("wait --timeout {seconds} was still running after 8 seconds (stalls: {stalls})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (took, o) = (started.elapsed(), finish(waiting));
+        assert_eq!(o.code, 7, "{}", o.err);
+        let limit = Duration::from_secs(seconds.parse().unwrap());
+        assert!(took >= limit && took < limit + Duration::from_millis(1500), "{took:?} for {seconds}");
+        // Let the thread end.
+        let _ = TcpStream::connect(url.strip_prefix("http://").unwrap());
+        fake.join().unwrap();
+    }
+}
+
+/// Marking items read elsewhere does not take them out of a replay that has begun.
+#[test]
+fn a_replay_keeps_what_was_unread_when_it_began() {
+    let w = World::new("steady");
+    w.ok(&["auth", "register", "atlas", "--human"]);
+    w.ok(&["auth", "register", "hermes"]);
+    w.ok(&["--as", "atlas", "channel", "create", "general"]);
+    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T"]);
+    // More than a page, and more than a pipe holds, so the listener stalls in the first page.
+    let long = format!("@hermes {}", "x".repeat(2000));
+    for _ in 0..58 {
+        w.send("atlas", &long);
+        w.ok(&["--as", "atlas", "ticket", "comment", "1", &long]);
+    }
+    let mut listener = w.command(&["--as", "hermes", "listen", "--include-unread"]).spawn().unwrap();
+    let mut out = BufReader::new(listener.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(w.ok(&["--as", "hermes", "inbox", "read-all"])["marked"], 116);
+    let (tx, lines) = channel();
+    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
+    let listener = Listener { child: listener, lines };
+    assert_eq!(listener.take(115).last().unwrap()["id"], 116);
+}
+
+/// What an agent prints ends up in its transcript.
+#[test]
+fn an_agents_passcode_is_saved_but_not_shown() {
+    let w = World::new("quiet");
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(w.0.join("profiles/atlas.json")).unwrap()).unwrap()["passcode"].as_str().unwrap().to_string();
+    let quiet = w.ok(&["auth", "register", "atlas"]);
+    assert_eq!((&quiet["passcode"], &quiet["passcode_saved_in"]), (&Value::Null, &json!(w.0.join("profiles/atlas.json"))));
+    assert!(!quiet.to_string().contains(&saved()));
+    let rotated = w.ok(&["--as", "atlas", "auth", "rotate"]);
+    assert_eq!(rotated["passcode"], Value::Null);
+    assert_eq!(w.ok(&["--as", "atlas", "auth", "rotate", "--show-passcode"])["passcode"], json!(saved()));
+    // Shown when asked for, when it is the only copy, and to people, who sign in elsewhere.
+    for args in [&["auth", "register", "hermes", "--show-passcode"][..], &["auth", "register", "iris", "--no-profile"], &["auth", "register", "bob", "--human"], &["init", "nico"]] {
+        assert!(w.ok(args)["passcode"].is_string(), "{args:?}");
+    }
+    assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
+    // When the profile cannot be written, the passcode is the only copy.
+    std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let unsaved = w.ok(&["auth", "register", "zeus"]);
+    std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(unsaved["passcode"].is_string() && unsaved["warning"].is_string());
 }

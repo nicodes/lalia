@@ -33,6 +33,9 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
     if args.flag("unread") {
         filter.raw("n.read_at IS NULL");
     }
+    if let Some(time) = args.opt("unread_at") {
+        filter.and("(n.read_at IS NULL OR n.read_at >= ?)", time.to_string());
+    }
     if args.flag("read") {
         filter.raw("n.read_at IS NOT NULL");
     }
@@ -94,17 +97,17 @@ pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked, "up_to": up_to }))
 }
 
-/// The highest ID issued to anyone. Every later notification has a greater one.
+/// My newest notification. Every later one of mine has a greater ID.
 fn high_water(ctx: &Ctx) -> Res<i64> {
-    Ok(ctx.tx.query_row("SELECT coalesce(max(id), 0) FROM notifications", [], |r| r.get(0))?)
+    Ok(ctx.tx.query_row("SELECT coalesce(max(id), 0) FROM notifications WHERE user_id = ?1", [ctx.me.id], |r| r.get(0))?)
 }
 
 /// Whole notifications, oldest first, and the point up to which this answer is complete.
 pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let high_water = high_water(ctx)?;
-    if args.opt_int("after").is_none() && !args.flag("unread") {
-        return Ok(json!({ "data": [], "high_water": high_water }));
+    if args.opt_int("after").is_none() && !args.flag("unread") && args.opt("unread_at").is_none() {
+        return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now }));
     }
     let page = ctx.page(args, NOTIFICATION, "n.id", filter(ctx, args)?, false, |_, r| json_of(r, true))?;
-    Ok(json!({ "data": page["data"], "high_water": high_water }))
+    Ok(json!({ "data": page["data"], "high_water": high_water, "now": ctx.now }))
 }

@@ -112,7 +112,7 @@ export function SearchPage() {
       page = { data: [...page.data, ...next.data], next_cursor: next.next_cursor };
     }
     return page;
-  }, () => false);
+  }, (c) => c.type === "redacted");
   return (
     <ListPage title="Search" about="Messages, tickets and comments as they are now. Your inbox has its own search.">
       <form class="create" role="search" onSubmit={(e) => { e.preventDefault(); setPages(1); setParams({ q: String(new FormData(e.currentTarget).get("q")).trim() || undefined }); }}>

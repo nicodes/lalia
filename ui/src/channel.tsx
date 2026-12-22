@@ -26,15 +26,44 @@ export function ChannelPage() {
   const toEnd = () => queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight));
   const list = (args: object) => call<Page<Message>>("message.list", { channel: String(id()), limit: PAGE, full: true, ...args });
 
+  // Counts redactions, so that text fetched before one is never shown after it.
+  let redactions = 0;
+  const steady = async <T,>(fetch: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      const before = redactions;
+      const found = await fetch();
+      if (before === redactions) return found;
+    }
+  };
+
+  /** Fetch what is on screen again, quotes included, without moving anything. */
+  const reload = () => steady(async () => {
+    const [wanted, shown] = [id(), messages()];
+    if (!wanted || !shown?.length) return;
+    const fresh = new Map<number, Message>();
+    for (let before = shown.at(-1)!.id + 1; before > shown[0]!.id;) {
+      const page = await list({ before });
+      for (const m of page.data) fresh.set(m.id, m);
+      if (!page.next_cursor) break;
+      before = page.data.at(-1)!.id;
+    }
+    return { wanted, fresh };
+  }).then((found) => {
+    if (!found || found.wanted !== id()) return;
+    setMessages((all) => all?.map((m) => found.fresh.get(m.id) ?? m));
+    // Forms that were filled with the text go too.
+    for (const set of [setReplying, setEditing, setTicketing]) set((m) => (m && found.fresh.get(m.id)?.redacted_at ? undefined : m));
+  }).catch(() => {});
+
   /** The newest messages, or the ones around a message somebody linked to. */
   const load = async (around?: number) => {
     const wanted = id();
-    const page = await attempt(async () => {
+    const page = await attempt(() => steady(async () => {
       const before = await list(around ? { before: around + 1 } : {});
       if (!around) return { data: before.data.reverse(), earlier: !!before.next_cursor, more: false };
       const after = await list({ after: around, order: "asc" });
       return { data: [...before.data.reverse(), ...after.data], earlier: !!before.next_cursor, more: !!after.next_cursor };
-    });
+    }));
     if (!page || wanted !== id()) return;
     setMessages(page.data);
     setLater(page.more);
@@ -64,22 +93,29 @@ export function ChannelPage() {
   }));
 
   onChange(async (change) => {
+    if (change.type === "redacted") {
+      redactions++;
+      return reload();
+    }
     if (!id() || !messages()) return;
     if (change.type === "hello") {
       // Catch up after a lost connection without moving somebody who is reading back.
       if (!later() && atEnd()) await load().then(toEnd);
+      else await reload();
       return;
     }
     if (change.type !== "message" || change.channel_id !== id()) return;
     const known = messages()!.some((m) => m.id === change.id);
-    if (!known && (later() || change.id! < (messages()!.at(-1)?.id ?? 0))) return;
-    const message = await call<Message>("message.view", { id: change.id }).catch(() => undefined);
+    const out = !known && (later() || change.id! < (messages()!.at(-1)?.id ?? 0));
+    if (out && !messages()!.some((m) => m.reply_to?.id === change.id)) return;
+    const message = await steady(() => call<Message>("message.view", { id: change.id })).catch(() => undefined);
     if (!message || message.channel_id !== id()) return;
-    const follow = !known && (atEnd() || message.author === me().username);
+    const follow = !known && !out && (atEnd() || message.author === me().username);
     setMessages((all) => {
       const quoted = (m: Message) => m.reply_to?.id === message.id
         ? { ...m, reply_to: { ...m.reply_to, body: message.body.slice(0, 200), state: message.redacted_at ? "redacted" as const : message.deleted_at ? "deleted" as const : "available" as const } } : m;
       const rest = all!.filter((m) => m.id !== message.id).map(quoted);
+      if (out) return rest;
       const at = rest.findIndex((m) => m.id > message.id);
       return at < 0 ? [...rest, message] : rest.toSpliced(at, 0, message);
     });
@@ -88,7 +124,7 @@ export function ChannelPage() {
 
   const loadEarlier = () => attempt(async () => {
     const height = scroller.scrollHeight - scroller.scrollTop;
-    const page = await list({ before: messages()![0]!.id });
+    const page = await steady(() => list({ before: messages()![0]!.id }));
     setMessages((all) => [...page.data.reverse(), ...all!]);
     setEarlier(!!page.next_cursor);
     queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight - height));

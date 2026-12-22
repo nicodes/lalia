@@ -68,6 +68,14 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
             let _ = closing.wait_for(|c| *c).await;
         });
         tokio::spawn(signals(app.closing.clone()));
+        let store = app.store.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let store = store.clone();
+                let _ = tokio::task::spawn_blocking(move || store.finish_erasing()).await;
+            }
+        });
         // Announced only now that requests will be answered.
         files::write_private(&home.daemon(), info.to_string().as_bytes())?;
         eprintln!("lalia {} is running at {url}", crate::VERSION);
@@ -294,13 +302,15 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
                     event = receiver.recv() => event,
                     _ = closing.wait_for(|c| *c) => return None,
                 };
-                let body = match event {
+                // After falling behind, start again: the client reloads, and what we
+                // missed may include the end of this session.
+                let (body, missed) = match event {
                     Ok(Event { to, .. }) if to.is_some_and(|to| to != id) => continue,
-                    Ok(Event { body, .. }) => body,
-                    Err(broadcast::error::RecvError::Lagged(_)) => json!({ "type": "hello" }),
+                    Ok(Event { body, .. }) => (body, false),
+                    Err(broadcast::error::RecvError::Lagged(_)) => (json!({ "type": "hello" }), true),
                     Err(_) => return None,
                 };
-                if body["type"] == "people" {
+                if missed || body["type"] == "people" {
                     // Sessions may have changed; stop if ours has gone.
                     let (store, token) = (live.0.store.clone(), token.clone());
                     blocking(move || store.authenticate(token.as_deref())).await.ok()?;
@@ -354,4 +364,31 @@ async fn page(uri: Uri) -> Response {
     let mime = mime_guess::from_path(name).first_or_octet_stream();
     let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
     ([(header::CONTENT_TYPE, mime.as_ref()), (header::CACHE_CONTROL, cache)], file.data.into_owned()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    /// A slow reader can lag behind by more events than are kept, including the one that
+    /// says its session has ended.
+    #[tokio::test]
+    async fn a_lagging_event_stream_still_ends_with_its_session() {
+        let dir = std::env::temp_dir().join(format!("lalia-daemon-lag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir.join("lalia.db")).unwrap());
+        let token = store.register("atlas", false).unwrap().token;
+        let app = App { store: store.clone(), port: 1, control: "x".into(), closing: watch::channel(false).0 };
+        let headers = HeaderMap::from_iter([(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())]);
+        let mut stream = events(State(app), headers).await.unwrap().into_body().into_data_stream();
+        stream.next().await.unwrap().unwrap();
+        store.logout(&store.authenticate(Some(&token)).unwrap()).unwrap();
+        for _ in 0..2000 {
+            store.emit(json!({ "type": "message" }));
+        }
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("an answer");
+        assert!(next.is_none(), "{next:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

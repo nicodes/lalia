@@ -14,7 +14,7 @@ export function TicketPage() {
   const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), mine);
   const board = live(() => ticket.value()?.board_id, (id) => call<Board>("board.view", { board: String(id) }), (c) => c.type === "board");
   const [editing, setEditing] = createSignal(false);
-  createEffect(on(id, () => setEditing(false)));
+  createEffect(on([id, () => ticket.value()?.redacted_at], () => setEditing(false)));
 
   const t = () => ticket.value()!;
   const involved = () => [t().created_by, ...(t().assignee ? [t().assignee!] : [])];

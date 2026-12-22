@@ -46,6 +46,13 @@ fn open_session(store: &Store, tx: &Connection, user: i64) -> Res<(i64, String)>
     Ok((id, token))
 }
 
+fn no_administrator(db: &Connection) -> Res<()> {
+    match db.query_row("SELECT name FROM users WHERE is_admin", [], |r| r.get::<_, String>(0)).optional()? {
+        Some(admin) => Err(Error::new("CONFLICT", format!("This instance already has an administrator, @{admin}."))),
+        None => Ok(()),
+    }
+}
+
 /// End sessions and wake anything waiting on them. Returns how many ended.
 fn end_sessions(tx: &Connection, store: &Store, user: i64, only: Option<i64>) -> Res<usize> {
     let mut statement = tx.prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR id = ?3) RETURNING id")?;
@@ -66,11 +73,10 @@ impl Store {
 
     /// Create the first administrator, or promote an existing user to be it.
     pub fn bootstrap(&self, name: &str) -> Res<Result<Registration, Value>> {
+        let name = name.trim_start_matches('@');
         {
             let db = self.db();
-            if let Some(admin) = db.query_row("SELECT name FROM users WHERE is_admin", [], |r| r.get::<_, String>(0)).optional()? {
-                return Err(Error::new("CONFLICT", format!("This instance already has an administrator, @{admin}.")));
-            }
+            no_administrator(&db)?;
             let existing = db.query_row("SELECT id FROM users WHERE name = ?1", [name], |r| r.get::<_, i64>(0)).optional()?;
             if let Some(id) = existing {
                 db.execute("UPDATE users SET is_admin = 1 WHERE id = ?1", [id])?;
@@ -97,6 +103,10 @@ impl Store {
         let verifier = verifier(&passcode)?;
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if admin {
+            // Checked again here, because another one may have been made while hashing.
+            no_administrator(&tx)?;
+        }
         tx.execute(
             "INSERT INTO users (name, kind, is_admin, verifier, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![name, if human { "human" } else { "agent" }, admin, verifier, stamp(Utc::now())],
@@ -114,10 +124,18 @@ impl Store {
         let find = "SELECT id, verifier FROM users WHERE name = ?1";
         let found: Option<(i64, String)> = self.db().query_row(find, [name.trim_start_matches('@')], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         // Hash outside the lock; it is deliberately slow.
-        let (id, _) = found.filter(|(_, v)| verify(passcode.trim(), v)).ok_or_else(|| Error::new("INVALID_CREDENTIALS", "Unknown username or wrong passcode."))?;
+        let (id, verified) = found.filter(|(_, v)| verify(passcode.trim(), v)).ok_or_else(|| Error::new("INVALID_CREDENTIALS", "Unknown username or wrong passcode."))?;
+        self.finish_login(name, id, &verified)
+    }
+
+    fn finish_login(&self, name: &str, id: i64, verified: &str) -> Res<Registration> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let suspended: bool = tx.query_row("SELECT suspended_at IS NOT NULL FROM users WHERE id = ?1", [id], |r| r.get(0))?;
+        let (current, suspended): (String, bool) = tx.query_row("SELECT verifier, suspended_at IS NOT NULL FROM users WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // The passcode may have been replaced while it was being checked.
+        if current != verified {
+            return Err(Error::new("INVALID_CREDENTIALS", "Unknown username or wrong passcode."));
+        }
         if suspended {
             return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{name} is suspended.")));
         }
@@ -140,8 +158,14 @@ impl Store {
     pub fn rotate(&self, me: &Actor) -> Res<Registration> {
         let passcode = secret();
         let verifier = verifier(&passcode)?;
+        self.finish_rotation(me, passcode, &verifier)
+    }
+
+    fn finish_rotation(&self, me: &Actor, passcode: String, verifier: &str) -> Res<Registration> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The session may have ended while the new passcode was being hashed.
+        still_valid(&tx, me)?;
         tx.execute("UPDATE users SET verifier = ?1 WHERE id = ?2", params![verifier, me.id])?;
         end_sessions(&tx, self, me.id, None)?;
         let (session_id, token) = open_session(self, &tx, me.id)?;
@@ -231,4 +255,49 @@ pub fn revoke_sessions(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     end_sessions(ctx.tx, ctx.store, user, None)?;
     ctx.emit(sessions_changed());
     load(ctx.store, ctx.tx, user)
+}
+
+/// Hashing a passcode takes a while and happens outside the lock. These play out what may
+/// happen meanwhile.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(name: &str) -> (Store, Registration, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lalia-accounts-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("lalia.db")).unwrap();
+        let atlas = store.register("atlas", false).unwrap();
+        (store, atlas, dir)
+    }
+
+    fn stored(store: &Store) -> String {
+        store.db().query_row("SELECT verifier FROM users WHERE name = 'atlas'", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_login_checked_against_an_old_passcode_is_refused() {
+        let (store, atlas, dir) = store("login");
+        let me = store.authenticate(Some(&atlas.token)).unwrap();
+        let verified = stored(&store);
+        store.rotate(&me).unwrap();
+        let late = store.finish_login("atlas", me.id, &verified);
+        assert_eq!(late.err().map(|e| e.code), Some("INVALID_CREDENTIALS"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rotation_cannot_outlive_its_session() {
+        let (store, atlas, dir) = store("rotation");
+        let admin = store.bootstrap("nico").unwrap().ok().unwrap().token;
+        let me = store.authenticate(Some(&atlas.token)).unwrap();
+        for (op, code) in [("admin.user.revoke-sessions", "AUTH_REQUIRED"), ("admin.user.suspend", "ACCOUNT_SUSPENDED")] {
+            let before = stored(&store);
+            store.call(op, Some(&admin), json!({ "username": "atlas" })).unwrap();
+            let late = store.finish_rotation(&me, "new".into(), "new verifier");
+            assert_eq!(late.err().map(|e| e.code), Some(code));
+            assert_eq!(stored(&store), before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

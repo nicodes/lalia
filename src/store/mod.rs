@@ -9,6 +9,7 @@ mod search;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,8 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
 /// How long after its last request an identity still counts as active.
@@ -99,6 +101,8 @@ pub struct Store {
     pub events: broadcast::Sender<Event>,
     pub limits: Limits,
     pub instance: String,
+    /// Redacted text may still be in the write-ahead log.
+    erasing: AtomicBool,
 }
 
 /// What a handler works with: one open transaction on behalf of one identity.
@@ -174,7 +178,7 @@ fn handler(op: &str) -> Option<Handler> {
 impl Store {
     pub fn open(path: &Path) -> Res<Self> {
         let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(BUSY)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -185,14 +189,19 @@ impl Store {
             0 => {
                 tx.execute_batch(include_str!("schema.sql"))?;
                 tx.execute("INSERT INTO meta VALUES ('instance', ?1)", [&secret()[..8]])?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            // Same tables, but redaction used to leave copies behind.
+            1 => search::erase_leftovers(&tx)?,
             SCHEMA_VERSION => {}
             newer => return Err(internal(format!("This database has format {newer}, but this build of Lalia only knows {SCHEMA_VERSION}."))),
         }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
-        Ok(Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), instance })
+        let store = Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), instance, erasing: AtomicBool::new(true) };
+        // The last run may have ended between a redaction and its clean-up.
+        store.finish_erasing();
+        Ok(store)
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
@@ -235,7 +244,7 @@ impl Store {
             return Ok(with_notice(json!({ "dry_run": true, "preview": preview }), notice));
         }
 
-        let (result, replayed) = match &request.idempotency_key {
+        let (mut result, replayed) = match &request.idempotency_key {
             Some(key) => ctx.once(op, key, &request.args, run)?,
             None => (run(&mut ctx, &request.args)?, false),
         };
@@ -246,12 +255,16 @@ impl Store {
         let (events, scrub) = (std::mem::take(&mut ctx.events), ctx.scrub);
         drop(ctx);
         tx.commit()?;
-        if scrub {
-            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        }
         // Still holding the lock, so events leave in commit order.
         for event in events {
             let _ = self.events.send(event);
+        }
+        drop(db);
+        if scrub {
+            self.erasing.store(true, Relaxed);
+        }
+        if op == "admin.redact" {
+            result["erased_from_disk"] = self.finish_erasing().into();
         }
         Ok(with_notice(result, notice))
     }
@@ -346,17 +359,29 @@ fn authenticate(tx: &Connection, token: Option<&str>, time: DateTime<Utc>) -> Re
         )
         .optional()?;
     let (me, suspended, revoked, last_used) = row.ok_or_else(|| Error::new("AUTH_REQUIRED", "This session does not exist. Sign in again."))?;
+    usable(&me, suspended, revoked)?;
+    if last_used < stamp(time - TimeDelta::minutes(1)) {
+        tx.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![stamp(time), me.session])?;
+        tx.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(time), me.id])?;
+    }
+    Ok(me)
+}
+
+fn usable(me: &Actor, suspended: bool, revoked: bool) -> Res<()> {
     if suspended {
         return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{} is suspended.", me.name)));
     }
     if revoked {
         return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. Sign in again.", me.name)));
     }
-    if last_used < stamp(time - TimeDelta::minutes(1)) {
-        tx.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![stamp(time), me.session])?;
-        tx.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(time), me.id])?;
-    }
-    Ok(me)
+    Ok(())
+}
+
+/// Check somebody authenticated earlier once more, inside the transaction that relies on it.
+fn still_valid(tx: &Connection, me: &Actor) -> Res<()> {
+    let sql = "SELECT u.suspended_at IS NOT NULL, s.revoked_at IS NOT NULL FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1";
+    let (suspended, revoked) = tx.query_row(sql, [me.session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    usable(me, suspended, revoked)
 }
 
 /// The text shown in lists: at most `PREVIEW` characters unless `full`.
@@ -650,5 +675,23 @@ impl Store {
             return Err(e.into());
         }
         Ok(json!({ "path": path.to_string_lossy(), "bytes": std::fs::metadata(path)?.len() }))
+    }
+}
+
+impl Store {
+    /// Empty the write-ahead log, where text erased by a redaction lives on until then.
+    /// Another process reading the database can prevent it; the daemon then tries again
+    /// every few seconds, and every start does it first. Returns whether nothing is left.
+    pub fn finish_erasing(&self) -> bool {
+        if !self.erasing.load(Relaxed) {
+            return true;
+        }
+        let db = self.db();
+        let _ = db.busy_timeout(Duration::from_millis(250));
+        let blocked = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+        let _ = db.busy_timeout(BUSY);
+        let done = matches!(blocked, Ok(0));
+        self.erasing.store(!done, Relaxed);
+        done
     }
 }

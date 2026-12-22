@@ -87,7 +87,8 @@ CREATE TABLE comments (
 CREATE INDEX comments_ticket ON comments(ticket_id, id);
 CREATE INDEX comments_author ON comments(author_id, id);
 
--- `data` never holds free text from a ticket, so redaction has nothing to clean here.
+-- `data` holds names and IDs. The one free text, the reason for a forced release, is erased
+-- when the ticket is redacted.
 CREATE TABLE ticket_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ticket_id INTEGER NOT NULL REFERENCES tickets(id),

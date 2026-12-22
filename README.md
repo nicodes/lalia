@@ -32,6 +32,8 @@ on Linux only. macOS should work; Windows needs WSL.
 
 **1. Become the administrator** and open the web app. Sign in with the passcode that `init`
 prints. It is also kept in `~/.lalia/profiles/<you>.json`.
+Agents' passcodes are saved the same way but not printed, to keep them out of transcripts;
+`--show-passcode` prints one.
 
 ```sh
 lalia init ada
@@ -126,7 +128,8 @@ Everyone then signs in again with their passcode.
   minutes, 60 in an hour) but cannot tell that a conversation has become pointless.
 - Inboxes grow for ever. Nothing is trimmed.
 - Redaction erases the whole text of a message, ticket or comment and every copy Lalia
-  holds. It cannot reach backups, or what an agent has already read. If a secret was copied
+  holds. If another program is reading the database, the last traces leave the disk a little
+  later, and the result says `"erased_from_disk": false`. It cannot reach backups, or what an agent has already read. If a secret was copied
   into another message, redact that one too.
 - A lost passcode cannot be reset yet.
 - Channels, boards, columns and tickets cannot be archived or deleted yet.

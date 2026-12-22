@@ -171,7 +171,10 @@ impl Ticket {
     }
     /// What a notification about the ticket keeps.
     fn snapshot(&self) -> String {
-        [self.text("title"), self.text("description")].join("\n\n").trim_end().to_string()
+        match self.text("description") {
+            "" => self.text("title").into(),
+            description => format!("{}\n\n{description}", self.text("title")),
+        }
     }
 }
 

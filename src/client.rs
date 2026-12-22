@@ -15,11 +15,16 @@ pub struct Client {
     fixed_url: Option<String>,
     agent: ureq::Agent,
     pub timeout: Duration,
+    /// When whoever is asking wants an answer, whatever it is.
+    pub deadline: Option<Instant>,
 }
 
 fn failed(message: impl Into<String>) -> Error {
     Error::new("CONNECTION_FAILED", message)
 }
+
+/// Even a deadline that is already due allows one attempt this long.
+const LAST_TRY: Duration = Duration::from_millis(400);
 
 impl Client {
     pub fn new(home: Home, timeout: Duration) -> Res<Self> {
@@ -29,7 +34,7 @@ impl Client {
             return Err(invalid("LALIA_URL must be a loopback address such as http://127.0.0.1:7420."));
         }
         let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).max_redirects(0).build();
-        Ok(Self { home, fixed_url, agent: config.into(), timeout })
+        Ok(Self { home, fixed_url, agent: config.into(), timeout, deadline: None })
     }
 
     /// Whether to drive the daemon's life cycle, or just use the address we were given.
@@ -50,14 +55,20 @@ impl Client {
         (health["instance"] == info["instance"]).then_some(info)
     }
 
+    /// `usual`, or what is left before the deadline but at least `least`.
+    fn within(&self, usual: Duration, least: Duration) -> Duration {
+        self.deadline.map_or(usual, |d| d.saturating_duration_since(Instant::now()).max(least).min(usual))
+    }
+
     fn health(&self, url: &str) -> Option<Value> {
-        let request = self.agent.get(format!("{url}/health")).config().timeout_global(Some(Duration::from_secs(2))).build();
+        let request = self.agent.get(format!("{url}/health")).config().timeout_global(Some(self.within(Duration::from_secs(2), LAST_TRY))).build();
         request.call().ok()?.body_mut().read_to_vec().ok().and_then(|b| serde_json::from_slice(&b).ok())
     }
 
     /// Return the daemon's details, starting it if necessary. Several callers may race
     /// here: each may launch a daemon, only one gets the lock, and all of them find it.
     pub fn start(&self) -> Res<Value> {
+        let deadline = Instant::now() + self.within(Duration::from_secs(15), Duration::from_secs(1));
         if let Some(info) = self.running() {
             return Ok(info);
         }
@@ -66,13 +77,15 @@ impl Client {
         }
         self.home.create()?;
         let mut child = self.launch()?;
-        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             std::thread::sleep(Duration::from_millis(25));
             if let Some(info) = self.running() {
                 return Ok(info);
             }
             if Instant::now() > deadline {
+                if self.deadline.is_some() {
+                    return Err(Error::new("TIMEOUT", "The daemon was still starting."));
+                }
                 break;
             }
             match child.try_wait()?.map(|s| s.code()) {
@@ -131,6 +144,7 @@ impl Client {
     /// bring back a daemon somebody stopped.
     pub fn call_running(&self, op: &str, token: Option<&str>, args: &Value, timeout: Duration) -> Res<Value> {
         let info = self.running().ok_or_else(|| failed("The daemon is not running."))?;
+        let timeout = self.within(timeout, LAST_TRY);
         self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, timeout)
     }
 

@@ -140,6 +140,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let id = |help| pos("id", Id, help);
     let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, comment");
     let from = || opt("from", Line(33), "Only from this username");
+    let show_passcode = || opt("show_passcode", Flag, "Print the passcode even though the profile keeps it; otherwise an agent's is only saved");
     let sources = &["message", "ticket", "comment"];
     vec![
         // Instance and discovery
@@ -166,6 +167,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("human", Flag, "Mark this account as a person rather than an agent"),
             opt("note", Line(200), "Saved in the profile to help you recognise it later"),
             opt("no_profile", Flag, "Do not save a profile; only print the passcode"),
+            show_passcode(),
         ], "registration", "Create an identity, save it as a local profile and sign in"),
         cmd("auth login", Anyone, Local, vec![
             pos("username", Line(33), "The account to sign in to"),
@@ -173,7 +175,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("session_file", Line(4096), "Write the session here instead of to the profile"),
         ], "login", "Start a new session"),
         cmd("auth logout", User, Local, vec![], "session", "End the current session"),
-        cmd("auth rotate", User, Local, vec![], "registration", "Replace the passcode and end every session of this identity"),
+        cmd("auth rotate", User, Local, vec![show_passcode()], "registration", "Replace the passcode and end every session of this identity"),
         cmd("auth whoami", User, Read, vec![], "whoami", "Show the current identity"),
         cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
         cmd("auth revoke", User, Credential, vec![id("Session ID")], "session", "End one of your sessions"),
@@ -234,6 +236,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("inbox read-all", User, Write, vec![opt("up_to", Id, "Only this ID and lower (default: everything there now)")], "marked", "Mark many as read; later arrivals stay unread"),
         cmd("inbox next", User, Read, vec![
             opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""),
+            // Unread at that moment, whatever happened to it since.
+            opt("unread_at", Time, ""),
         ], "batch", "Long poll behind `listen` and `wait`").hide(),
         cmd("listen", User, Local, vec![
             opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),
@@ -250,7 +254,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user unsuspend", Admin, Credential, vec![name("username", "Who")], "user", "Allow a suspended account back"),
         cmd("admin user revoke-sessions", Admin, Credential, vec![name("username", "Who")], "user", "End all of a user's sessions"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
-            "Erase a record's text, every inbox copy of it and its search entries; the record stays"),
+            "Erase a record's text and every copy of it; the record stays. `erased_from_disk` is false while another program reading the database holds up the last step, which then follows by itself"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous holder and in the history")], "ticket & delivery", "Take a stuck ticket away from its holder"),
         cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
     ]
@@ -282,15 +286,15 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment]"), ("from", "string"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?")]),
-    ("batch", &[("data", "[notification]"), ("high_water", "integer")]),
+    ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time")]),
     ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"),
         ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time")]),
-    ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer")]),
+    ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("user", "user"), ("passcode", "string"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
     ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next")]),
     ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),

@@ -235,7 +235,7 @@ fn one_competing_claim_wins() {
 
     let other = &users[(winner + 1) % 8];
     assert_eq!(other.err("ticket.release", json!({ "id": 1 })).code, "FORBIDDEN");
-    assert_eq!(other.err("ticket.assign", json!({ "id": 1, "username": "agent0" })).code, "TICKET_ALREADY_CLAIMED");
+    assert_eq!(other.err("ticket.assign", json!({ "id": 1, "username": format!("agent{}", (winner + 1) % 8) })).code, "TICKET_ALREADY_CLAIMED");
     assert_eq!(users[winner].ok("ticket.release", json!({ "id": 1 }))["assignee"], Value::Null);
 }
 
@@ -336,11 +336,163 @@ fn redaction_reaches_every_copy() {
     assert_eq!(replay["body"], "[redacted by an administrator]");
     assert_eq!(atlas.err("message.update", json!({ "id": 1, "body": "back" })).code, "CONFLICT");
     // Nor is it left in free pages, the search index or the write-ahead log.
-    for file in std::fs::read_dir(&*w.dir).unwrap() {
-        let bytes = std::fs::read(file.unwrap().path()).unwrap();
-        let tail = &SECRET.as_bytes()[4..];
-        assert!(!bytes.windows(tail.len()).any(|b| b == tail), "the secret is still on disk");
+    assert!(!on_disk(&w.dir, SECRET));
+}
+
+/// Whether any file still holds `secret`. The search index stems words and shares prefixes
+/// between them, so only the middle is looked for.
+fn on_disk(dir: &std::path::Path, secret: &str) -> bool {
+    let part = &secret.as_bytes()[5..secret.len() - 3];
+    let files = std::fs::read_dir(dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap());
+    files.into_iter().any(|bytes| bytes.windows(part.len()).any(|b| b == part))
+}
+
+/// Results kept for retries, and the history, hold copies too.
+#[test]
+fn redaction_reaches_stored_results_and_history() {
+    const SECRET: &str = "sk9zqxsecretvalue";
+    let w = World::new("redact-copies");
+    let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    // The secret itself looks like a mention, so it is reported as unresolved.
+    let text = format!("@hermes @{SECRET}");
+    atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "k" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "description": text, "idempotency_key": "k" }));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": text, "idempotency_key": "k" }));
+    for id in 1..=3 {
+        hermes.ok("inbox.read", json!({ "id": id, "idempotency_key": format!("r{id}") }));
+        hermes.ok("inbox.unread", json!({ "id": id, "idempotency_key": format!("u{id}") }));
     }
+    hermes.ok("ticket.claim", json!({ "id": 1, "idempotency_key": "claim" }));
+    admin.ok("admin.release", json!({ "id": 1, "reason": format!("leaked {SECRET}"), "idempotency_key": "k" }));
+    for kind in ["message", "ticket", "comment"] {
+        admin.ok("admin.redact", json!({ "kind": kind, "id": 1 }));
+    }
+    let left: Vec<String> = {
+        let db = w.store.db();
+        let mut s = db.prepare("SELECT op FROM idempotency WHERE instr(result, ?1) UNION ALL SELECT 'history: ' || type FROM ticket_events WHERE instr(data, ?1)").unwrap();
+        s.query_map([SECRET], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, Vec::<String>::new());
+    let history = admin.ok("ticket.history", json!({ "id": 1 }));
+    assert!(history["data"].as_array().unwrap().iter().any(|e| e["type"] == "force_released" && e["data"]["from"] == "hermes"), "the event stays");
+    assert!(!on_disk(&w.dir, SECRET));
+}
+
+/// Databases made before version 2 may hold copies that redaction missed.
+#[test]
+fn upgrading_erases_what_redaction_used_to_miss() {
+    const SECRET: &str = "sk9zqxsecretvalue";
+    let w = World::new("upgrade");
+    let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.send(&format!("@hermes {SECRET}"));
+    atlas.send("@hermes keep this");
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "hermes" }));
+    for id in 1..=2 {
+        hermes.ok("inbox.read", json!({ "id": id, "idempotency_key": format!("r{id}") }));
+    }
+    admin.ok("admin.release", json!({ "id": 1, "reason": SECRET }));
+    let columns = "(SELECT group_concat(quote(result)) FROM idempotency), (SELECT group_concat(id || quote(data)) FROM ticket_events WHERE type = 'force_released')";
+    let read = |db: &rusqlite::Connection| db.query_row(&format!("SELECT {columns}"), [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+    let before = read(&w.store.db());
+    admin.ok("admin.redact", json!({ "kind": "message", "id": 1 }));
+    admin.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
+    {
+        // Put back what version 1 would have left.
+        let db = w.store.db();
+        db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
+        db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        assert_eq!(read(&db).1, before.1);
+        assert!(read(&db).0.contains(SECRET));
+    }
+    let w = w.reopen();
+    let after = read(&w.store.db());
+    assert!(!after.0.contains(SECRET) && !after.1.contains(SECRET), "{after:?}");
+    assert!(after.0.contains("keep this"));
+    assert!(!on_disk(&w.dir, SECRET));
+    let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 2);
+}
+
+/// Another process reading the database keeps old pages alive in the write-ahead log.
+#[test]
+fn redaction_says_when_old_pages_remain() {
+    const SECRET: &str = "sk9zqxsecretvalue";
+    let w = World::new("redact-busy");
+    let (admin, atlas) = (w.admin("nico"), w.agent("atlas"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.send(SECRET);
+    let reader = rusqlite::Connection::open(w.dir.join("lalia.db")).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
+    let _: i64 = reader.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+
+    let blocked = admin.ok("admin.redact", json!({ "kind": "message", "id": 1, "idempotency_key": "k" }));
+    assert_eq!(blocked["erased_from_disk"], false);
+    assert!(on_disk(&w.dir, SECRET), "the test must really block the clean-up");
+    // A crash here loses nothing: the next start finishes the job.
+    let copy = Dir(std::env::temp_dir().join(format!("lalia-store-crashed-{}", std::process::id())));
+    std::fs::create_dir_all(&*copy).unwrap();
+    for file in ["lalia.db", "lalia.db-wal"] {
+        std::fs::copy(w.dir.join(file), copy.join(file)).unwrap();
+    }
+    assert!(on_disk(&copy, SECRET));
+    let restarted = World::at(copy);
+    assert!(!on_disk(&restarted.dir, SECRET));
+
+    // So does the running daemon, once the reader has gone.
+    assert!(!w.store.finish_erasing());
+    drop(reader);
+    assert!(w.store.finish_erasing());
+    assert!(!on_disk(&w.dir, SECRET));
+    assert_eq!(admin.ok("admin.redact", json!({ "kind": "message", "id": 1, "idempotency_key": "k" }))["erased_from_disk"], true);
+}
+
+#[test]
+fn only_one_administrator_can_be_made() {
+    for round in 0..5 {
+        let w = World::new(&format!("admins{round}"));
+        let barrier = Barrier::new(4);
+        std::thread::scope(|s| {
+            for name in ["ada", "bob", "cyd", "dee"] {
+                let (b, w) = (&barrier, &w);
+                s.spawn(move || { b.wait(); drop(w.store.bootstrap(name)) });
+            }
+        });
+        assert_eq!(w.count("users WHERE is_admin"), 1);
+        assert_eq!(w.count("users"), 1, "a refused administrator must not become a user either");
+    }
+}
+
+/// How much others are being notified is nobody else's business.
+#[test]
+fn positions_do_not_reveal_other_inboxes() {
+    let w = World::new("positions");
+    let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.send("@iris one");
+    for _ in 0..5 {
+        atlas.send("@hermes hi");
+    }
+    assert_eq!(iris.ok("inbox.next", json!({}))["high_water"], 1);
+    assert_eq!(iris.ok("inbox.read-all", json!({}))["up_to"], 1);
+    assert_eq!(atlas.ok("inbox.next", json!({}))["high_water"], 0);
+    assert_eq!(hermes.ok("inbox.next", json!({ "after": 1 }))["data"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn ticket_snapshots_are_exact() {
+    let w = World::new("exact");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let text = "a list:\n\n- one  \n\n";
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "description": text, "assign": "hermes" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Bare", "assign": "hermes" }));
+    let inbox = hermes.inbox();
+    assert_eq!((inbox[0]["content"].as_str(), inbox[1]["content"].as_str()), (Some(format!("T\n\n{text}").as_str()), Some("Bare")));
 }
 
 /// Sessions and inboxes belong to one identity. A03 at the store.
