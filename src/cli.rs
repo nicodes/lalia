@@ -112,6 +112,9 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
             .arg(option("idempotency-key", "Makes retrying this exact command safe for 24 hours").value_name("key"))
             .arg(option("dry-run", "Check and preview without changing anything").action(ArgAction::SetTrue));
     }
+    if write_preview(c).is_some() {
+        command = command.arg(option("full", "Return the full text of the changed record").action(ArgAction::SetTrue));
+    }
     if !matches!(c.returns, "none" | "markdown" | "schema") && !c.returns.starts_with("stream") {
         command = command
             .arg(option("fields", "Return only these comma-separated fields").value_name("csv"))
@@ -148,11 +151,47 @@ fn run(root: &ArgMatches) -> Res<()> {
     registry::validate(command, input.clone())?;
     let client = call.client()?;
     let identity = Identity::resolve(&client.home, call.profile)?;
-    let mut result = client.call(&command.op(), Some(&identity.token), &call.absolute(input)?).map_err(|e| identity.explain(e))?;
+    let input = call.absolute(input)?;
+    let op = command.op();
+    let request = |args: &Value| client.call(&op, Some(&identity.token), args);
+    let mut result = if command.path == "ticket comments" && input["order"].is_null() {
+        let mut descending = input.clone();
+        descending["order"] = "desc".into();
+        match request(&descending) {
+            // A cursor issued before the CLI default changed may belong to the
+            // original ascending query. Let the daemon validate it against that query.
+            Err(e) if input["cursor"].is_string() && e.code == "INVALID_INPUT" && e.extra.get("argument").is_some_and(|a| a == "cursor") => request(&input),
+            result => result,
+        }
+    } else {
+        request(&input)
+    }.map_err(|e| identity.explain(e))?;
     if command.op() == "auth.revoke" && result["current"] == true {
         identity.forget(&client.home)?;
     }
+    call.preview_text(&mut result, input["full"] == true);
     call.print(&mut result)
+}
+
+fn write_preview(command: &Command) -> Option<&'static str> {
+    if command.effect != Effect::Write {
+        return None;
+    }
+    match command.returns.split(" & ").next()? {
+        "message" | "comment" => Some("body"),
+        "ticket" => Some("description"),
+        _ => None,
+    }
+}
+
+fn shorten(record: &mut Value, field: &str) {
+    if let Some(text) = record[field].as_str() {
+        let (preview, truncated) = crate::store::preview(text, false);
+        if truncated {
+            record[field] = preview.into();
+            record["truncated"] = true.into();
+        }
+    }
 }
 
 impl Call<'_> {
@@ -232,6 +271,18 @@ impl Call<'_> {
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
             Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
             None => Ok(()),
+        }
+    }
+
+    fn preview_text(&self, result: &mut Value, full: bool) {
+        if self.command.path == "ticket comments" && !full {
+            result["data"].as_array_mut().into_iter().flatten().for_each(|comment| shorten(comment, "body"));
+        }
+        if let Some(field) = write_preview(self.command)
+            && !self.matches.get_flag("full")
+        {
+            let record = if result["dry_run"] == true { &mut result["preview"] } else { result };
+            shorten(record, field);
         }
     }
 

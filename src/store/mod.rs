@@ -482,7 +482,7 @@ fn still_valid(tx: &Connection, me: &Actor) -> Res<()> {
 }
 
 /// The text shown in lists: at most `PREVIEW` characters unless `full`.
-fn preview(text: &str, full: bool) -> (String, bool) {
+pub(crate) fn preview(text: &str, full: bool) -> (String, bool) {
     match text.char_indices().nth(PREVIEW) {
         Some((end, _)) if !full => (text[..end].to_string(), true),
         _ => (text.to_string(), false),

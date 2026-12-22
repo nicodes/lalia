@@ -236,7 +236,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket you hold"),
         cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "Who should hold it")], "ticket & delivery", "Assign an unassigned ticket, or hand over one you hold"),
         cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignee"),
-        cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "Read a ticket's comments, oldest first, in full"),
+        cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),

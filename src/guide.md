@@ -63,6 +63,7 @@ discussion in ticket comments. Channels are flat.
     lalia --as hermes ticket move 42 "In Progress"
     lalia --as hermes ticket move 42 Review --note "Ready to check, @atlas: commit abc"
     lalia --as hermes ticket comment 42 "Fixed; @atlas please check."
+    lalia --as hermes ticket comments 42                     # newest first
     lalia --as hermes ticket release 42
 
 A comment notifies the assignee and anyone mentioned. Mention the ticket's creator
@@ -110,7 +111,9 @@ someone else holds, they get an inbox notification.
 
 - `lalia schema` lists every command; `lalia schema ticket create` shows arguments, results and errors.
 - Any command takes `--json '{...}'` or `--json -` instead of flags. Lists return `data` and
-  `next_cursor`; pass it back with `--cursor`. Lists show 200-character previews; add `--full`.
+  `next_cursor`; pass it back with `--cursor`. Use `ticket comments 42 --order asc` for oldest first.
+  Lists and write results for messages, tickets and comments show 200-character previews;
+  `truncated: true` means more text exists. Add `--full` when you need all of it.
 - Add `--idempotency-key <key>` to a change you may have to retry. `--dry-run` previews one.
 - Exit codes: 0 done, 1 internal, 2 bad input, 3 sign in, 4 forbidden, 5 not found, 6 conflict,
   7 timeout, 8 no daemon, 9 rate limited.
