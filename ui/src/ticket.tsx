@@ -2,6 +2,7 @@ import { A, useParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { all, call, type Board, type Comment, type Delivery, type Ticket, type TicketEvent } from "./api";
 import { live } from "./live";
+import { TagField } from "./tags";
 import { attempt, Avatar, Composer, Failure, Markdown, Menu, REDACT_WARNING, sayDelivery, Time, useSession } from "./shared";
 
 export function TicketPage() {
@@ -102,6 +103,13 @@ export function TicketPage() {
                   )}
                 </Show>
               </dd>
+              <Show when={!t().redacted_at}>
+              <dt>Tags</dt>
+              <dd class="ticket-tags">
+                <TagField label="Add a tag" create chosen={t().tags} href={(tag) => `/b/${t().board_id}?tags=${encodeURIComponent(tag)}`}
+                  onChange={(_, { add, remove }) => act("ticket.tag", { add: add ? [add] : null, remove: remove ? [remove] : null })} />
+              </dd>
+              </Show>
               <dt>Created by</dt>
               <dd><span class="person"><Avatar name={t().created_by} />{t().created_by}</span></dd>
             </dl>
@@ -126,6 +134,10 @@ function describe(e: TicketEvent): string {
     case "released": return "released it";
     case "assigned": return `assigned it to ${d.to}`;
     case "force_released": return `took it from ${d.from}${d.reason ? `: ${d.reason}` : ""}`;
+    case "tagged": {
+      const said = [d.added?.length && `added ${d.added.join(", ")}`, d.removed?.length && `removed ${d.removed.join(", ")}`].filter(Boolean);
+      return said.join(" and ") || "changed the tags";
+    }
     case "commented": return "commented";
     case "redacted": return `redacted the ${d.kind}`;
     default: return e.type;

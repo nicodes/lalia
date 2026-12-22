@@ -80,6 +80,7 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .item.here { background: rgb(255 255 255 / 0.15); color: #fff; }
 .item.fresh { color: #fff; font-weight: 650; }
 .item.quiet { font-size: 0.85rem; color: #8e98ad; }
+.item.quiet.here { color: #fff; }
 .item .count, .item .new { margin-left: auto; }
 .mark { color: var(--soft); font-weight: 400; }
 .side .mark { color: #7d879c; }
@@ -217,6 +218,32 @@ button.quote:hover { border-color: var(--link); }
 .add-column { flex: none; align-self: start; border-style: dashed; background: none; color: var(--soft); }
 .keys { padding: 0 1.4rem 0.7rem; background: var(--ground); color: var(--soft); font-size: 0.8rem; }
 
+/* Tags */
+.tag { display: inline-flex; align-items: center; max-width: 100%; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 4px; background: var(--wash); color: var(--ink); font-size: 0.8rem; font-weight: 500; line-height: 1.45rem; white-space: normal; overflow-wrap: anywhere; }
+button.tag[aria-pressed="true"] { border-color: var(--link); color: var(--link); }
+.tag small { margin-left: 0.4rem; }
+.tag a:hover { text-decoration: underline; }
+.tag button { margin-right: -0.4rem; padding: 0 0.4rem; border: 0; background: none; color: var(--soft); font-size: 0.7rem; }
+.tag button:hover { color: var(--ink); }
+.tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.card .tags { margin-top: 0.45rem; }
+.card .tag { position: relative; }
+.tag-field { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; min-width: 0; padding: 0.3rem 0.4rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); cursor: text; }
+.tag-field:focus-within { outline: 2px solid var(--link); outline-offset: 2px; }
+.tag-field input { flex: 1 1 7rem; min-width: 0; padding: 0.05rem 0.25rem; border: 0; outline: none; background: none; }
+.tag-field .suggestions { color: var(--ink); font-size: 0.92rem; top: calc(100% + 0.3rem); bottom: auto; left: 0; min-width: min(16rem, 100%); max-width: calc(100vw - 2rem); width: max-content; }
+.field { display: grid; gap: 0.25rem; width: 100%; font-size: 0.95rem; }
+.field > span:first-child { font-size: 0.85rem; font-weight: 600; }
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1rem; padding: 0.7rem 1.4rem 0; background: var(--ground); color: var(--soft); font-size: 0.88rem; }
+.filter-bar .tag-field { flex: 0 1 22rem; }
+.filter-bar > a { color: var(--link); font-weight: 550; }
+.create .tag-field { flex: 1 1 14rem; max-width: 28rem; }
+.tags-in-use { margin-bottom: 1.4rem; }
+.tags-in-use h2 { margin-bottom: 0.5rem; }
+.rows.tickets li > a { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 13rem); }
+.tickets .number { color: var(--soft); font-weight: 400; }
+.tickets small { text-align: right; }
+
 /* Ticket */
 .back { color: var(--link); font-weight: 550; }
 .ticket { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 2.4rem; align-content: start; padding-top: 1.4rem; }
@@ -228,6 +255,7 @@ button.quote:hover { border-color: var(--link); }
 .facts dl { display: grid; gap: 0.25rem; margin-bottom: 1.6rem; }
 .facts dt { font-size: 0.82rem; color: var(--soft); }
 .facts dd { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 0.75rem; }
+.ticket-tags .tag-field { width: 100%; }
 .column-about { flex-basis: 100%; }
 .history { margin-top: 0.4rem; font-size: 0.87rem; color: var(--soft); }
 .history li { padding: 0.28rem 0; overflow-wrap: anywhere; }
@@ -303,10 +331,13 @@ legend { padding: 0; font-size: 0.85rem; font-weight: 600; }
   .tabs a.here { color: #fff; border-color: #ff7355; }
   .tabs .count, .tabs .new { margin-left: 0.3rem; }
   .bar { padding-inline: 1rem; gap: 0.6rem; }
-  .bar button { padding-inline: 0.55rem; font-size: 0.9rem; }
+  .bar :is(button, .button) { padding-inline: 0.55rem; font-size: 0.9rem; }
   .bar:has(.switch, .primary) p { display: none; }
   .bar:has(.primary) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-  .scroll, .composer, .board { padding-inline: 1rem; }
+  .scroll, .composer, .board, .filter-bar { padding-inline: 1rem; }
+  .tickets small { text-align: left; }
+  .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }
+  .ticket-tags .tag-field { flex: 1; }
   .actions { position: static; align-self: start; opacity: 1; background: none; box-shadow: none; }
   .actions > button { display: none; }
   .narrow { display: block; }

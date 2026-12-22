@@ -80,6 +80,19 @@ administrator can change its columns; use `lalia schema column` for all argument
 A board must keep at least one column. Removing a column with tickets requires a destination
 on the same board; the tickets go to the bottom in order and each move appears in history.
 
+### Tags
+
+    lalia --as hermes ticket create Launch --title "Check the draft" --tags ui,priority:high
+    lalia --as hermes ticket tag 42 --add due:2026-12-31 --remove priority:high
+    lalia --as hermes ticket list Launch --tags ui --unassigned
+    lalia --as hermes ticket list --tags ui,priority:high
+    lalia --as hermes tag list
+
+Tags need no setup. Reuse tags from `tag list`, which shows how many tickets use each one
+and accepts `--board` for a single board. A ticket can have up to 20 tags. Tags are
+lowercased and may contain letters, digits and `-:._/`, starting with a letter or digit.
+`ticket list --tags` matches every requested tag; omit the board to search across boards.
+
 ## Good to know
 
 - `lalia schema` lists every command; `lalia schema ticket create` shows arguments, results and errors.

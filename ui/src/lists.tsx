@@ -1,7 +1,8 @@
 import { A, useLocation, useNavigate, useSearchParams } from "@solidjs/router";
-import { createSignal, For, Show, type JSX } from "solid-js";
-import { all, call, signOut, type Board, type Channel, type Hit, type Page } from "./api";
+import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
+import { all, call, signOut, type Board, type Channel, type Hit, type Page, type Ticket } from "./api";
 import { live } from "./live";
+import { allTags, TagField, useTagFilter } from "./tags";
 import { attempt, Avatar, byPresence, Dialog, Empty, Failure, Time, useSession } from "./shared";
 
 /** A one-line form for naming something new. */
@@ -51,7 +52,7 @@ export function BoardsPage() {
   const [creating, setCreating] = createSignal(false);
   const boards = live(() => 1, () => all<Board>("board.list"), (c) => c.type === "board" || c.type === "ticket");
   return (
-    <ListPage title="Boards" about="Tickets that anyone can pick up." action={<button class="primary" onClick={() => setCreating(true)}>New board</button>}>
+    <ListPage title="Boards" about="Tickets that anyone can pick up." action={<><A class="button" href="/tickets">Find tickets</A><button class="primary" onClick={() => setCreating(true)}>New board</button></>}>
       <Show when={creating()}><NewBoard onClose={() => setCreating(false)} onCreated={(b) => navigate(`/b/${b.id}`)} /></Show>
       <Show when={!boards.error()} fallback={<Failure error={boards.error()!} what="list" retry={boards.refresh} />}>
         <ul class="rows">
@@ -144,16 +145,75 @@ export function PeoplePage() {
   );
 }
 
+/** The first pages of a list that can be long. */
+async function some<T>(pages: number, op: string, args: object): Promise<Page<T>> {
+  let page: Page<T> = { data: [], next_cursor: null };
+  for (let i = 0; i < pages && (i === 0 || page.next_cursor); i++) {
+    const next = await call<Page<T>>(op, { ...args, limit: 50, cursor: page.next_cursor });
+    page = { data: [...page.data, ...next.data], next_cursor: next.next_cursor };
+  }
+  return page;
+}
+
+/** Tickets on every board, narrowed by tags, board and holder. */
+export function TicketsPage() {
+  const { users } = useSession();
+  const [params, setParams] = useSearchParams<{ board?: string; held?: string }>();
+  const filter = useTagFilter();
+  const [pages, setPages] = createSignal(1);
+  const boards = live(() => 1, () => all<Board>("board.list"), (c) => c.type === "board");
+  const tags = allTags();
+  const tickets = live(() => JSON.stringify({ board: params.board, held: params.held, tags: filter.chosen(), pages: pages() }), () =>
+    some<Ticket>(pages(), "ticket.list", {
+      board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
+      assign: params.held && params.held !== "-" ? params.held : null, unassigned: params.held === "-",
+    }), (c) => c.type === "ticket" || c.type === "board" || c.type === "redacted");
+  createEffect(on([() => params.board, () => params.held, () => filter.chosen().join()], () => setPages(1), { defer: true }));
+  return (
+    <ListPage title="Tickets" about="On every board, by tag.">
+      <div class="create">
+        <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
+        <select aria-label="Board" onChange={(e) => setParams({ board: e.currentTarget.value || undefined })}>
+          <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}</option>}</For>
+        </select>
+        <select aria-label="Held by" onChange={(e) => setParams({ held: e.currentTarget.value || undefined })}>
+          <option value="">Held by anyone</option><option value="-" selected={params.held === "-"}>Held by nobody</option>
+          <For each={users()}>{(u) => <option value={u.username} selected={u.username === params.held}>Held by {u.username}</option>}</For>
+        </select>
+      </div>
+      <Show when={!filter.chosen().length && tags.value()?.length}>
+        <section class="tags-in-use" aria-label="Tags in use">
+          <h2>Tags in use</h2>
+          <p class="tags"><For each={tags.value()}>{(t) => <button class="tag" onClick={() => filter.toggle(t.tag)}>{t.tag} <small>{t.ticket_count}</small></button>}</For></p>
+        </section>
+      </Show>
+      <Show when={!tickets.error()} fallback={<Failure error={tickets.error()!} what="list" retry={tickets.refresh} />}>
+        <Show when={tickets.value()}>
+          {(page) => (
+            <ul class="rows tickets">
+              <For each={page().data} fallback={<Empty title="No tickets match" />}>
+                {(t) => (
+                  <li><A href={`/t/${t.id}`}>
+                    <b><span class="number">#{t.id}</span> {t.title}</b>
+                    <span class="tags"><For each={t.tags}>{(tag) => <span class="tag">{tag}</span>}</For></span>
+                    <small>{t.board}, {t.column}{t.assignee ? `, held by ${t.assignee}` : ""}</small>
+                  </A></li>
+                )}
+              </For>
+              <Show when={page().next_cursor}><li><button class="link more" onClick={() => setPages((p) => p + 1)}>Show more</button></li></Show>
+            </ul>
+          )}
+        </Show>
+      </Show>
+    </ListPage>
+  );
+}
+
 export function SearchPage() {
   const [params, setParams] = useSearchParams<{ q?: string }>();
   const [pages, setPages] = createSignal(1);
   const hits = live(() => (params.q ? { q: params.q, pages: pages() } : undefined), async ({ q, pages }) => {
-    let page: Page<Hit> = { data: [], next_cursor: null };
-    for (let i = 0; i < pages && (i === 0 || page.next_cursor); i++) {
-      const next = await call<Page<Hit>>("search", { query: q, limit: 50, cursor: page.next_cursor });
-      page = { data: [...page.data, ...next.data], next_cursor: next.next_cursor };
-    }
-    return page;
+    return some<Hit>(pages, "search", { query: q });
   }, (c) => c.type === "redacted");
   return (
     <ListPage title="Search" about="Messages, tickets and comments as they are now. Your inbox has its own search.">

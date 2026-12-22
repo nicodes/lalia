@@ -6,6 +6,7 @@ mod boards;
 mod inbox;
 mod messages;
 mod search;
+mod tags;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,7 +27,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -172,6 +173,8 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.comment" => boards::comment,
         "ticket.comments" => boards::comments,
         "ticket.history" => boards::history,
+        "ticket.tag" => boards::tag,
+        "tag.list" => tags::list,
         "admin.release" => boards::force_release,
         "inbox.list" | "inbox.search" => inbox::list,
         "inbox.view" => inbox::view,
@@ -210,6 +213,9 @@ impl Store {
         }
         if version < 3 {
             tx.execute_batch(include_str!("migrations/0003_column_descriptions.sql"))?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("migrations/0004_ticket_tags.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
@@ -472,7 +478,7 @@ fn preview(text: &str, full: bool) -> (String, bool) {
     }
 }
 
-/// Conditions for a paged query over an ascending integer key.
+/// Conditions for a paged query.
 #[derive(Default)]
 struct Filter {
     clauses: Vec<String>,
@@ -547,7 +553,14 @@ impl Ctx<'_> {
     }
 
     /// One page of `select ... FROM ...`, keyed by the column `key`, which must be column 0.
-    fn page(&self, args: &Args, select: &str, key: &str, mut filter: Filter, newest_first: bool, map: impl Fn(&Self, &Row) -> Res<Value>) -> Res<Value> {
+    fn page(&self, args: &Args, select: &str, key: &str, filter: Filter, newest_first: bool, map: impl Fn(&Self, &Row) -> Res<Value>) -> Res<Value> {
+        self.page_by::<i64>(args, select, key, filter, newest_first, map)
+    }
+
+    fn page_by<K>(&self, args: &Args, select: &str, key: &str, mut filter: Filter, newest_first: bool, map: impl Fn(&Self, &Row) -> Res<Value>) -> Res<Value>
+    where
+        K: rusqlite::types::FromSql + ToSql + std::str::FromStr + std::fmt::Display + 'static,
+    {
         let desc = args.opt("order").map_or(newest_first, |o| o == "desc");
         let limit = args.opt_int("limit").unwrap_or(20);
         let mut scope = args.clone();
@@ -557,7 +570,7 @@ impl Ctx<'_> {
         let scope = &hash(&format!("{select}{}", json!(scope.0)))[..12];
         if let Some(cursor) = args.opt("cursor") {
             let position = BASE64.decode(cursor).ok().and_then(|b| String::from_utf8(b).ok());
-            let last = position.as_deref().and_then(|p| p.strip_prefix(scope)?.strip_prefix(':')?.parse::<i64>().ok());
+            let last = position.as_deref().and_then(|p| p.strip_prefix(scope)?.strip_prefix(':')?.parse::<K>().ok());
             let last = last.ok_or_else(|| invalid("This cursor belongs to a different query. Keep the other arguments unchanged while paging.").with("argument", "cursor"))?;
             filter.and(&format!("{key} {} ?", if desc { "<" } else { ">" }), last);
         }
@@ -565,16 +578,16 @@ impl Ctx<'_> {
         let sql = format!("{select} {condition} ORDER BY {key} {} LIMIT {}", if desc { "DESC" } else { "ASC" }, limit + 1);
         let mut statement = self.tx.prepare_cached(&sql)?;
         let mut rows = statement.query(rusqlite::params_from_iter(filter.values.iter()))?;
-        let (mut data, mut last, mut more) = (Vec::new(), 0i64, false);
+        let (mut data, mut last, mut more) = (Vec::new(), None, false);
         while let Some(row) = rows.next()? {
             if data.len() as i64 == limit {
                 more = true;
                 break;
             }
-            last = row.get(0)?;
+            last = Some(row.get::<_, K>(0)?);
             data.push(map(self, row)?);
         }
-        let next = more.then(|| BASE64.encode(format!("{scope}:{last}")));
+        let next = last.filter(|_| more).map(|last| BASE64.encode(format!("{scope}:{last}")));
         Ok(json!({ "data": data, "next_cursor": next }))
     }
 

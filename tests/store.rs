@@ -87,7 +87,7 @@ impl User<'_> {
     }
 }
 
-const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
+const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
 
 fn counts(w: &World) -> Vec<i64> {
     TABLES.iter().map(|t| w.count(t)).collect()
@@ -406,7 +406,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         let db = w.store.db();
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
-        db.execute_batch("ALTER TABLE columns DROP COLUMN description").unwrap();
+        db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         assert_eq!(read(&db).1, before.1);
         assert!(read(&db).0.contains(SECRET));
@@ -417,7 +417,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -874,7 +874,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let rename = json!({ "id": 1, "name": "Triage", "idempotency_key": "rename" });
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
-    w.sql("ALTER TABLE columns DROP COLUMN description;
+    w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
         UPDATE idempotency SET result = json_remove(result, '$.columns[0].description', '$.columns[1].description') WHERE op = 'board.create';
         UPDATE idempotency SET result = json_remove(result, '$.description') WHERE op = 'column.update';
         PRAGMA user_version = 2;");
@@ -885,4 +885,77 @@ fn upgrading_preserves_cached_column_and_board_results() {
     assert_eq!(atlas.ok("board.create", create), board);
     assert_eq!(atlas.ok("column.update", rename), column);
     assert_eq!(atlas.ok("board.view", json!({ "board": "Launch" }))["columns"][0]["name"], "Check");
+}
+
+#[test]
+fn tags_are_shared_and_combine_with_ticket_filters() {
+    let w = World::new("tags");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    for board in ["Launch", "Later"] {
+        atlas.ok("board.create", json!({ "name": board }));
+    }
+    let ticket = atlas.ok("ticket.create", json!({
+        "board": "Launch", "title": "First", "assign": "hermes", "tags": [" UI ", "Priority:High", "ui", "Due:2026-12-31"]
+    }));
+    assert_eq!(ticket["tags"], json!(["due:2026-12-31", "priority:high", "ui"]));
+    let ticket = hermes.ok("ticket.tag", json!({ "id": 1, "add": "Bug,ui", "remove": ["priority:high", "missing"] }));
+    assert_eq!(ticket["tags"], json!(["bug", "due:2026-12-31", "ui"]));
+    let history = atlas.ok("ticket.history", json!({ "id": 1 }))["data"].as_array().unwrap().clone();
+    assert_eq!(history[1]["type"], "tagged");
+    assert_eq!(history[1]["data"]["added"], json!(["due:2026-12-31", "priority:high", "ui"]));
+    assert_eq!(history[2]["actor"], "hermes");
+    assert_eq!(history[2]["data"], json!({ "added": ["bug"], "removed": ["priority:high"] }));
+    hermes.ok("ticket.tag", json!({ "id": 1, "add": "bug", "remove": "missing" }));
+    assert_eq!(atlas.ok("ticket.history", json!({ "id": 1 }))["data"], json!(history));
+    assert_eq!(atlas.inbox().len(), 0);
+
+    for (board, tags) in [("Launch", "ui"), ("Later", "bug,ui")] {
+        atlas.ok("ticket.create", json!({ "board": board, "title": "Another", "tags": tags }));
+    }
+    let ids = |args: Value| {
+        atlas.ok("ticket.list", args)["data"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(json!({ "tags": "UI,BUG" })), [1, 3]);
+    assert_eq!(ids(json!({ "board": "Launch", "column": "Backlog", "assign": "hermes", "tags": ["bug"] })), [1]);
+    assert_eq!(ids(json!({ "tags": "ui", "unassigned": true })), [2, 3]);
+    assert!(ids(json!({ "tags": "missing" })).is_empty());
+    assert_eq!(atlas.err("ticket.list", json!({ "column": "Backlog" })).code, "INVALID_INPUT");
+    assert_eq!(atlas.err("ticket.list", json!({ "tags": "two words" })).extra["tag"], "two words");
+    assert_eq!(atlas.err("ticket.tag", json!({ "id": 1, "add": "UI", "remove": "ui" })).code, "INVALID_INPUT");
+    assert_eq!(atlas.err("ticket.tag", json!({ "id": 1, "add": [], "remove": [] })).code, "INVALID_INPUT");
+    let extras: Vec<_> = (1..=18).map(|n| format!("tag-{n}")).collect();
+    assert_eq!(atlas.err("ticket.tag", json!({ "id": 1, "add": extras })).code, "INVALID_INPUT");
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["tags"], json!(["bug", "due:2026-12-31", "ui"]));
+
+    let first = atlas.ok("tag.list", json!({ "limit": 2 }));
+    assert_eq!(first["data"], json!([{ "tag": "bug", "ticket_count": 2 }, { "tag": "due:2026-12-31", "ticket_count": 1 }]));
+    let rest = atlas.ok("tag.list", json!({ "cursor": first["next_cursor"] }));
+    assert_eq!(rest["data"], json!([{ "tag": "ui", "ticket_count": 3 }]));
+    assert_eq!(rest["next_cursor"], Value::Null);
+    assert_eq!(atlas.err("tag.list", json!({ "board": "Launch", "cursor": first["next_cursor"] })).code, "INVALID_INPUT");
+    assert_eq!(atlas.ok("tag.list", json!({ "board": "Later" }))["data"], json!([{ "tag": "bug", "ticket_count": 1 }, { "tag": "ui", "ticket_count": 1 }]));
+}
+
+#[test]
+fn redacting_a_ticket_erases_current_and_previous_tags() {
+    const SECRET: &str = "private-tag-test";
+    let w = World::new("redact-tag");
+    let (admin, atlas) = (w.admin("ada"), w.agent("atlas"));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let create = json!({ "board": "Launch", "title": "Ticket", "tags": [SECRET, "visible"], "idempotency_key": "create" });
+    let change = json!({ "id": 1, "add": "another", "remove": SECRET, "idempotency_key": "change" });
+    atlas.ok("ticket.create", create.clone());
+    atlas.ok("ticket.tag", change.clone());
+    let redaction = admin.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
+    assert_eq!(redaction["erased_from_disk"], true);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["tags"], json!([]));
+    assert_eq!(atlas.ok("ticket.create", create)["tags"], json!([]));
+    assert_eq!(atlas.ok("ticket.tag", change)["tags"], json!([]));
+    assert_eq!(atlas.ok("tag.list", json!({}))["data"], json!([]));
+    assert_eq!(atlas.err("ticket.tag", json!({ "id": 1, "add": "new" })).code, "CONFLICT");
+    let history = atlas.ok("ticket.history", json!({ "id": 1 }));
+    for event in history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "tagged") {
+        assert_eq!(event["data"], json!({ "added": [], "removed": [] }));
+    }
+    assert!(!on_disk(&w.dir, SECRET));
 }

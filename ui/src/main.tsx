@@ -9,7 +9,7 @@ import { BoardPage } from "./board";
 import { ChannelPage } from "./channel";
 import { InboxPage } from "./inbox";
 import { connected, live, onChange, stayConnected } from "./live";
-import { BoardsPage, ChannelsPage, PeoplePage, SearchPage } from "./lists";
+import { BoardsPage, ChannelsPage, PeoplePage, SearchPage, TicketsPage } from "./lists";
 import { SessionContext, Toast, attempt, Avatar, byPresence } from "./shared";
 import { SignIn } from "./signin";
 import { TicketPage } from "./ticket";
@@ -57,6 +57,7 @@ function Shell(props: RouteSectionProps) {
               <For each={boards.value()} fallback={<a class="item quiet" href="/boards">Create the first one</a>}>
                 {(b) => <a class="item" href={`/b/${b.id}`} classList={{ here: location.pathname === `/b/${b.id}` }}><span class="mark">▤</span>{b.name}</a>}
               </For>
+              <Show when={boards.value()?.length}><a class="item quiet" href="/tickets" classList={{ here: location.pathname === "/tickets" }}>All tickets and tags</a></Show>
               <h2><a href="/people">People <small>{(users.value() ?? []).filter((u) => u.online).length} online</small></a></h2>
               <ul class="everyone">
                 <For each={byPresence(users.value() ?? [])}>
@@ -112,6 +113,7 @@ render(() => (
     <Route path="/c/:name" component={ChannelPage} />
     <Route path="/boards" component={BoardsPage} />
     <Route path="/b/:id" component={BoardPage} />
+    <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id" component={TicketPage} />
     <Route path="/people" component={PeoplePage} />
     <Route path="/search" component={SearchPage} />
