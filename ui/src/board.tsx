@@ -41,8 +41,9 @@ export function BoardPage() {
     const siblings = inColumn().get(column.id)!.filter((t) => t.id !== ticket.id);
     const seen = siblings.filter(matches);
     const place = Math.max(0, Math.min(index, seen.length));
+    // Back where it was, as far as one can see: leave the hidden cards alone too.
+    if (column.id === ticket.column_id && visible(column.id)[place]?.id === ticket.id) return;
     const position = index === Infinity || !seen.length ? siblings.length : place < seen.length ? siblings.indexOf(seen[place]!) : siblings.indexOf(seen.at(-1)!) + 1;
-    if (column.id === ticket.column_id && position === ticket.position) return;
     const order = siblings.toSpliced(position, 0, ticket);
     tickets.set((now) => now!.map((t) => {
       const at = order.findIndex((o) => o.id === t.id);

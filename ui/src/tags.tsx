@@ -1,6 +1,6 @@
 /** Tags: free text that people put on tickets to find them again. */
 import { A, useSearchParams } from "@solidjs/router";
-import { createSignal, createUniqueId, For, Show } from "solid-js";
+import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
 import { all, type Tag } from "./api";
 import { live } from "./live";
 
@@ -12,8 +12,9 @@ export const allTags = () => live(() => 1, async () => (await all<Tag>("tag.list
 
 /** The tags in the address, so that a filtered view can be linked to and gone back to. */
 export function useTagFilter() {
-  const [params, setParams] = useSearchParams<{ tags?: string }>();
-  const chosen = () => (params.tags ?? "").split(",").filter(Boolean);
+  const [params, setParams] = useSearchParams<{ tags?: string | string[] }>();
+  // People write addresses by hand too, so accept `?tags=UI&tags=bug` as well.
+  const chosen = createMemo(() => [...new Set([params.tags ?? []].flat().join(",").split(",").map(tidy).filter(Boolean))]);
   const choose = (tags: string[]) => setParams({ tags: tags.join(",") || undefined });
   const toggle = (tag: string) => choose(chosen().includes(tag) ? chosen().filter((t) => t !== tag) : [...chosen(), tag]);
   return { chosen, choose, toggle };
