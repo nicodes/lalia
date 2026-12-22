@@ -3,7 +3,7 @@ import MarkdownIt from "markdown-it";
 /** `@name` and `#42`, by the same rules the daemon uses to decide who is notified. */
 const REFERENCE = /(?<![\w@.+/-])(?:@([a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?)(?=[_-]*(?![\w@-]|\/\w))|#(\d{1,12})(?!\w))/gi;
 
-interface Env { users: Set<string>; me: string }
+interface Env { users?: Set<string>; me: string }
 const of = (env: unknown) => env as Env;
 
 // `html: false` escapes all markup in the source, and markdown-it refuses javascript: links.
@@ -11,6 +11,8 @@ const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
 md.core.ruler.push("references", (state) => {
+  const { users } = of(state.env);
+  if (!users) return;
   for (const block of state.tokens) {
     if (block.type !== "inline" || !block.children) continue;
     let inLink = 0;
@@ -23,7 +25,7 @@ md.core.ruler.push("references", (state) => {
       const text = (content: string) => Object.assign(new state.Token("text", "", 0), { content });
       for (const match of token.content.matchAll(REFERENCE)) {
         const name = match[1]?.toLowerCase();
-        if (name && !of(state.env).users.has(name)) continue;
+        if (name && !users.has(name)) continue;
         parts.push(text(token.content.slice(end, match.index)));
         parts.push(Object.assign(new state.Token(name ? "mention" : "ticket", "", 0), { content: name ?? match[2] }));
         end = match.index + match[0].length;
@@ -51,6 +53,9 @@ md.renderer.rules.link_open = (tokens, i, options, _env, self) => {
 };
 
 export const render = (source: string, users: Set<string>, me: string) => md.render(source, { users, me } satisfies Env);
+
+/** Text from outside Lalia, where `#42` and `@name` may mean something else. */
+export const renderPlain = (source: string) => md.render(source, { me: "" } satisfies Env);
 
 /** Handles in a draft, for the hint under the composer. The daemon has the last word. */
 export function mentions(source: string): string[] {

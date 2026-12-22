@@ -138,7 +138,7 @@ export function TicketPage() {
   );
 }
 
-function describe(e: TicketEvent): string {
+export function describe(e: Pick<TicketEvent, "type" | "data">): string {
   const d = e.data as Record<string, string & string[]>;
   switch (e.type) {
     case "created": return d.assignee ? `created it for ${d.assignee}` : "created it";

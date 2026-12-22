@@ -309,7 +309,42 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .people ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.9rem; margin-top: 0.8rem; }
 .people li { display: flex; align-items: center; gap: 0.75rem; }
 .people li small { display: block; }
-.people li.here { outline: 2px solid var(--link); outline-offset: 6px; border-radius: var(--radius); }
+.people li a:hover { text-decoration: underline; }
+
+/* One person */
+.person-page { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 270px; min-height: 0; }
+.person-page > .facts { grid-column: 2; grid-row: 1; overflow-y: auto; padding: 1.4rem 1.4rem 0; border-left: 1px solid var(--line); }
+.person-page > :is(.scroll, .pane) { grid-column: 1; grid-row: 1; }
+.pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.pane[hidden] { display: none; }
+.held a { flex-basis: 100%; overflow-wrap: anywhere; line-height: 1.35; }
+.held a:hover { text-decoration: underline; }
+.held .number { color: var(--soft); }
+.linked { gap: 0.2rem !important; }
+.linked code { font-family: var(--code); font-size: 0.85em; }
+.doings { max-width: 78ch; }
+.doings li + li { margin-top: 0.8rem; padding-top: 0.8rem; border-top: 1px solid var(--line); }
+.doings .byline a { color: var(--ink); font-weight: 600; }
+.doings .byline a:hover, .read-on { text-decoration: underline; }
+.read-on { color: var(--link); font-size: 0.87rem; }
+.transcript { max-width: 88ch; padding-bottom: 1rem; }
+.entry + .entry { margin-top: 1rem; }
+.entry.call + .entry.call { margin-top: 0.55rem; }
+.log { margin: 0; font: 400 0.82rem/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
+.log.open { max-height: 60vh; overflow-y: auto; }
+.entry > button.link, .result > button.link { font-size: 0.82rem; }
+.entry.prompt { padding: 0.7rem 0.9rem; border-radius: var(--radius); background: var(--wash); }
+.entry.prompt .log { font: inherit; }
+.entry.thinking { color: var(--soft); font-size: 0.9rem; }
+.entry.thinking summary { width: fit-content; cursor: pointer; }
+.call-line { display: flex; align-items: baseline; gap: 0.6rem; width: 100%; padding: 0.1rem 0; border: 0; border-radius: 4px; background: none; font-weight: 400; text-align: left; }
+.call-line b { font-size: 0.9rem; }
+.call-line code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 400 0.82rem/1.5 var(--code); }
+.call-line:hover code { text-decoration: underline; }
+.result { margin-top: 0.15rem; padding-left: 0.8rem; border-left: 3px solid var(--line); }
+.result .log { color: var(--soft); }
+.clipped { display: block; }
+.unseen { position: absolute; bottom: 1rem; left: 50%; translate: -50%; border-radius: 1rem; background: var(--ink); color: var(--paper); box-shadow: 0 4px 14px rgb(0 0 0 / 0.3); }
 
 /* Dialogs */
 dialog { width: min(34rem, calc(100vw - 2rem)); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); box-shadow: 0 20px 60px rgb(0 0 0 / 0.35); }
@@ -349,8 +384,8 @@ legend { padding: 0; font-size: 0.85rem; font-weight: 600; }
   .bar { padding-inline: 1rem; gap: 0.6rem; }
   .bar :is(button, .button) { padding-inline: 0.55rem; font-size: 0.9rem; }
   .bar:has(.switch, .primary) p { display: none; }
-  .bar:has(.primary) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .scroll, .composer, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
+  .bar:has(.primary, .switch + .menu) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }
   .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }
@@ -373,6 +408,10 @@ legend { padding: 0; font-size: 0.85rem; font-weight: 600; }
   .inbox:not(.reading) .inbox-item, .inbox.reading .inbox-list { display: none; }
   .inbox-item > .back { display: block; padding: 0.8rem 1rem 0; }
   .inbox-item article { padding: 1rem; }
+  .person-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .person-page > .facts { grid-column: 1; max-height: 30dvh; padding: 0.7rem 1rem; border-left: 0; border-bottom: 1px solid var(--line); }
+  .person-page > .facts dl { align-items: baseline; }
+  .person-page > :is(.scroll, .pane) { grid-row: 2; }
   .rows li > a { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
   .signin { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .pitch { padding: 1.3rem 1.5rem 1.6rem; gap: 1rem; }
