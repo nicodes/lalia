@@ -178,3 +178,45 @@ fn load(store: &Store, user: i64) -> Res<Option<Link>> {
         }),
     ).optional()?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_code_in_two_transcripts_cannot_link_either() {
+        let home = std::env::temp_dir().join(format!("lalia-session-{}", secret()));
+        let project = home.join(".claude/projects/demo");
+        let subagents = project.join("parent/subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let store = Store::open(&home.join("store.db")).unwrap();
+        let registration = store.register("atlas", false).unwrap();
+        let user = registration.user["id"].as_i64().unwrap();
+        let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default() };
+        let code = sessions.call(&store, Some(&registration.token), "session.link", json!({})).unwrap();
+        sessions.pending.lock().unwrap().get_mut(&user).unwrap().issued -= TimeDelta::seconds(10);
+        let record = |block| json!({
+            "type": "user", "timestamp": stamp(Utc::now()), "message": { "content": [block] },
+        });
+        let untrusted = record(json!({ "type": "text", "text": code.to_string() }));
+        fs::write(project.join("prompt.jsonl"), format!("{untrusted}\n")).unwrap();
+        sessions.scan(&store).unwrap();
+        assert!(load(&store, user).unwrap().is_none());
+        assert!(sessions.pending.lock().unwrap().contains_key(&user));
+
+        let result = record(json!({ "type": "tool_result", "tool_use_id": "tool-1", "content": code.to_string() }));
+        let parent = project.join("parent.jsonl");
+        let child = subagents.join("agent-child.jsonl");
+        fs::write(&parent, format!("{result}\n")).unwrap();
+        fs::write(&child, format!("{result}\n")).unwrap();
+        sessions.scan(&store).unwrap();
+        assert!(load(&store, user).unwrap().is_none());
+        assert!(!sessions.pending.lock().unwrap().contains_key(&user));
+        fs::remove_file(parent).unwrap();
+        sessions.scan(&store).unwrap();
+        assert!(load(&store, user).unwrap().is_none(), "an ambiguous code cannot later be replayed");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+}
