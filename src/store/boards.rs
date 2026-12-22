@@ -564,7 +564,7 @@ pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     record(ctx, ticket.id, "commented", json!({ "id": id }))?;
     let (mentioned, unresolved) = ctx.mentions("comment", id, body)?;
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
-    to.extend(ticket.assignee.into_iter().chain([ticket.author]).map(|u| (u, "comment")));
+    to.extend(ticket.assignee.map(|u| (u, "comment")));
     let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
     ctx.deliver(comment, source, body, to, unresolved)

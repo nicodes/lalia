@@ -1,6 +1,7 @@
 //! The command line. Its grammar comes from the registry; only commands that touch local
 //! files or processes have code of their own here.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -463,26 +464,28 @@ impl Call<'_> {
     fn wait(&self, args: &Args) -> Res<Value> {
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
         let mut feed = Feed::open(self, args, deadline)?;
-        let mut found = match args.opt_int("after") {
+        if let Some(ids) = args.0.get("read") {
+            feed.client.call_running("inbox.acknowledge", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout)
+                .map_err(|e| feed.identity.explain(e))?;
+        }
+        let mut query = match args.opt_int("after") {
             Some(after) => {
                 feed.after = after;
-                feed.next(1, 0, true)?
+                json!({ "after": after })
             }
-            None => {
-                // Unread items first. After that anything new counts, even if another
-                // session of this identity marks it read before we see it.
-                let batch = feed.ask(json!({ "unread": true, "limit": 1 }), 0)?;
-                feed.after = batch["high_water"].as_i64().unwrap_or_default();
-                batch
-            }
+            None => json!({ "unread": true }),
         };
+        query["once"] = true.into();
+        query["all"] = true.into();
+        let mut hold = 0;
         loop {
-            if let Some(notification) = found["data"].as_array_mut().and_then(|d| d.pop()) {
-                let mut notification = notification;
-                notification["inbox"] = found["inbox"].clone();
-                return Ok(notification);
+            query["hold"] = hold.into();
+            let mut found = feed.ask(query.clone(), hold)?;
+            let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
+            if !data.is_empty() {
+                return Ok(json!({ "groups": group_notifications(std::mem::take(data)), "inbox": found["inbox"].take() }));
             }
-            let hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+            hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
                 Some(left) if left.is_zero() => return Err(feed.timed_out()),
                 // The daemon counts whole seconds, so look once more after the last part.
                 Some(left) if left.as_secs() == 0 => {
@@ -492,7 +495,6 @@ impl Call<'_> {
                 Some(left) => left.as_secs().min(25),
                 None => 25,
             };
-            found = feed.next(1, hold, true)?;
         }
     }
 
@@ -521,12 +523,33 @@ impl Call<'_> {
             }
         }
         loop {
-            let batch = feed.next(100, 25, false)?;
+            let batch = feed.next(100, 25)?;
             if let Some(id) = emit(&batch) {
                 feed.after = id;
             }
         }
     }
+}
+
+fn group_notifications(data: Vec<Value>) -> Vec<Value> {
+    let mut groups: Vec<Value> = Vec::new();
+    let mut positions = HashMap::new();
+    for mut notification in data {
+        let current_channel = notification.as_object_mut().and_then(|n| n.remove("current_channel"));
+        let source = &notification["source"];
+        let (field, key) = match source["kind"].as_str() {
+            Some("ticket") => ("ticket_id", source["id"].clone()),
+            Some("comment") => ("ticket_id", source["ticket_id"].clone()),
+            _ => ("channel", current_channel.unwrap_or_else(|| source["channel"].clone())),
+        };
+        let position = *positions.entry((field, key.clone())).or_insert_with(|| {
+            let position = groups.len();
+            groups.push(json!({ field: key, "notifications": [] }));
+            position
+        });
+        groups[position]["notifications"].as_array_mut().expect("group contains an array").push(notification);
+    }
+    groups
 }
 
 /// Print a batch and return the last ID in it.
@@ -560,8 +583,8 @@ impl Feed {
         Error::new("TIMEOUT", "Nothing arrived in time.").with("after", self.after)
     }
 
-    fn next(&mut self, limit: i64, hold: u64, once: bool) -> Res<Value> {
-        self.ask(json!({ "after": self.after, "limit": limit, "hold": hold, "once": once }), hold)
+    fn next(&mut self, limit: i64, hold: u64) -> Res<Value> {
+        self.ask(json!({ "after": self.after, "limit": limit, "hold": hold }), hold)
     }
 
     /// Ask until there is an answer, reconnecting for as long as it takes or until the

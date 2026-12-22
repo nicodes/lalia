@@ -20,7 +20,8 @@ export function TicketPage() {
   const t = () => ticket.value()!;
   /** Put away itself, or along with its board. */
   const fixed = () => !!(t().archived_at || t().board_archived_at);
-  const involved = () => [t().created_by, ...(t().assignee ? [t().assignee!] : [])];
+  /** Whom a comment reaches without a mention. */
+  const reached = () => (t().assignee ? [t().assignee!] : []);
   const act = (op: string, args: object = {}) => attempt(async () => {
     const done = await call<Ticket & Partial<Delivery>>(op, { id: id(), ...args });
     await ticket.refresh();
@@ -85,7 +86,7 @@ export function TicketPage() {
                 </For>
               </ol>
               {/* Hidden, not removed: a draft survives until the ticket is restored. */}
-              <div hidden={fixed()}><Composer label="Write a comment" button="Comment" also={involved()} onSend={async (body) => sayDelivery(await call<Comment & Delivery>("ticket.comment", { id: id(), body }))} /></div>
+              <div hidden={fixed()}><Composer label="Write a comment" button="Comment" also={reached()} onSend={async (body) => sayDelivery(await call<Comment & Delivery>("ticket.comment", { id: id(), body }))} /></div>
             </section>
           </div>
 
