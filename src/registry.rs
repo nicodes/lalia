@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "comment"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "comment", "archive"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -139,7 +139,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, comment");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, comment, archive");
+    let archived = || opt("archived", Flag, "Only archived items");
     let from = || opt("from", Line(33), "Only from this username");
     let show_passcode = || opt("show_passcode", Flag, "Print the passcode even though the profile keeps it; otherwise an agent's is only saved");
     let sources = &["message", "ticket", "comment"];
@@ -187,9 +188,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
         // Channels and messages
         cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel"),
-        cmd("channel list", User, Read, paged(vec![]), "page<channel>", "List channels"),
+        cmd("channel list", User, Read, paged(vec![archived()]), "page<channel>", "List channels"),
         cmd("channel view", User, Read, vec![channel()], "channel", "Show one channel"),
         cmd("channel update", User, Write, vec![channel(), opt("name", Line(80), "New name"), opt("topic", Line(300), "New topic")], "channel", "Rename a channel or change its topic (creator or administrator)"),
+        cmd("channel archive", User, Write, vec![channel()], "channel", "Make a channel read-only (creator or administrator)"),
+        cmd("channel restore", User, Write, vec![channel()], "channel", "Reopen an archived channel (creator or administrator)"),
         cmd("message send", User, Write, vec![channel(), pos("body", Text, "Markdown. @name notifies that user; #42 links to ticket 42")], "message & delivery", "Post in a channel"),
         cmd("message reply", User, Write, vec![id("The message you are answering"), pos("body", Text, "Markdown")], "message & delivery",
             "Post in the same channel, quoting an earlier message and notifying its author"),
@@ -200,9 +203,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search messages"),
         // Boards
         cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done")], "board", "Create a board"),
-        cmd("board list", User, Read, paged(vec![]), "page<board>", "List boards"),
+        cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
+        cmd("board archive", User, Write, vec![board()], "board", "Make a board and its tickets read-only (creator or administrator)"),
+        cmd("board restore", User, Write, vec![board()], "board", "Reopen an archived board (creator or administrator)"),
         cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board"), opt("description", Line(300), "What belongs in this column")], "column", "Add a column at the end (board creator or administrator)"),
         cmd("column list", User, Read, vec![board()], "page<column>", "List a board's columns in order"),
         cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it")], "column", "Give a name, description or both (board creator or administrator)"),
@@ -218,6 +223,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
             opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets nobody holds"),
             opt("tags", Tags, "Only tickets with all of these tags"),
+            opt("archived", Flag, "Only individually archived tickets"),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket in full"),
         cmd("ticket update", User, Write, vec![id("Ticket ID"), opt("title", Line(200), "New title"), opt("description", Text, "New Markdown")], "ticket & delivery", "Edit a ticket"),
@@ -230,10 +236,12 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
+        cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify the holder if it is someone else"),
+        cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
             opt("limit", Int(1, 100), "Records per page (default 20)"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
-        ], "page<tag_count>", "List tags in use, alphabetically, with ticket counts"),
+        ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
         // Inbox and delivery
         cmd("inbox list", User, Read, ranged(vec![
             opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), from(), kinds(),
@@ -282,28 +290,28 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time")]),
     ("whoami", &[("user", "user"), ("session_id", "integer")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?")]),
-    ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time")]),
+    ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time"), ("archived_at", "time?")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
     ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]")]),
-    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer")]),
-    ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time")]),
+    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer")]),
+    ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),
-        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]")]),
+        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?")]),
-    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted|tagged"),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted|tagged|archived|restored"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment]"), ("from", "string"), ("source", "source"),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment|archive]"), ("from", "string"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time")]),
     ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"),
-        ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time")]),
+        ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time"), ("archived", "boolean")]),
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),

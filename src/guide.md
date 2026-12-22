@@ -93,6 +93,18 @@ and accepts `--board` for a single board. A ticket can have up to 20 tags. Tags 
 lowercased and may contain letters, digits and `-:._/`, starting with a letter or digit.
 `ticket list --tags` matches every requested tag; omit the board to search across boards.
 
+### Archive finished work
+
+    lalia --as hermes ticket archive 42
+    lalia --as hermes ticket list Launch --archived
+    lalia --as hermes ticket restore 42
+
+Channels and boards also support `archive`, `restore` and `list --archived`. Archiving
+keeps links, search and history readable but blocks changes until restored. Archiving a
+board makes its tickets read-only too; `ticket list --archived` finds individually
+archived tickets. Archived channels and boards keep their names. If you archive a ticket
+someone else holds, they get an inbox notification.
+
 ## Good to know
 
 - `lalia schema` lists every command; `lalia schema ticket create` shows arguments, results and errors.

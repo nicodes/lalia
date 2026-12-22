@@ -2,14 +2,17 @@ use super::*;
 
 // Boards
 
-const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at FROM boards b JOIN users u ON u.id = b.created_by";
-const COLUMN: &str = "SELECT id, board_id, name, position, description, (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id) FROM columns";
+const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at, b.archived_at FROM boards b JOIN users u ON u.id = b.created_by";
+const COLUMN: &str = "SELECT id, board_id, name, position, description,
+    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NULL),
+    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NOT NULL)
+    FROM columns";
 
 fn board_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;
     Ok(json!({
         "id": id, "name": r.get::<_, String>(1)?, "description": r.get::<_, String>(2)?, "columns": columns(ctx, id)?,
-        "created_by": r.get::<_, String>(3)?, "created_at": r.get::<_, String>(4)?,
+        "created_by": r.get::<_, String>(3)?, "created_at": r.get::<_, String>(4)?, "archived_at": r.get::<_, Option<String>>(5)?,
     }))
 }
 
@@ -20,7 +23,7 @@ fn load_board(ctx: &Ctx, id: i64) -> Res<Value> {
 fn column_json(r: &Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "board_id": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
-        "position": r.get::<_, i64>(3)?, "description": r.get::<_, String>(4)?, "ticket_count": r.get::<_, i64>(5)?,
+        "position": r.get::<_, i64>(3)?, "description": r.get::<_, String>(4)?, "ticket_count": r.get::<_, i64>(5)?, "archived_count": r.get::<_, i64>(6)?,
     }))
 }
 
@@ -54,6 +57,7 @@ fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str) -> Res<i64> 
 pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let name = args.str("name");
     check_container_name(name, false)?;
+    archives::reserve_name(ctx, "boards", name, "Board")?;
     ctx.tx
         .execute("INSERT INTO boards (name, description, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("description"), ctx.me.id, ctx.now])
         .map_err(taken("Board", name))?;
@@ -66,7 +70,9 @@ pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.page(args, BOARD, "b.id", Filter::default(), false, board_json)
+    let mut filter = Filter::default();
+    filter.raw(archives::state("b.archived_at", args.flag("archived")));
+    ctx.page(args, BOARD, "b.id", filter, false, board_json)
 }
 
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -76,8 +82,10 @@ pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.container("boards", args.str("board"))?;
     ctx.manage("boards", id)?;
+    archives::require_active(ctx, "boards", id, "This board")?;
     if let Some(name) = args.opt("name") {
         check_container_name(name, false)?;
+        archives::reserve_name(ctx, "boards", name, "Board")?;
         ctx.tx.execute("UPDATE boards SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Board", name))?;
     }
     if let Some(description) = args.opt("description") {
@@ -87,9 +95,26 @@ pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     load_board(ctx, id)
 }
 
+fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
+    let board = ctx.container("boards", args.str("board"))?;
+    if archives::set_container(ctx, "boards", board, archived)? {
+        board_changed(ctx, board);
+    }
+    load_board(ctx, board)
+}
+
+pub fn archive(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_archived(ctx, args, true)
+}
+
+pub fn restore(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_archived(ctx, args, false)
+}
+
 pub fn create_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     ctx.manage("boards", board)?;
+    archives::require_active(ctx, "boards", board, "This board")?;
     let id = add_column(ctx, board, args.str("name"), args.str("description"))?;
     board_changed(ctx, board);
     load_column(ctx, id)
@@ -105,6 +130,7 @@ fn managed_column(ctx: &Ctx, id: i64) -> Res<(i64, Value)> {
     let column = load_column(ctx, id)?;
     let board = column["board_id"].as_i64().unwrap_or_default();
     ctx.manage("boards", board)?;
+    archives::require_active(ctx, "boards", board, "This board")?;
     Ok((board, column))
 }
 
@@ -142,22 +168,27 @@ pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         return Err(Error::new("CONFLICT", "A board must keep at least one column."));
     }
     let ticket_count = column["ticket_count"].as_i64().unwrap_or_default();
+    let archived_count = column["archived_count"].as_i64().unwrap_or_default();
     if let Some(reference) = args.opt("move_to") {
         let target = find_column(ctx, board, reference)?;
         if target == id {
             return Err(invalid("Choose a different destination column."));
         }
-        let moved: Vec<i64> = ctx.tx.prepare_cached("SELECT id FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
-            .query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let moved: Vec<(i64, bool)> = ctx.tx.prepare_cached("SELECT id, archived_at IS NOT NULL FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         let destination = load_column(ctx, target)?;
-        let start = destination["ticket_count"].as_i64().unwrap_or_default();
+        let mut active = destination["ticket_count"].as_i64().unwrap_or_default();
+        let mut archived = destination["archived_count"].as_i64().unwrap_or_default();
         let mut update = ctx.tx.prepare_cached("UPDATE tickets SET column_id = ?1, position = ?2 WHERE id = ?3")?;
-        for (offset, ticket) in moved.into_iter().enumerate() {
-            update.execute([target, start + offset as i64, ticket])?;
+        for (ticket, is_archived) in moved {
+            let end = if is_archived { &mut archived } else { &mut active };
+            update.execute([target, *end, ticket])?;
+            *end += 1;
             record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"] }))?;
         }
-    } else if ticket_count > 0 {
-        return Err(Error::new("CONFLICT", "Choose where to move the column's tickets before removing it.").with("ticket_count", ticket_count));
+    } else if ticket_count + archived_count > 0 {
+        return Err(Error::new("CONFLICT", "Choose where to move the column's tickets before removing it.")
+            .with("ticket_count", ticket_count).with("archived_count", archived_count));
     }
     ctx.tx.execute("DELETE FROM columns WHERE id = ?1", [id])?;
     ctx.tx.execute("UPDATE columns SET position = position - 1 WHERE board_id = ?1 AND position > ?2", params![board, column["position"].as_i64()])?;
@@ -167,9 +198,10 @@ pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 /// Put `id` at `position` among its siblings and renumber them from 0.
 fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position: Option<i64>) -> Res<()> {
+    let active = if table == "tickets" { " AND archived_at IS NULL" } else { "" };
     let mut order: Vec<i64> = ctx
         .tx
-        .prepare_cached(&format!("SELECT id FROM {table} WHERE {parent} = ?1 AND id <> ?2 ORDER BY position, id"))?
+        .prepare_cached(&format!("SELECT id FROM {table} WHERE {parent} = ?1 AND id <> ?2{active} ORDER BY position, id"))?
         .query_map([parent_id, id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let index = position.map_or(order.len(), |p| (p.max(0) as usize).min(order.len()));
@@ -185,7 +217,7 @@ fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position
 
 const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description, a.name, u.name,
     (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id,
-    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id)
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
     JOIN users u ON u.id = t.author_id LEFT JOIN users a ON a.id = t.assignee_id";
 
@@ -197,6 +229,7 @@ fn ticket_json(r: &Row, full: bool) -> Res<Value> {
         "assignee": r.get::<_, Option<String>>(8)?, "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
+        "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
     }))
 }
 
@@ -210,6 +243,25 @@ struct Ticket {
 }
 
 impl Ticket {
+    fn archived(&self) -> bool {
+        !self.json["archived_at"].is_null()
+    }
+
+    fn require_active_board(&self) -> Res<()> {
+        if !self.json["board_archived_at"].is_null() {
+            return Err(archives::readonly("This ticket's board"));
+        }
+        Ok(())
+    }
+
+    fn require_active(&self) -> Res<()> {
+        self.require_active_board()?;
+        if self.archived() {
+            return Err(archives::readonly("This ticket"));
+        }
+        Ok(())
+    }
+
     fn text(&self, field: &str) -> &str {
         self.json[field].as_str().unwrap_or_default()
     }
@@ -261,8 +313,9 @@ fn find_column(ctx: &Ctx, board: i64, reference: &str) -> Res<i64> {
 }
 
 pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.throttle("tickets")?;
     let board = ctx.container("boards", args.str("board"))?;
+    archives::require_active(ctx, "boards", board, "This board")?;
+    ctx.throttle("tickets")?;
     let column = match args.opt("column") {
         Some(column) => find_column(ctx, board, column)?,
         None => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
@@ -298,8 +351,12 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
 pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = args.opt("board").map(|board| ctx.container("boards", board)).transpose()?;
     let mut filter = Filter::default();
+    let archived = args.flag("archived");
+    filter.raw(archives::state("t.archived_at", archived));
     if let Some(board) = board {
         filter.and("t.board_id = ?", board);
+    } else if !archived {
+        filter.raw("b.archived_at IS NULL");
     }
     if let Some(column) = args.opt("column") {
         let board = board.ok_or_else(|| invalid("Give a board when filtering by column.").with("argument", "board"))?;
@@ -320,6 +377,7 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     if !ticket.json["redacted_at"].is_null() {
         return Err(Error::new("CONFLICT", "A redacted ticket cannot be tagged."));
     }
@@ -339,6 +397,7 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn update_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     let changed: Vec<&str> = ["title", "description"].into_iter().filter(|f| args.opt(f).is_some_and(|v| v != ticket.text(f))).collect();
     if args.opt("title").is_none() && args.opt("description").is_none() {
         return Err(invalid("Give a `title`, a `description` or both."));
@@ -355,6 +414,7 @@ pub fn update_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     let column = find_column(ctx, ticket.board, args.str("column"))?;
     if column == ticket.column && args.opt_int("position").is_none() {
         return Ok(ticket.json);
@@ -365,11 +425,48 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         touched(ctx, ticket.id)?;
     } else {
         // Close the gap left behind.
-        ctx.tx.execute("UPDATE tickets SET position = position - 1 WHERE column_id = ?1 AND position > ?2", params![ticket.column, ticket.json["position"].as_i64()])?;
+        close_ticket_gap(ctx, &ticket)?;
         let to = load(ctx, ticket.id)?.json["column"].clone();
         record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to }))?;
     }
     Ok(load(ctx, ticket.id)?.json)
+}
+
+fn close_ticket_gap(ctx: &Ctx, ticket: &Ticket) -> Res<()> {
+    ctx.tx.execute(
+        "UPDATE tickets SET position = position - 1 WHERE column_id = ?1 AND position > ?2 AND (archived_at IS NOT NULL) = ?3",
+        params![ticket.column, ticket.json["position"].as_i64(), ticket.archived()],
+    )?;
+    Ok(())
+}
+
+fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    if ticket.archived() == archived {
+        return Ok(ticket.json);
+    }
+    ticket.require_active_board()?;
+    // Active and archived tickets each have their own contiguous positions.
+    let end: i64 = ctx.tx.query_row(
+        "SELECT count(*) FROM tickets WHERE column_id = ?1 AND (archived_at IS NOT NULL) = ?2",
+        params![ticket.column, archived], |r| r.get(0),
+    )?;
+    ctx.tx.execute("UPDATE tickets SET archived_at = ?1, position = ?2 WHERE id = ?3", params![archived.then_some(&ctx.now), end, ticket.id])?;
+    close_ticket_gap(ctx, &ticket)?;
+    record(ctx, ticket.id, if archived { "archived" } else { "restored" }, json!({}))?;
+    if let Some(holder) = ticket.assignee.filter(|holder| archived && *holder != ctx.me.id) {
+        let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
+        ctx.deliver(json!({}), ticket.source(), &content, vec![(holder, "archive")], vec![])?;
+    }
+    Ok(load(ctx, ticket.id)?.json)
+}
+
+pub fn archive_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_ticket_archived(ctx, args, true)
+}
+
+pub fn restore_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_ticket_archived(ctx, args, false)
 }
 
 fn held(ticket: &Ticket) -> Error {
@@ -384,6 +481,7 @@ fn set_assignee(ctx: &Ctx, ticket: i64, user: Option<i64>) -> Res<()> {
 
 pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     match ticket.assignee {
         Some(user) if user == ctx.me.id => return Ok(ticket.json),
         Some(_) => return Err(held(&ticket)),
@@ -396,6 +494,7 @@ pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     match ticket.assignee {
         None => return Ok(ticket.json),
         Some(user) if user == ctx.me.id => {}
@@ -411,6 +510,7 @@ pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     let user = ctx.user_id(args.str("username"))?;
     if ticket.assignee == Some(user) {
         let source = ticket.source();
@@ -428,6 +528,7 @@ pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
     let Some(holder) = ticket.assignee else {
         return Err(Error::new("CONFLICT", format!("Nobody holds ticket {}.", ticket.id)));
     };
@@ -453,8 +554,9 @@ fn comment_json(r: &Row) -> Res<Value> {
 }
 
 pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.throttle("comments")?;
     let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
+    ctx.throttle("comments")?;
     let body = args.str("body");
     ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();

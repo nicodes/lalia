@@ -2,6 +2,7 @@
 //! notifications and its retry record commit together, and events go out only afterwards.
 
 mod accounts;
+mod archives;
 mod boards;
 mod inbox;
 mod messages;
@@ -27,7 +28,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -147,6 +148,8 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.list" => messages::list_channels,
         "channel.view" => messages::view_channel,
         "channel.update" => messages::update_channel,
+        "channel.archive" => messages::archive_channel,
+        "channel.restore" => messages::restore_channel,
         "message.send" => messages::send,
         "message.reply" => messages::reply,
         "message.list" => messages::list,
@@ -157,6 +160,8 @@ fn handler(op: &str) -> Option<Handler> {
         "board.list" => boards::list,
         "board.view" => boards::view,
         "board.update" => boards::update,
+        "board.archive" => boards::archive,
+        "board.restore" => boards::restore,
         "column.create" => boards::create_column,
         "column.list" => boards::list_columns,
         "column.update" => boards::update_column,
@@ -174,6 +179,8 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.comments" => boards::comments,
         "ticket.history" => boards::history,
         "ticket.tag" => boards::tag,
+        "ticket.archive" => boards::archive_ticket,
+        "ticket.restore" => boards::restore_ticket,
         "tag.list" => tags::list,
         "admin.release" => boards::force_release,
         "inbox.list" | "inbox.search" => inbox::list,
@@ -216,6 +223,9 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("migrations/0004_ticket_tags.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("migrations/0005_archives.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;

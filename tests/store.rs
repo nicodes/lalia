@@ -88,6 +88,8 @@ impl User<'_> {
 }
 
 const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
+const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
+    ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 
 fn counts(w: &World) -> Vec<i64> {
     TABLES.iter().map(|t| w.count(t)).collect()
@@ -406,6 +408,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         let db = w.store.db();
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
+        db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         assert_eq!(read(&db).1, before.1);
@@ -417,7 +420,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -874,9 +877,10 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let rename = json!({ "id": 1, "name": "Triage", "idempotency_key": "rename" });
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
+    w.sql(DROP_ARCHIVE_FIELDS);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
-        UPDATE idempotency SET result = json_remove(result, '$.columns[0].description', '$.columns[1].description') WHERE op = 'board.create';
-        UPDATE idempotency SET result = json_remove(result, '$.description') WHERE op = 'column.update';
+        UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';
+        UPDATE idempotency SET result = json_remove(result, '$.description', '$.archived_count') WHERE op = 'column.update';
         PRAGMA user_version = 2;");
     let token = atlas.1.clone();
     let w = w.reopen();
