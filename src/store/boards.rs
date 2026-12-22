@@ -416,20 +416,28 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
     let column = find_column(ctx, ticket.board, args.str("column"))?;
-    if column == ticket.column && args.opt_int("position").is_none() {
-        return Ok(ticket.json);
+    let position = args.opt_int("position");
+    if column != ticket.column || position.is_some() {
+        ctx.tx.execute("UPDATE tickets SET column_id = ?1 WHERE id = ?2", [column, ticket.id])?;
+        place(ctx, "tickets", "column_id", column, ticket.id, position)?;
+        if column == ticket.column {
+            touched(ctx, ticket.id)?;
+        } else {
+            // Close the gap left behind.
+            close_ticket_gap(ctx, &ticket)?;
+            let to = load(ctx, ticket.id)?.json["column"].clone();
+            record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to }))?;
+        }
     }
-    ctx.tx.execute("UPDATE tickets SET column_id = ?1 WHERE id = ?2", [column, ticket.id])?;
-    place(ctx, "tickets", "column_id", column, ticket.id, args.opt_int("position"))?;
-    if column == ticket.column {
-        touched(ctx, ticket.id)?;
-    } else {
-        // Close the gap left behind.
-        close_ticket_gap(ctx, &ticket)?;
-        let to = load(ctx, ticket.id)?.json["column"].clone();
-        record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to }))?;
+    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body)).transpose()?;
+    let mut result = load(ctx, ticket.id)?.json;
+    if let Some(mut comment) = note {
+        result["comment_id"] = comment["id"].take();
+        for field in ["notified", "unresolved_mentions"] {
+            result[field] = comment[field].take();
+        }
     }
-    Ok(load(ctx, ticket.id)?.json)
+    Ok(result)
 }
 
 fn close_ticket_gap(ctx: &Ctx, ticket: &Ticket) -> Res<()> {
@@ -556,8 +564,11 @@ fn comment_json(r: &Row) -> Res<Value> {
 pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
+    post_comment(ctx, &ticket, args.str("body"))
+}
+
+fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str) -> Res<Value> {
     ctx.throttle("comments")?;
-    let body = args.str("body");
     ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();
     ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;

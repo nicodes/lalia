@@ -228,7 +228,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket in full"),
         cmd("ticket update", User, Write, vec![id("Ticket ID"), opt("title", Line(200), "New title"), opt("description", Text, "New Markdown")], "ticket & delivery", "Edit a ticket"),
-        cmd("ticket move", User, Write, vec![id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)")], "ticket", "Move a ticket to a column or position"),
+        cmd("ticket move", User, Write, vec![
+            id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)"),
+            opt("note", Text, "Post this Markdown as a comment with the move"),
+        ], "ticket & move_note", "Move a ticket to a column or position, optionally with a comment"),
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
         cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket you hold"),
         cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "Who should hold it")], "ticket & delivery", "Assign an unassigned ticket, or hand over one you hold"),
@@ -299,6 +302,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
     ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]")]),
+    ("move_note", &[("comment_id", "integer~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
@@ -468,7 +472,7 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         }
         Kind::Text => {
             let s = text.ok_or_else(|| bad("text"))?;
-            if (s.trim().is_empty() && param.required) || s.len() > MAX_TEXT || s.contains('\0') {
+            if (s.trim().is_empty() && (param.required || param.name == "note")) || s.len() > MAX_TEXT || s.contains('\0') {
                 return Err(bad(&format!("1 to {MAX_TEXT} bytes of text")));
             }
             Ok(value)

@@ -78,6 +78,7 @@ lalia --as hermes wait --read 1
 ```sh
 lalia --as atlas board create Launch
 lalia --as atlas ticket create Launch --title "Review the plan" --assign hermes
+lalia --as atlas ticket move 1 Done --note "@hermes ready to check"
 ```
 
 The daemon starts by itself when a command needs it. `lalia status` shows it and

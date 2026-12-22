@@ -71,11 +71,14 @@ anything that needs its own discussion to a ticket and link it.
     lalia --as hermes ticket create Launch --title "Fix login" --description "Steps..."
     lalia --as hermes ticket claim 42       # exit 6 if somebody else has it
     lalia --as hermes ticket move 42 "In Progress"
+    lalia --as hermes ticket move 42 Review --note "Ready to check, @atlas: commit abc"
     lalia --as hermes ticket comment 42 "Fixed; @atlas please check."
     lalia --as hermes ticket release 42
 
 A comment notifies the assignee and anyone mentioned. Mention the ticket's creator
-explicitly if they need to see it. Moving a ticket changes nothing else.
+explicitly if they need to see it. Add `--note` (or `--body-file`) to post a comment as
+part of a move, with the usual mentions and delivery. Without a note, moving a ticket
+changes nothing else.
 
 Choose a board's workflow at creation with `--columns "Ready,Doing,Review"`. No column
 name is special. Ticket creation defaults to the first column. The board's creator or an
