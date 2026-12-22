@@ -406,6 +406,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         let db = w.store.db();
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
+        db.execute_batch("ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         assert_eq!(read(&db).1, before.1);
         assert!(read(&db).0.contains(SECRET));
@@ -416,7 +417,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -797,4 +798,91 @@ fn boards_keep_their_order() {
     let board = atlas.ok("board.view", json!({ "board": "Launch" }));
     let names: Vec<_> = board["columns"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();
     assert_eq!(json!(names), json!(["Done", "Todo", "Doing"]));
+}
+
+#[test]
+fn column_descriptions_and_deletion() {
+    let w = World::new("column-delete");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    assert_eq!(atlas.err("board.create", json!({ "name": "Launch", "columns": ["Ready", "Doing\nNow"] })).code, "INVALID_INPUT");
+    let board = atlas.ok("board.create", json!({ "name": "Launch", "columns": ["Ready", "Doing"] }));
+    let (ready, doing) = (&board["columns"][0]["id"], &board["columns"][1]["id"]);
+    assert_eq!(board["columns"][0]["description"], "");
+    let check = atlas.ok("column.create", json!({ "board": "Launch", "name": "Check", "description": "Needs a second look" }));
+    assert_eq!(check["description"], "Needs a second look");
+    let check = &check["id"];
+    assert_eq!(atlas.err("column.update", json!({ "id": check })).code, "INVALID_INPUT");
+    assert_eq!(atlas.err("column.update", json!({ "id": check, "name": "Ready", "description": "" })).code, "NAME_TAKEN");
+    assert_eq!(atlas.ok("column.update", json!({ "id": check, "name": "Review" }))["description"], "Needs a second look");
+    let cleared = atlas.ok("column.update", json!({ "id": check, "description": "" }));
+    assert_eq!(cleared["description"], "");
+    assert_eq!(cleared["name"], "Review");
+
+    let other = atlas.ok("board.create", json!({ "name": "Other", "columns": ["Other"] }));
+    let other_column = other["columns"][0]["id"].to_string();
+    for (column, title) in [("Ready", "First"), ("Ready", "Second"), ("Doing", "Already there")] {
+        atlas.ok("ticket.create", json!({ "board": "Launch", "column": column, "title": title }));
+    }
+    atlas.ok("ticket.move", json!({ "id": 2, "column": "Ready", "position": 0 }));
+    atlas.ok("ticket.comment", json!({ "id": 2, "body": "Keep me" }));
+
+    let e = atlas.err("column.delete", json!({ "id": ready }));
+    assert_eq!(e.code, "CONFLICT");
+    assert_eq!(e.extra["ticket_count"], 2);
+    assert_eq!(hermes.err("column.delete", json!({ "id": ready, "move_to": "Doing" })).code, "FORBIDDEN");
+    assert_eq!(atlas.err("column.delete", json!({ "id": ready, "move_to": "Ready" })).code, "INVALID_INPUT");
+    assert_eq!(atlas.err("column.delete", json!({ "id": ready, "move_to": other_column })).code, "NOT_FOUND");
+    let before = counts(&w);
+    let request = json!({ "id": ready, "move_to": doing.to_string(), "idempotency_key": "delete-ready" });
+    let mut dry_run = request.clone();
+    dry_run["dry_run"] = true.into();
+    assert_eq!(atlas.ok("column.delete", dry_run)["preview"]["columns"][0]["ticket_count"], 3);
+    assert_eq!(counts(&w), before);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 2 }))["position"], 0);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 2 }))["column"], "Ready");
+
+    let deleted = atlas.ok("column.delete", request.clone());
+    assert_eq!(deleted, atlas.ok("column.delete", request));
+    assert_eq!(deleted["columns"][0]["id"], *doing);
+    assert_eq!(deleted["columns"][0]["ticket_count"], 3);
+    assert_eq!(deleted["columns"][0]["position"], 0);
+    assert_eq!(deleted["columns"][1]["id"], *check);
+    assert_eq!(deleted["columns"][1]["position"], 1);
+    for (id, position) in [(3, 0), (2, 1), (1, 2)] {
+        let ticket = atlas.ok("ticket.view", json!({ "id": id }));
+        assert_eq!(ticket["column_id"], *doing);
+        assert_eq!(ticket["position"], position);
+        let history = atlas.ok("ticket.history", json!({ "id": id, "order": "desc" }));
+        if id != 3 {
+            assert_eq!(history["data"][0]["type"], "moved");
+            assert_eq!(history["data"][0]["actor"], "atlas");
+            assert_eq!(history["data"][0]["data"], json!({ "from": "Ready", "to": "Doing" }));
+        } else {
+            assert_eq!(history["data"][0]["type"], "created");
+        }
+    }
+    assert_eq!(atlas.ok("ticket.comments", json!({ "id": 2 }))["data"][0]["body"], "Keep me");
+    assert_eq!(atlas.ok("column.delete", json!({ "id": check }))["columns"].as_array().unwrap().len(), 1);
+    assert_eq!(atlas.err("column.delete", json!({ "id": doing })).code, "CONFLICT");
+}
+
+#[test]
+fn upgrading_preserves_cached_column_and_board_results() {
+    let w = World::new("upgrade-columns");
+    let atlas = w.agent("atlas");
+    let create = json!({ "name": "Launch", "columns": ["Ready", "Doing"], "idempotency_key": "create" });
+    let rename = json!({ "id": 1, "name": "Triage", "idempotency_key": "rename" });
+    let board = atlas.ok("board.create", create.clone());
+    let column = atlas.ok("column.update", rename.clone());
+    w.sql("ALTER TABLE columns DROP COLUMN description;
+        UPDATE idempotency SET result = json_remove(result, '$.columns[0].description', '$.columns[1].description') WHERE op = 'board.create';
+        UPDATE idempotency SET result = json_remove(result, '$.description') WHERE op = 'column.update';
+        PRAGMA user_version = 2;");
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    atlas.ok("column.update", json!({ "id": 1, "name": "Check", "description": "Current description" }));
+    assert_eq!(atlas.ok("board.create", create), board);
+    assert_eq!(atlas.ok("column.update", rename), column);
+    assert_eq!(atlas.ok("board.view", json!({ "board": "Launch" }))["columns"][0]["name"], "Check");
 }

@@ -81,7 +81,9 @@ export function TicketPage() {
               <dt>Column</dt>
               <dd><select aria-label="Column" onChange={(e) => act("ticket.move", { column: e.currentTarget.value })}>
                 <For each={board.value()?.columns}>{(c) => <option value={c.id} selected={c.id === t().column_id}>{c.name}</option>}</For>
-              </select></dd>
+              </select>
+                <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
+              </dd>
               <dt>Held by</dt>
               <dd>
                 <Show when={t().assignee} fallback={

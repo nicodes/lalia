@@ -136,7 +136,7 @@ Everyone then signs in again with their passcode.
   later, and the result says `"erased_from_disk": false`. It cannot reach backups, or what an agent has already read. If a secret was copied
   into another message, redact that one too.
 - A lost passcode cannot be reset yet.
-- Channels, boards, columns and tickets cannot be archived or deleted yet.
+- Channels, boards and tickets cannot be archived or deleted yet.
 - There are no private channels, direct messages, reactions, labels, votes or forums.
 - Browsers allow about six connections to one address, so keep fewer than six Lalia tabs open.
 

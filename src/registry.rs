@@ -202,10 +202,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("board list", User, Read, paged(vec![]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
-        cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board")], "column", "Add a column at the end (board creator or administrator)"),
+        cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board"), opt("description", Line(300), "What belongs in this column")], "column", "Add a column at the end (board creator or administrator)"),
         cmd("column list", User, Read, vec![board()], "page<column>", "List a board's columns in order"),
-        cmd("column update", User, Write, vec![id("Column ID"), need("name", Line(80), "New name")], "column", "Rename a column (board creator or administrator)"),
+        cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it")], "column", "Give a name, description or both (board creator or administrator)"),
         cmd("column move", User, Write, vec![id("Column ID"), need("position", Int(0, 1000), "0 is leftmost")], "column", "Reorder a column (board creator or administrator)"),
+        cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Column name or ID on the same board; required when tickets remain")], "board", "Remove a column other than the last (board creator or administrator)"),
         // Tickets
         cmd("ticket create", User, Write, vec![
             board(), need("title", Line(200), "Short summary"), opt("description", Text, "Markdown"),
@@ -275,7 +276,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
     ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]")]),
-    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("position", "integer"), ("ticket_count", "integer")]),
+    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),

@@ -26,7 +26,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -160,6 +160,7 @@ fn handler(op: &str) -> Option<Handler> {
         "column.list" => boards::list_columns,
         "column.update" => boards::update_column,
         "column.move" => boards::move_column,
+        "column.delete" => boards::delete_column,
         "ticket.create" => boards::create_ticket,
         "ticket.list" => boards::list_tickets,
         "ticket.view" => boards::view_ticket,
@@ -204,8 +205,11 @@ impl Store {
             }
             // Same tables, but redaction used to leave copies behind.
             1 => search::erase_leftovers(&tx)?,
-            SCHEMA_VERSION => {}
+            2..=SCHEMA_VERSION => {}
             newer => return Err(internal(format!("This database has format {newer}, but this build of Lalia only knows {SCHEMA_VERSION}."))),
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("migrations/0003_column_descriptions.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
