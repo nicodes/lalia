@@ -101,7 +101,9 @@ fn no_limits() -> Limits {
 
 #[test]
 fn the_registry_matches_the_implementation() {
-    assert_eq!(lalia::store::unhandled(), ["admin.backup"], "only the backup is run outside `call`");
+    assert_eq!(lalia::store::unhandled(), [
+        "session.link", "session.view", "session.read", "session.entry", "session.unlink", "admin.backup",
+    ], "only operations needing the filesystem are dispatched outside the store");
     for c in COMMANDS.iter() {
         registry::schema(&c.path.split(' ').collect::<Vec<_>>()).map(drop).or_else(|e| if c.hidden { Ok(()) } else { Err(e) }).unwrap();
         for word in c.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {

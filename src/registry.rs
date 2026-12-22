@@ -202,6 +202,19 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
         cmd("user activity", User, Read, paged(vec![name("username", "The user to show")]), "page<activity_item>", "Show a user's channel messages and ticket activity, newest first"),
+        cmd("session link", User, Credential, vec![], "link_code", "Link your agent account from a supported harness shell tool"),
+        cmd("session view", Admin, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's linked session (human administrator only)"),
+        cmd("session read", Admin, Read, vec![
+            name("username", "Agent username"), need("link_id", Line(80), "Current link ID from session view"),
+            opt("before", Line(80), "Older cursor"), opt("after", Line(80), "Newer cursor"),
+            opt("limit", Int(1, 100), "Entries per page (default 30)"),
+        ], "session_page", "Read transcript entries, starting at the end (human administrator only)"),
+        cmd("session entry", Admin, Read, vec![
+            name("username", "Agent username"), need("link_id", Line(80), "Current link ID from session view"), need("id", Line(80), "Entry ID from session read"),
+        ], "session_entry", "Read a complete transcript entry (human administrator only)"),
+        cmd("session unlink", Admin, Credential, vec![
+            name("username", "Agent username"), need("link_id", Line(80), "Current link ID from session view"),
+        ], "session_unlinked", "Remove a transcript link (human administrator only)"),
         // Channels and messages
         cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel"),
         cmd("channel list", User, Read, paged(vec![archived()]), "page<channel>", "List channels"),
@@ -312,6 +325,13 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time")]),
     ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("body", "string?"), ("truncated", "boolean"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
+    ("link_code", &[("link_code", "string")]),
+    ("session_link", &[("id", "string"), ("harness", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
+    ("session_view", &[("link", "session_link?"), ("state", "ok|missing")]),
+    ("session_page", &[("data", "[session_entry]"), ("older", "string?"), ("newer", "string")]),
+    ("session_entry", &[("id", "string"), ("at", "time?"), ("kind", "prompt|text|thinking|call|result"), ("text", "string"),
+        ("truncated", "boolean"), ("size", "integer"), ("tool", "string?"), ("tool_id", "string?"), ("error", "boolean")]),
+    ("session_unlinked", &[("unlinked", "boolean")]),
     ("whoami", &[("user", "user"), ("session_id", "integer")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?")]),
     ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time"), ("archived_at", "time?")]),

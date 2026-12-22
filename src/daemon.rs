@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
+use crate::agent_sessions::Sessions;
 use crate::error::{Error, Res, internal, invalid, not_found};
 use crate::files::{self, Home};
 use crate::store::{Actor, Event, Registration, Store, hash, secret};
@@ -33,6 +34,7 @@ struct Ui;
 #[derive(Clone)]
 struct App {
     store: Arc<Store>,
+    sessions: Arc<Sessions>,
     port: u16,
     control: Arc<str>,
     closing: watch::Sender<bool>,
@@ -57,7 +59,7 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     files::write_private(&home.control(), control.as_bytes())?;
     let url = format!("http://127.0.0.1:{port}");
     let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
-    let app = App { store, port, control: control.into(), closing: watch::channel(false).0 };
+    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(), closing: watch::channel(false).0 };
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(async {
@@ -81,6 +83,15 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 store.check_online();
+            }
+        });
+        let links = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let (store, sessions) = (links.store.clone(), links.sessions.clone());
+                // No paths, code or transcript text in daemon logs.
+                let _ = blocking(move || sessions.scan(&store)).await;
             }
         });
         // Announced only now that requests will be answered.
@@ -198,6 +209,9 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
     let token = token(&headers);
     if op == "inbox.next" {
         return next(app, token, input).await.map(Json);
+    }
+    if op.starts_with("session.") {
+        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await.map(Json);
     }
     let store = app.store.clone();
     let result = blocking(move || {
@@ -382,7 +396,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut store = Store::open(&dir.join("lalia.db")).unwrap();
             store.online_for = online_for;
-            Self(App { store: Arc::new(store), port: 1, control: "x".into(), closing: watch::channel(false).0 }, dir)
+            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(), closing: watch::channel(false).0 }, dir)
         }
         fn join(&self, name: &str) -> String {
             self.0.store.register(name, false).unwrap().token
