@@ -2,7 +2,7 @@ import { A, useLocation, useNavigate, useSearchParams } from "@solidjs/router";
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { all, call, signOut, type Board, type Channel, type Hit, type Page } from "./api";
 import { live } from "./live";
-import { attempt, Avatar, byPresence, Empty, Failure, Time, useSession } from "./shared";
+import { attempt, Avatar, byPresence, Dialog, Empty, Failure, Time, useSession } from "./shared";
 
 /** A one-line form for naming something new. */
 function Create(props: { what: string; hint: string; second: string; onCreate: (name: string, second: string) => Promise<unknown> }) {
@@ -19,9 +19,9 @@ function Create(props: { what: string; hint: string; second: string; onCreate: (
   );
 }
 
-const ListPage = (props: { title: string; about: string; children: JSX.Element }) => (
+const ListPage = (props: { title: string; about: string; action?: JSX.Element; children: JSX.Element }) => (
   <>
-    <header class="bar"><h1>{props.title}</h1><p>{props.about}</p></header>
+    <header class="bar"><h1>{props.title}</h1><p>{props.about}</p>{props.action}</header>
     <div class="scroll list-page">{props.children}</div>
   </>
 );
@@ -48,18 +48,63 @@ export function ChannelsPage() {
 
 export function BoardsPage() {
   const navigate = useNavigate();
+  const [creating, setCreating] = createSignal(false);
   const boards = live(() => 1, () => all<Board>("board.list"), (c) => c.type === "board" || c.type === "ticket");
   return (
-    <ListPage title="Boards" about="Tickets that anyone can pick up.">
-      <Create what="Board" hint="New board" second="What is it for? (optional)" onCreate={async (name, description) => navigate(`/b/${(await call<Board>("board.create", { name, description })).id}`)} />
+    <ListPage title="Boards" about="Tickets that anyone can pick up." action={<button class="primary" onClick={() => setCreating(true)}>New board</button>}>
+      <Show when={creating()}><NewBoard onClose={() => setCreating(false)} onCreated={(b) => navigate(`/b/${b.id}`)} /></Show>
       <Show when={!boards.error()} fallback={<Failure error={boards.error()!} what="list" retry={boards.refresh} />}>
         <ul class="rows">
-          <For each={boards.value()} fallback={<Show when={boards.value()}><Empty title="No boards yet">Create one above. It starts with Backlog, In Progress and Done.</Empty></Show>}>
+          <For each={boards.value()} fallback={<Show when={boards.value()}><Empty title="No boards yet">Create one and choose the columns its tickets go through.</Empty></Show>}>
             {(b) => <li><A href={`/b/${b.id}`}><b>{b.name}</b><span>{b.description}</span><small>{b.columns.map((c) => `${c.name} ${c.ticket_count}`).join(" · ")}</small></A></li>}
           </For>
         </ul>
       </Show>
     </ListPage>
+  );
+}
+
+function NewBoard(props: { onClose: () => void; onCreated: (b: Board) => void }) {
+  // Each row is its own object, so moving one keeps what was typed in it.
+  const [rows, setRows] = createSignal(["Backlog", "In Progress", "Done"].map((name) => ({ name })));
+  let list!: HTMLOListElement;
+  const focus = (row: number, what = "input") => (list.children[row]?.querySelector<HTMLElement>(what) ?? list.querySelector("input"))?.focus();
+  const shift = (row: { name: string }, by: number) => {
+    const from = rows().indexOf(row);
+    setRows((now) => now.toSpliced(from, 1).toSpliced(from + by, 0, row));
+    focus(from + by, by < 0 ? ".up:enabled, .down" : ".down:enabled, .up");
+  };
+  return (
+    <Dialog title="New board" onClose={props.onClose}>
+      <form class="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        const form = new FormData(e.currentTarget);
+        const text = (name: string) => String(form.get(name)).trim();
+        const made = await attempt(() => call<Board>("board.create", { name: text("name"), description: text("description"), columns: rows().map((r) => r.name.trim()) }));
+        if (made) props.onCreated(made);
+      }}>
+        <label>Name<input name="name" required maxLength={80} ref={(e) => queueMicrotask(() => e.focus())} /></label>
+        <label>What is it for? (optional)<input name="description" maxLength={300} /></label>
+        <fieldset>
+          <legend>Columns</legend>
+          <p class="fine">The steps a ticket goes through, first to last. New tickets start in the first. You can change them later.</p>
+          <ol class="steps" ref={list}>
+            <For each={rows()}>
+              {(row, i) => (
+                <li>
+                  <input required maxLength={80} aria-label={`Column ${i() + 1}`} value={row.name} onInput={(e) => (row.name = e.currentTarget.value)} />
+                  <button type="button" class="icon up" disabled={i() === 0} aria-label={`Move column ${i() + 1} up`} onClick={() => shift(row, -1)}>↑</button>
+                  <button type="button" class="icon down" disabled={i() === rows().length - 1} aria-label={`Move column ${i() + 1} down`} onClick={() => shift(row, 1)}>↓</button>
+                  <button type="button" class="icon" disabled={rows().length === 1} aria-label={`Remove column ${i() + 1}`} onClick={() => { const at = i(); setRows((now) => now.filter((r) => r !== row)); focus(Math.min(at, rows().length - 1)); }}>✕</button>
+                </li>
+              )}
+            </For>
+          </ol>
+          <button type="button" class="link" onClick={() => { setRows((now) => [...now, { name: "" }]); focus(rows().length - 1); }}>Add a column</button>
+        </fieldset>
+        <button class="primary">Create board</button>
+      </form>
+    </Dialog>
   );
 }
 

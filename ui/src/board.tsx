@@ -2,7 +2,7 @@ import { A, useNavigate, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { all, call, type Board, type Column, type Delivery, type Ticket } from "./api";
 import { live } from "./live";
-import { attempt, Avatar, Dialog, Failure, sayDelivery, useSession } from "./shared";
+import { attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession } from "./shared";
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
@@ -10,6 +10,10 @@ export function BoardPage() {
   const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
   const tickets = live(() => params.id, (id) => all<Ticket>("ticket.list", { board: id }), (c) => c.type === "ticket" && String(c.board_id) === params.id);
   const [creating, setCreating] = createSignal(false);
+  const [asking, setAsking] = createSignal<{ to: "edit" | "delete"; column: number } | { to: "add"; column?: undefined }>();
+  const asked = (to: "edit" | "delete") => (asking()?.to === to ? columns().find((c) => c.id === asking()!.column) : undefined);
+  const [lifted, setLifted] = createSignal<Column>();
+  const [gap, setGap] = createSignal<number>();
   const [dragged, setDragged] = createSignal<Ticket>();
   const [target, setTarget] = createSignal<{ column: number; index: number }>();
   const [spoken, setSpoken] = createSignal("");
@@ -66,6 +70,43 @@ export function BoardPage() {
     if (ticket && at) void move(ticket, column, at.index);
   };
 
+  /** `index` counts the other columns, like a card's position. */
+  const moveColumn = async (column: Column, index: number) => {
+    const others = columns().filter((c) => c.id !== column.id);
+    if (index < 0 || index > others.length || columns()[index]?.id === column.id) return;
+    const order = others.toSpliced(index, 0, column);
+    board.set((now) => ({ ...now!, columns: order.map((c, position) => ({ ...now!.columns.find((o) => o.id === c.id)!, position })) }));
+    setSpoken(`Moved ${column.name} to position ${index + 1} of ${order.length}`);
+    if (!(await attempt(() => call("column.move", { id: column.id, position: index })))) await board.refresh();
+  };
+  const stepColumn = (column: Column, step: number) => {
+    const done = moveColumn(column, columns().findIndex((c) => c.id === column.id) + step);
+    document.querySelector<HTMLElement>(`#c${column.id} summary`)?.focus();
+    return done;
+  };
+  const overBoard = (e: DragEvent) => {
+    if (!lifted()) return;
+    e.preventDefault();
+    const boxes = [...(e.currentTarget as HTMLElement).querySelectorAll(".column:not(.lifted)")].map((c) => c.getBoundingClientRect());
+    const index = boxes.findIndex((box) => e.clientX < box.left + box.width / 2);
+    setGap(index < 0 ? boxes.length : index);
+  };
+  const dropColumn = (e: DragEvent) => {
+    const [column, at] = [lifted(), gap()];
+    if (!column) return;
+    e.preventDefault();
+    setLifted(undefined);
+    setGap(undefined);
+    if (at !== undefined) void moveColumn(column, at);
+  };
+  /** Which edge of a column shows where the lifted one would land. */
+  const edge = (column: Column) => {
+    const [held, at] = [lifted(), gap()];
+    if (!held || at === undefined || columns()[at]?.id === held.id) return;
+    const others = columns().filter((c) => c.id !== held.id);
+    return others[at]?.id === column.id ? "before" : at === others.length && others.at(-1)?.id === column.id ? "after" : undefined;
+  };
+
   return (
     <Show when={!board.error()} fallback={<Failure error={board.error()!} what="board" retry={board.refresh} />}>
       <header class="bar">
@@ -74,15 +115,39 @@ export function BoardPage() {
         <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
       </header>
       <p class="sr" aria-live="assertive">{spoken()}</p>
-      <div class="board">
+      <div class="board" onDragOver={overBoard} onDrop={dropColumn} onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setGap(undefined)}>
         <For each={columns()}>
           {(column) => {
             const cards = () => inColumn().get(column.id) ?? [];
             const marker = (i: number) => target()?.column === column.id && target()!.index === cards().slice(0, i).filter((t) => t.id !== dragged()?.id).length && cards()[i]?.id !== dragged()?.id;
             return (
-              <section class="column" aria-label={column.name} classList={{ target: target()?.column === column.id }} onDragOver={(e) => over(e, column)} onDrop={(e) => drop(e, column)}
+              <section class="column" aria-label={column.name} id={`c${column.id}`} classList={{ target: target()?.column === column.id, lifted: lifted()?.id === column.id, before: edge(column) === "before", after: edge(column) === "after" }} onDragOver={(e) => over(e, column)} onDrop={(e) => drop(e, column)}
                 onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setTarget(undefined)}>
-                <h2>{column.name} <span>{cards().length}</span></h2>
+                <header draggable={mayManage()} onDragEnd={() => { setLifted(undefined); setGap(undefined); }} onDragStart={(e) => {
+                  const box = e.currentTarget.parentElement!.getBoundingClientRect();
+                  e.dataTransfer!.effectAllowed = "move";
+                  e.dataTransfer!.setData("text/plain", column.name);
+                  e.dataTransfer!.setDragImage(e.currentTarget.parentElement!, e.clientX - box.left, e.clientY - box.top);
+                  setLifted(column);
+                }}>
+                  <h2>{column.name} <span>{cards().length}</span></h2>
+                  <Show when={mayManage()}>
+                    <div onKeyDown={(e) => {
+                      const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+                      if (!e.shiftKey || !step) return;
+                      e.preventDefault();
+                      void stepColumn(column, step);
+                    }}>
+                      <Menu label={`Change ${column.name}`}>
+                        <button onClick={() => setAsking({ to: "edit", column: column.id })}>Edit</button>
+                        <button disabled={column.id === columns()[0]?.id} onClick={() => stepColumn(column, -1)}>Move left</button>
+                        <button disabled={column.id === columns().at(-1)?.id} onClick={() => stepColumn(column, 1)}>Move right</button>
+                        <button class="danger" disabled={columns().length < 2} title={columns().length < 2 ? "A board needs at least one column" : undefined} onClick={() => setAsking({ to: "delete", column: column.id })}>Delete</button>
+                      </Menu>
+                    </div>
+                  </Show>
+                  <Show when={column.description}><p>{column.description}</p></Show>
+                </header>
                 <ul>
                   <For each={cards()}>
                     {(ticket, i) => (
@@ -114,27 +179,70 @@ export function BoardPage() {
             );
           }}
         </For>
-        <Show when={mayManage() && board.value()}><AddColumn board={board.value()!} /></Show>
+        <Show when={mayManage() && board.value()}><button class="add-column" onClick={() => setAsking({ to: "add" })}>Add column</button></Show>
       </div>
-      <p class="keys" id="move-help">Drag a card to move it, or focus one and press Shift with an arrow key.</p>
+      <p class="keys" id="move-help">Drag a card to move it, or focus one and press Shift with an arrow key.<Show when={mayManage()}> Columns move the same way, by their heading or its menu.</Show></p>
+      <Show when={asking()?.to === "add"}><ColumnForm board={board.value()!} onClose={() => setAsking(undefined)} onAdded={async (id) => {
+        await board.refresh();
+        document.getElementById(`c${id}`)?.scrollIntoView({ inline: "nearest", block: "nearest" });
+      }} /></Show>
+      <Show when={asked("edit")}>{(column) => <ColumnForm board={board.value()!} column={column()} onClose={() => setAsking(undefined)} />}</Show>
+      <Show when={asked("delete")}>{(column) => <DeleteColumn column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} onClose={() => setAsking(undefined)} />}</Show>
       <Show when={creating()}><NewTicket board={board.value()} onClose={() => setCreating(false)} onCreated={() => {}} /></Show>
     </Show>
   );
 }
 
-function AddColumn(props: { board: Board }) {
-  const [open, setOpen] = createSignal(false);
+/** Add a column, or change `column`. */
+function ColumnForm(props: { board: Board; column?: Column; onClose: () => void; onAdded?: (id: number) => unknown }) {
+  // What it was when the form opened: somebody else's change must not replace what is being typed.
+  const before = { name: props.column?.name ?? "", description: props.column?.description ?? "" };
   return (
-    <Show when={open()} fallback={<button class="add-column" onClick={() => setOpen(true)}>Add column</button>}>
-      <form class="add-column" onSubmit={async (e) => {
+    <Dialog title={props.column ? "Edit column" : "Add column"} onClose={props.onClose}>
+      <form class="stack" onSubmit={async (e) => {
         e.preventDefault();
-        const name = String(new FormData(e.currentTarget).get("name"));
-        if (await attempt(() => call("column.create", { board: String(props.board.id), name }))) setOpen(false);
+        const form = new FormData(e.currentTarget);
+        const now = { name: String(form.get("name")).trim(), description: String(form.get("description")).trim() };
+        const changed = Object.fromEntries(Object.entries(now).filter(([key, text]) => text !== before[key as keyof typeof before]));
+        const done = !props.column ? await attempt(() => call<Column>("column.create", { board: String(props.board.id), ...changed }))
+          : !Object.keys(changed).length || await attempt(() => call<Column>("column.update", { id: props.column!.id, ...changed }));
+        if (!done) return;
+        if (done !== true && !props.column) void props.onAdded?.(done.id);
+        props.onClose();
       }}>
-        <input name="name" aria-label="Column name" placeholder="Column name" required ref={(e) => queueMicrotask(() => e.focus())} onKeyDown={(e) => e.key === "Escape" && setOpen(false)} />
-        <button class="primary">Add</button>
+        <label>Name<input name="name" required maxLength={80} value={before.name} ref={(e) => queueMicrotask(() => e.focus())} /></label>
+        <label>What belongs here? (optional)<input name="description" maxLength={300} value={before.description} placeholder="Finished, not yet checked" /></label>
+        <button class="primary">{props.column ? "Save" : "Add column"}</button>
       </form>
-    </Show>
+    </Dialog>
+  );
+}
+
+function DeleteColumn(props: { column: Column; columns: Column[]; count: number; onClose: () => void }) {
+  const others = () => props.columns.filter((c) => c.id !== props.column.id);
+  // The neighbour on the left is the likeliest home, or on the right for the first column.
+  const likely = props.columns[props.columns.findIndex((c) => c.id === props.column.id) - 1]?.id ?? others()[0]?.id;
+  const [to, setTo] = createSignal(likely);
+  const home = () => others().find((c) => c.id === to()) ?? others()[0];
+  const tickets = () => (props.count === 1 ? "1 ticket" : `${props.count} tickets`);
+  return (
+    <Dialog title={`Delete ${props.column.name}?`} onClose={props.onClose}>
+      <form class="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        const [name, moved, target] = [props.column.name, props.count && tickets(), home()];
+        if (!(await attempt(() => call("column.delete", { id: props.column.id, move_to: moved ? String(target!.id) : null })))) return;
+        say(moved ? `Deleted ${name} and moved ${moved} to ${target!.name}.` : `Deleted ${name}.`);
+        props.onClose();
+      }}>
+        <Show when={props.count} fallback={<p>It has no tickets.</p>}>
+          <p>Its {tickets()} will move to the bottom of another column, in the same order.</p>
+          <label>Move {tickets()} to<select onChange={(e) => setTo(Number(e.currentTarget.value))}>
+            <For each={others()}>{(c) => <option value={c.id} selected={c.id === home()?.id}>{c.name}</option>}</For>
+          </select></label>
+        </Show>
+        <div class="row"><button class="primary">{props.count ? "Move and delete" : "Delete column"}</button><button type="button" onClick={(e) => e.currentTarget.closest("dialog")!.close()}>Cancel</button></div>
+      </form>
+    </Dialog>
   );
 }
 

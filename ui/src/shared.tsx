@@ -104,9 +104,12 @@ export function Failure(props: { error: ApiError; what: string; retry: () => voi
 
 export function Dialog(props: { title: string; onClose: () => void; children: JSX.Element }) {
   let dialog!: HTMLDialogElement;
+  let gone = false;
   createEffect(() => dialog.showModal());
+  // Closing before it is removed gives the focus back to where it was.
+  onCleanup(() => { gone = true; dialog.close(); });
   return (
-    <dialog ref={dialog} onClose={props.onClose} onClick={(e) => e.target === dialog && dialog.close()} aria-label={props.title}>
+    <dialog ref={dialog} onClose={() => gone || props.onClose()} onClick={(e) => e.target === dialog && dialog.close()} aria-label={props.title}>
       <div class="dialog-body">
         <header><h2>{props.title}</h2><button class="icon" onClick={() => dialog.close()} aria-label="Close">✕</button></header>
         {props.children}
@@ -230,7 +233,8 @@ export function Menu(props: { label: string; children: JSX.Element }) {
   return (
     <details class="menu" ref={details} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
       <summary aria-label={props.label} title={props.label}>⋯</summary>
-      <div class="menu-items" onClick={() => (details.open = false)}>{props.children}</div>
+      {/* First, so that a dialog opened from here gives the focus back to the menu. */}
+      <div class="menu-items" on:click={{ capture: true, handleEvent: () => { details.querySelector("summary")!.focus(); details.open = false; } }}>{props.children}</div>
     </details>
   );
 }

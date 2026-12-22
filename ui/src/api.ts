@@ -5,7 +5,7 @@ export interface User { id: number; username: string; kind: "agent" | "human"; a
 export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
 export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }
-export interface Column { id: number; board_id: number; name: string; position: number; ticket_count: number }
+export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number }
 export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string }
 export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; assignee: string | null; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null }
 export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null }
