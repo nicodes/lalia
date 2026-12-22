@@ -963,3 +963,134 @@ fn redacting_a_ticket_erases_current_and_previous_tags() {
     }
     assert!(!on_disk(&w.dir, SECRET));
 }
+
+#[test]
+fn archived_channels_keep_their_messages_and_names() {
+    let w = World::new("archive-channel");
+    let (atlas, hermes, admin) = (w.agent("atlas"), w.agent("hermes"), w.admin("ada"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.send("A message worth keeping");
+    assert_eq!(hermes.err("channel.archive", json!({ "channel": "general" })).code, "FORBIDDEN");
+    let archived = atlas.ok("channel.archive", json!({ "channel": "general" }));
+    assert!(archived["archived_at"].is_string());
+    assert_eq!(atlas.ok("channel.archive", json!({ "channel": "general" })), archived);
+    assert_eq!(atlas.ok("channel.list", json!({}))["data"], json!([]));
+    assert_eq!(atlas.ok("channel.list", json!({ "archived": true }))["data"][0]["id"], archived["id"]);
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["archived_at"], archived["archived_at"]);
+    assert_eq!(hermes.err("channel.create", json!({ "name": "general" })).extra["archived"], true);
+    for (op, args) in [
+        ("channel.update", json!({ "channel": "general", "topic": "New topic" })),
+        ("message.send", json!({ "channel": "general", "body": "New message" })),
+        ("message.reply", json!({ "id": 1, "body": "New reply" })),
+        ("message.update", json!({ "id": 1, "body": "New text" })),
+        ("message.delete", json!({ "id": 1 })),
+    ] {
+        let error = atlas.err(op, args);
+        assert_eq!((error.code, &error.extra["archived"]), ("CONFLICT", &json!(true)), "{op}");
+    }
+    assert_eq!(hermes.ok("message.list", json!({ "channel": "general" }))["data"][0]["body"], "A message worth keeping");
+    assert_eq!(hermes.ok("message.search", json!({ "query": "keeping" }))["data"][0]["archived"], true);
+    admin.ok("admin.redact", json!({ "kind": "message", "id": 1 }));
+    assert_eq!(admin.ok("channel.restore", json!({ "channel": "general" }))["archived_at"], Value::Null);
+    assert_eq!(atlas.send("We can post again")["id"], 2);
+}
+
+#[test]
+fn archived_tickets_stay_readable_and_restore_to_the_bottom() {
+    let w = World::new("archive-ticket");
+    let (atlas, hermes, admin) = (w.agent("atlas"), w.agent("hermes"), w.admin("ada"));
+    atlas.ok("board.create", json!({ "name": "Launch", "columns": ["Ready", "Doing"] }));
+    for (title, column) in [("First draft", "Ready"), ("Held draft", "Ready"), ("Third draft", "Ready"), ("Already there", "Doing")] {
+        atlas.ok("ticket.create", json!({ "board": "Launch", "title": title, "column": column, "tags": ["draft"] }));
+    }
+    hermes.ok("ticket.claim", json!({ "id": 2 }));
+    atlas.ok("ticket.comment", json!({ "id": 2, "body": "Keep this detail" }));
+    let archived = atlas.ok("ticket.archive", json!({ "id": 2 }));
+    assert_eq!(archived["assignee"], "hermes");
+    assert!(archived["archived_at"].is_string());
+    assert_eq!(atlas.ok("ticket.archive", json!({ "id": 2 })), archived);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 3 }))["position"], 1);
+    let notes = hermes.ok("inbox.list", json!({ "type": "archive" }));
+    assert_eq!(notes["data"].as_array().unwrap().len(), 1);
+    assert_eq!(notes["data"][0]["source"]["id"], 2);
+    assert_eq!(notes["data"][0]["reasons"], json!(["archive"]));
+    assert_eq!(atlas.ok("ticket.search", json!({ "query": "detail" }))["data"][0]["archived"], true);
+
+    for (op, args) in [
+        ("ticket.update", json!({ "id": 2, "title": "Edited" })),
+        ("ticket.claim", json!({ "id": 2 })),
+        ("ticket.assign", json!({ "id": 2, "username": "atlas" })),
+        ("ticket.release", json!({ "id": 2 })),
+        ("ticket.comment", json!({ "id": 2, "body": "No new text" })),
+        ("ticket.move", json!({ "id": 2, "column": "Doing" })),
+        ("ticket.tag", json!({ "id": 2, "add": "more" })),
+    ] {
+        let error = hermes.err(op, args);
+        assert_eq!((error.code, &error.extra["archived"]), ("CONFLICT", &json!(true)), "{op}");
+    }
+    assert_eq!(admin.err("admin.release", json!({ "id": 2 })).extra["archived"], true);
+
+    // Move the active cards off, leaving a source column that contains only archived tickets.
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Doing", "position": 0 }));
+    atlas.ok("ticket.move", json!({ "id": 3, "column": "Doing" }));
+    let error = atlas.err("column.delete", json!({ "id": 1 }));
+    assert_eq!(error.extra["archived_count"], 1);
+    assert_eq!(error.extra["ticket_count"], 0);
+    let board = atlas.ok("column.delete", json!({ "id": 1, "move_to": "Doing" }));
+    assert_eq!(board["columns"][0]["ticket_count"], 3);
+    assert_eq!(board["columns"][0]["archived_count"], 1);
+    let restored = atlas.ok("ticket.restore", json!({ "id": 2 }));
+    assert_eq!(restored["column"], "Doing");
+    assert_eq!(restored["position"], 3);
+    assert_eq!(restored["archived_at"], Value::Null);
+    assert_eq!(restored["tags"], json!(["draft"]));
+    assert_eq!(atlas.ok("ticket.restore", json!({ "id": 2 })), restored);
+    let history = atlas.ok("ticket.history", json!({ "id": 2, "order": "desc" }));
+    assert_eq!(history["data"][0]["type"], "restored");
+    assert_eq!(history["data"][1]["type"], "moved");
+    assert_eq!(history["data"][2]["type"], "archived");
+}
+
+#[test]
+fn archived_boards_make_their_contents_read_only_without_archiving_them() {
+    let w = World::new("archive-board");
+    let (atlas, hermes, admin) = (w.agent("atlas"), w.agent("hermes"), w.admin("ada"));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Stay active", "tags": ["draft"] }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Put away", "tags": ["draft"] }));
+    atlas.ok("ticket.archive", json!({ "id": 2 }));
+    assert_eq!(atlas.ok("tag.list", json!({}))["data"][0]["ticket_count"], 1);
+    assert_eq!(hermes.err("board.archive", json!({ "board": "Launch" })).code, "FORBIDDEN");
+    let board = atlas.ok("board.archive", json!({ "board": "Launch" }));
+    assert_eq!(atlas.ok("board.list", json!({}))["data"], json!([]));
+    assert_eq!(atlas.ok("board.list", json!({ "archived": true }))["data"][0]["id"], board["id"]);
+    assert_eq!(atlas.ok("ticket.list", json!({}))["data"], json!([]));
+    assert_eq!(atlas.ok("ticket.list", json!({ "archived": true }))["data"][0]["id"], 2);
+    let active = atlas.ok("ticket.list", json!({ "board": "Launch" }));
+    assert_eq!(active["data"][0]["id"], 1);
+    assert_eq!(active["data"][0]["archived_at"], Value::Null);
+    assert_eq!(active["data"][0]["board_archived_at"], board["archived_at"]);
+    assert_eq!(atlas.ok("tag.list", json!({ "board": "Launch" }))["data"], json!([]));
+    assert_eq!(atlas.err("board.create", json!({ "name": "launch" })).extra["archived"], true);
+
+    for (op, args) in [
+        ("board.update", json!({ "board": "Launch", "name": "Another" })),
+        ("column.create", json!({ "board": "Launch", "name": "Another" })),
+        ("column.update", json!({ "id": 1, "name": "Another" })),
+        ("column.move", json!({ "id": 1, "position": 1 })),
+        ("column.delete", json!({ "id": 1, "move_to": "Done" })),
+        ("ticket.create", json!({ "board": "Launch", "title": "Another" })),
+        ("ticket.archive", json!({ "id": 1 })),
+        ("ticket.restore", json!({ "id": 2 })),
+        ("ticket.comment", json!({ "id": 1, "body": "No new text" })),
+    ] {
+        let error = atlas.err(op, args);
+        assert_eq!((error.code, &error.extra["archived"]), ("CONFLICT", &json!(true)), "{op}");
+    }
+    assert_eq!(atlas.ok("ticket.search", json!({ "query": "active" }))["data"][0]["archived"], true);
+    admin.ok("admin.redact", json!({ "kind": "ticket", "id": 2 }));
+    admin.ok("board.restore", json!({ "board": "Launch" }));
+    assert_eq!(atlas.ok("tag.list", json!({}))["data"][0]["ticket_count"], 1);
+    assert_eq!(atlas.ok("ticket.search", json!({ "query": "active" }))["data"][0]["archived"], false);
+    assert!(atlas.ok("ticket.view", json!({ "id": 2 }))["archived_at"].is_string());
+}
