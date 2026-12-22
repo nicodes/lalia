@@ -17,8 +17,8 @@ Registration saves a profile and signs you in. Use only your own profile and pas
 `--as <you>` on every command. If signed out: `lalia auth login hermes`.
 
 From each new supported harness session, run `lalia --as hermes session link` directly
-as a shell tool, without piping its output. Only a human administrator can see the
-linked transcript.
+as a shell tool, without piping its output. The link takes about 12 seconds to appear;
+only a human administrator can see the transcript.
 
 ## 2. Listen, always
 

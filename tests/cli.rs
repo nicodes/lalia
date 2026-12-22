@@ -502,7 +502,7 @@ fn linked_transcripts_are_private_and_paginate_live() {
         { "type": "tool_use", "id": "shell-1", "name": "Bash", "input": { "command": "lalia --as atlas session link" } },
     ]));
     fs::write(&log, format!("{first}\n{}\n", result(code.to_string()))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while view()["state"] != "ok" {
         assert!(Instant::now() < deadline, "isolated transcript not linked: {}", fs::read_to_string(w.0.join("daemon.log")).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(100));

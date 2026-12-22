@@ -14,10 +14,10 @@ use crate::registry;
 use crate::store::{Store, secret, stamp};
 use crate::transcripts::{self, Location};
 
-const VALID_FOR: TimeDelta = TimeDelta::minutes(2);
-// Give the harness time to append tool results, including any duplicate views of the
-// same result, before attempting to resolve a new code.
-const SETTLE: Duration = Duration::from_secs(4);
+// Give the harness a fixed window to append the result and any delayed projections.
+// Do not make any transcript readable under this binding until the window closes.
+const DISCOVERY_WINDOW: TimeDelta = TimeDelta::seconds(12);
+const SCAN_RETRY_WINDOW: TimeDelta = TimeDelta::minutes(1);
 
 #[derive(Clone)]
 struct Pending {
@@ -107,12 +107,15 @@ impl Sessions {
     }
 
     pub fn scan(&self, store: &Store) -> Res<()> {
+        self.scan_due(store, Utc::now())
+    }
+
+    fn scan_due(&self, store: &Store, now: DateTime<Utc>) -> Res<()> {
         let Some(home) = &self.home else { return Ok(()) };
-        let now = Utc::now();
         let active = {
             let mut pending = self.pending.lock().expect("session links mutex");
-            pending.retain(|_, p| now - p.issued < VALID_FOR);
-            pending.iter().filter(|(_, p)| (now - p.issued).to_std().is_ok_and(|age| age >= SETTLE))
+            pending.retain(|_, p| now - p.issued < DISCOVERY_WINDOW + SCAN_RETRY_WINDOW);
+            pending.iter().filter(|(_, p)| now - p.issued >= DISCOVERY_WINDOW)
                 .map(|(&user, p)| (p.code.clone(), (user, p.clone()))).collect::<HashMap<_, _>>()
         };
         let Some(first) = active.values().map(|(_, p)| p.issued).min() else { return Ok(()) };
@@ -129,7 +132,10 @@ impl Sessions {
                 return;
             };
             for (code, at) in codes {
-                if let Some((user, p)) = active.get(&code) && at.timestamp_millis() >= p.issued.timestamp_millis() {
+                if let Some((user, p)) = active.get(&code)
+                    && at.timestamp_millis() >= p.issued.timestamp_millis()
+                    && at.timestamp_millis() < (p.issued + DISCOVERY_WINDOW).timestamp_millis()
+                {
                     if let Some(previous) = matches.insert(*user, location.clone()) && previous != location {
                         ambiguous.insert(*user);
                     }
@@ -140,13 +146,11 @@ impl Sessions {
             return Ok(());
         }
         let mut pending = self.pending.lock().expect("session links mutex");
-        for (_, (user, request)) in active {
-            if !pending.get(&user).is_some_and(|current| current.code == request.code && Utc::now() - current.issued < VALID_FOR) {
+        for (user, request) in active.into_values() {
+            if !pending.get(&user).is_some_and(|current| current.code == request.code) {
                 continue;
             }
-            if ambiguous.contains(&user) {
-                pending.remove(&user);
-            } else if let Some(location) = matches.remove(&user) {
+            if !ambiguous.contains(&user) && let Some(location) = matches.remove(&user) {
                 let db = store.db();
                 db.execute(
                     "INSERT INTO transcript_links (user_id, link_id, project, session, subagent, device, inode, linked_at)
@@ -159,8 +163,8 @@ impl Sessions {
                     params![user, secret(), location.project, location.session, location.subagent,
                         location.device, location.inode, stamp(Utc::now()), request.session],
                 )?;
-                pending.remove(&user);
             }
+            pending.remove(&user);
         }
         Ok(())
     }
@@ -196,26 +200,26 @@ mod tests {
         let user = registration.user["id"].as_i64().unwrap();
         let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default() };
         let code = sessions.call(&store, Some(&registration.token), "session.link", json!({})).unwrap();
-        sessions.pending.lock().unwrap().get_mut(&user).unwrap().issued -= TimeDelta::seconds(10);
-        let record = |block| json!({
-            "type": "user", "timestamp": stamp(Utc::now()), "message": { "content": [block] },
+        let issued = sessions.pending.lock().unwrap()[&user].issued;
+        let record = |at, block| json!({
+            "type": "user", "timestamp": stamp(at), "message": { "content": [block] },
         });
-        let untrusted = record(json!({ "type": "text", "text": code.to_string() }));
+        let untrusted = record(issued, json!({ "type": "text", "text": code.to_string() }));
         fs::write(project.join("prompt.jsonl"), format!("{untrusted}\n")).unwrap();
-        sessions.scan(&store).unwrap();
-        assert!(load(&store, user).unwrap().is_none());
-        assert!(sessions.pending.lock().unwrap().contains_key(&user));
 
-        let result = record(json!({ "type": "tool_result", "tool_use_id": "tool-1", "content": code.to_string() }));
+        let result = |at| record(at, json!({ "type": "tool_result", "tool_use_id": "tool-1", "content": code.to_string() }));
         let parent = project.join("parent.jsonl");
         let child = subagents.join("agent-child.jsonl");
-        fs::write(&parent, format!("{result}\n")).unwrap();
-        fs::write(&child, format!("{result}\n")).unwrap();
-        sessions.scan(&store).unwrap();
+        fs::write(&parent, format!("{}\n", result(issued + TimeDelta::seconds(1)))).unwrap();
+        sessions.scan_due(&store, issued + TimeDelta::seconds(7)).unwrap();
+        assert!(load(&store, user).unwrap().is_none(), "the early parent result is not published");
+        assert!(sessions.pending.lock().unwrap().contains_key(&user));
+        fs::write(&child, format!("{}\n", result(issued + TimeDelta::seconds(9)))).unwrap();
+        sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
         assert!(load(&store, user).unwrap().is_none());
         assert!(!sessions.pending.lock().unwrap().contains_key(&user));
         fs::remove_file(parent).unwrap();
-        sessions.scan(&store).unwrap();
+        sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
         assert!(load(&store, user).unwrap().is_none(), "an ambiguous code cannot later be replayed");
         drop(store);
         fs::remove_dir_all(home).unwrap();
