@@ -2,6 +2,7 @@ import { A, useNavigate, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { all, call, type Board, type Column, type Delivery, type Ticket } from "./api";
 import { live } from "./live";
+import { TagField, useTagFilter } from "./tags";
 import { attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession } from "./shared";
 
 export function BoardPage() {
@@ -27,10 +28,20 @@ export function BoardPage() {
     return map;
   });
 
-  /** Move at once on screen, then for real; a failure puts everything back. */
+  const filter = useTagFilter();
+  const matches = (t: Ticket) => filter.chosen().every((tag) => t.tags.includes(tag));
+  const visible = (column: number) => (inColumn().get(column) ?? []).filter(matches);
+  const found = () => (tickets.value() ?? []).filter(matches).length;
+
+  /**
+   * Move at once on screen, then for real; a failure puts everything back. `index` counts the
+   * cards on screen, so past a filter it means next to the neighbours one can see.
+   */
   const move = async (ticket: Ticket, column: Column, index: number) => {
     const siblings = inColumn().get(column.id)!.filter((t) => t.id !== ticket.id);
-    const position = Math.max(0, Math.min(index, siblings.length));
+    const seen = siblings.filter(matches);
+    const place = Math.max(0, Math.min(index, seen.length));
+    const position = index === Infinity || !seen.length ? siblings.length : place < seen.length ? siblings.indexOf(seen[place]!) : siblings.indexOf(seen.at(-1)!) + 1;
     if (column.id === ticket.column_id && position === ticket.position) return;
     const order = siblings.toSpliced(position, 0, ticket);
     tickets.set((now) => now!.map((t) => {
@@ -50,7 +61,7 @@ export function BoardPage() {
     const at = columns().findIndex((c) => c.id === ticket.column_id);
     const column = columns()[at + (sideways ?? 0)];
     if (!column) return;
-    const done = move(ticket, column, ticket.position + (along ?? 0));
+    const done = move(ticket, column, visible(ticket.column_id).findIndex((t) => t.id === ticket.id) + (along ?? 0));
     document.getElementById(`t${ticket.id}`)?.focus();
     await done;
   };
@@ -114,11 +125,20 @@ export function BoardPage() {
         <p>{board.value()?.description}</p>
         <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
       </header>
+      <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
+        <div class="filter-bar">
+          <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
+          <Show when={filter.chosen().length}>
+            <span role="status">{found()} of {tickets.value()?.length ?? 0} tickets</span>
+            <A href={`/tickets?tags=${encodeURIComponent(filter.chosen().join(","))}`}>Look on all boards</A>
+          </Show>
+        </div>
+      </Show>
       <p class="sr" aria-live="assertive">{spoken()}</p>
       <div class="board" onDragOver={overBoard} onDrop={dropColumn} onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setGap(undefined)}>
         <For each={columns()}>
           {(column) => {
-            const cards = () => inColumn().get(column.id) ?? [];
+            const cards = createMemo(() => visible(column.id));
             const marker = (i: number) => target()?.column === column.id && target()!.index === cards().slice(0, i).filter((t) => t.id !== dragged()?.id).length && cards()[i]?.id !== dragged()?.id;
             return (
               <section class="column" aria-label={column.name} id={`c${column.id}`} classList={{ target: target()?.column === column.id, lifted: lifted()?.id === column.id, before: edge(column) === "before", after: edge(column) === "after" }} onDragOver={(e) => over(e, column)} onDrop={(e) => drop(e, column)}
@@ -157,6 +177,9 @@ export function BoardPage() {
                           onDragStart={(e) => { e.dataTransfer!.effectAllowed = "move"; e.dataTransfer!.setData("text/plain", `#${ticket.id}`); setDragged(ticket); }}
                           onDragEnd={() => { setDragged(undefined); setTarget(undefined); }}>
                           <A id={`t${ticket.id}`} href={`/t/${ticket.id}`} draggable={false} onKeyDown={(e) => nudge(e, ticket)} aria-describedby="move-help">{ticket.title}</A>
+                          <Show when={ticket.tags.length}>
+                            <p class="tags"><For each={ticket.tags}>{(tag) => <button class="tag" aria-pressed={filter.chosen().includes(tag)} title={filter.chosen().includes(tag) ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter.toggle(tag)}>{tag}</button>}</For></p>
+                          </Show>
                           <footer>
                             <span class="number">#{ticket.id}</span>
                             <Show when={ticket.comment_count}><span title="Comments">{ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}</span></Show>
@@ -173,7 +196,7 @@ export function BoardPage() {
                     )}
                   </For>
                   <Show when={marker(cards().length)}><li><div class="slot" /></li></Show>
-                  <Show when={tickets.value() && !cards().length && !marker(0)}><li class="column-empty">No tickets</li></Show>
+                  <Show when={tickets.value() && !cards().length && !marker(0)}><li class="column-empty">{inColumn().get(column.id)?.length ? "None with these tags" : "No tickets"}</li></Show>
                 </ul>
               </section>
             );
@@ -256,6 +279,7 @@ export function NewTicket(props: { board?: Board; title?: string; description?: 
   const { users } = useSession();
   const navigate = useNavigate();
   const boards = live(() => 1, () => all<Board>("board.list"), () => false);
+  const [tags, setTags] = createSignal<string[]>([]);
   return (
     <Dialog title="New ticket" onClose={props.onClose}>
       <Show when={props.board || boards.value()?.length !== 0} fallback={<p>There is no board yet. <button class="link" onClick={() => navigate("/boards")}>Create one</button></p>}>
@@ -264,7 +288,7 @@ export function NewTicket(props: { board?: Board; title?: string; description?: 
           const form = new FormData(e.currentTarget);
           const text = (name: string) => String(form.get(name) ?? "") || null;
           const made = await attempt(() => call<Ticket & Delivery>("ticket.create", {
-            board: String(props.board?.id ?? form.get("board")), title: text("title"), description: text("description"), assign: text("assign"),
+            board: String(props.board?.id ?? form.get("board")), title: text("title"), description: text("description"), assign: text("assign"), tags: tags().length ? tags() : null,
           }));
           if (!made) return;
           sayDelivery(made);
@@ -274,6 +298,7 @@ export function NewTicket(props: { board?: Board; title?: string; description?: 
         }}>
           <label>Title<input name="title" required maxLength={200} value={props.title ?? ""} ref={(e) => queueMicrotask(() => e.focus())} /></label>
           <label>Description<textarea name="description" rows="6" placeholder="Markdown. @name notifies somebody.">{props.description}</textarea></label>
+          <div class="field"><span aria-hidden="true">Tags</span><TagField label="Add a tag" create chosen={tags()} onChange={setTags} /></div>
           <div class="row">
             <Show when={!props.board}><label>Board<select name="board"><For each={boards.value()}>{(b) => <option value={b.id}>{b.name}</option>}</For></select></label></Show>
             <label>Assign to<select name="assign"><option value="">Nobody yet</option><For each={users().filter((u) => !u.suspended)}>{(u) => <option>{u.username}</option>}</For></select></label>
