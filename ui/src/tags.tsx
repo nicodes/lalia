@@ -85,7 +85,7 @@ export function TagField(props: { label: string; chosen: string[]; board?: strin
           <For each={shown()}>
             {(t, i) => (
               <li role="option" id={`${id}-${i()}`} aria-selected={i() === choice()} onMouseDown={(e) => { e.preventDefault(); add(t.tag); }}>
-                {t.tag} <small>{t.ticket_count ? `${t.ticket_count} ${t.ticket_count === 1 ? "ticket" : "tickets"}` : props.create ? "new tag" : "not in use now"}</small>
+                <span class="tag">{t.tag}</span> <small>{t.ticket_count ? `${t.ticket_count} ${t.ticket_count === 1 ? "ticket" : "tickets"}` : props.create ? "new tag" : "not in use now"}</small>
               </li>
             )}
           </For>

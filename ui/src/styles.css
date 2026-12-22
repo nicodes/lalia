@@ -10,6 +10,7 @@
   --signal: light-dark(#cf3713, #ff7355);
   --signal-fill: #d8401b;
   --link: light-dark(#2443bd, #97adff);
+  --tag: light-dark(#e2e7f1, #303849);
   --live: light-dark(#0c8a5e, #38c691);
   --warn-wash: light-dark(#fdf0d5, #3a3018);
   --side: #1d2433;
@@ -223,12 +224,14 @@ button.quote:hover { border-color: var(--link); }
 .keys { padding: 0 1.4rem 0.7rem; background: var(--ground); color: var(--soft); font-size: 0.8rem; }
 
 /* Tags */
-.tag { display: inline-flex; align-items: center; max-width: 100%; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 4px; background: var(--wash); color: var(--ink); font-size: 0.8rem; font-weight: 500; line-height: 1.45rem; white-space: normal; overflow-wrap: anywhere; }
-button.tag[aria-pressed="true"] { border-color: var(--link); color: var(--link); }
+/* The radius is half of one line, so a long tag that wraps is still a pill and not an egg. */
+.tag { display: inline-flex; align-items: center; max-width: 100%; padding: 0 0.65rem; border: 1px solid transparent; border-radius: 0.8rem; background: var(--tag); color: var(--ink); font-size: 0.8rem; font-weight: 500; line-height: 1.45rem; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+button.tag[aria-pressed="true"] { border-color: var(--link); background: color-mix(in oklab, var(--link) 14%, var(--raised)); color: var(--link); }
 .tag small { margin-left: 0.4rem; }
 .tag a:hover { text-decoration: underline; }
-.tag button { margin-right: -0.4rem; padding: 0 0.4rem; border: 0; background: none; color: var(--soft); font-size: 0.7rem; }
+.tag button { align-self: stretch; margin-right: -0.65rem; padding: 0 0.6rem 0 0.4rem; border: 0; border-radius: 0 0.8rem 0.8rem 0; background: none; color: var(--soft); font-size: 0.7rem; }
 .tag button:hover { color: var(--ink); }
+.rows .tag { color: var(--ink); }
 .tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .card .tags { margin-top: 0.45rem; }
 .card .tag { position: relative; }
@@ -236,6 +239,7 @@ button.tag[aria-pressed="true"] { border-color: var(--link); color: var(--link);
 .tag-field:focus-within { outline: 2px solid var(--link); outline-offset: 2px; }
 .tag-field.fixed { padding: 0; border: 0; background: none; cursor: auto; }
 .tag-field input { flex: 1 1 7rem; min-width: 0; padding: 0.05rem 0.25rem; border: 0; outline: none; background: none; }
+.tag-field .suggestions small { flex: none; }
 .tag-field .suggestions { color: var(--ink); font-size: 0.92rem; top: calc(100% + 0.3rem); bottom: auto; left: 0; min-width: min(16rem, 100%); max-width: calc(100vw - 2rem); width: max-content; }
 .field { display: grid; gap: 0.25rem; width: 100%; font-size: 0.95rem; }
 .field > span:first-child { font-size: 0.85rem; font-weight: 600; }
