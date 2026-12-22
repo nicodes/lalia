@@ -91,7 +91,9 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let (store, sessions) = (links.store.clone(), links.sessions.clone());
                 // No paths, code or transcript text in daemon logs.
-                let _ = blocking(move || sessions.scan(&store)).await;
+                if let Err(error) = blocking(move || sessions.scan(&store)).await {
+                    eprintln!("session link scan failed: {}", error.code);
+                }
             }
         });
         // Announced only now that requests will be answered.

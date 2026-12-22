@@ -119,10 +119,11 @@ impl Sessions {
         let mut matches = HashMap::<i64, Location>::new();
         let mut ambiguous = HashSet::new();
         let mut incomplete = false;
-        transcripts::candidates(home, SystemTime::from(first), |location, mut file| {
-            // Harnesses generally write millisecond timestamps, while issuance has
-            // sub-millisecond precision.
-            let first_record = DateTime::from_timestamp_millis(first.timestamp_millis()).expect("valid issuance time");
+        // A file's mtime may lag the realtime clock by a filesystem tick. Use it
+        // only to narrow the search; the result record itself still must be new.
+        let since = SystemTime::from(first) - Duration::from_secs(1);
+        let first_record = DateTime::from_timestamp_millis(first.timestamp_millis()).expect("valid issuance time");
+        transcripts::candidates(home, since, |location, mut file| {
             let Ok(codes) = transcripts::codes(&mut file, first_record) else {
                 incomplete = true;
                 return;
