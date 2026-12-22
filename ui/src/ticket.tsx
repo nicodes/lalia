@@ -3,7 +3,7 @@ import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { all, call, type Board, type Comment, type Delivery, type Ticket, type TicketEvent } from "./api";
 import { live } from "./live";
 import { TagField } from "./tags";
-import { attempt, Avatar, Composer, Failure, Markdown, Menu, REDACT_WARNING, sayDelivery, Time, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, Composer, Failure, Markdown, Menu, REDACT_WARNING, sayDelivery, Time, useSession } from "./shared";
 
 export function TicketPage() {
   const params = useParams<{ id: string }>();
@@ -18,6 +18,8 @@ export function TicketPage() {
   createEffect(on([id, () => ticket.value()?.redacted_at], () => setEditing(false)));
 
   const t = () => ticket.value()!;
+  /** Put away itself, or along with its board. */
+  const fixed = () => !!(t().archived_at || t().board_archived_at);
   const involved = () => [t().created_by, ...(t().assignee ? [t().assignee!] : [])];
   const act = (op: string, args: object = {}) => attempt(async () => {
     const done = await call<Ticket & Partial<Delivery>>(op, { id: id(), ...args });
@@ -33,13 +35,19 @@ export function TicketPage() {
           <span class="number">#{t().id}</span>
           <span class="spacer" />
           <Menu label="More actions">
-            <button onClick={() => setEditing(true)}>Edit</button>
-            <Show when={me().admin && t().assignee && t().assignee !== me().username}>
+            <Show when={!fixed()}>
+              <button onClick={() => setEditing(true)}>Edit</button>
+              <button onClick={() => act("ticket.archive")}>Archive</button>
+            </Show>
+            <Show when={!fixed() && me().admin && t().assignee && t().assignee !== me().username}>
               <button onClick={() => { const reason = prompt(`Take this ticket away from ${t().assignee}? You can give a reason.`); if (reason !== null) void act("admin.release", { reason: reason.trim() || null }); }}>Force release</button>
             </Show>
             <Show when={me().admin}><button class="danger" onClick={() => confirm(REDACT_WARNING) && act("admin.redact", { kind: "ticket" })}>Redact</button></Show>
           </Menu>
         </header>
+        <Show when={t().board_archived_at} fallback={<Show when={t().archived_at}>{(at) => <ArchivedNote what="ticket" at={at()} restore={() => act("ticket.restore")} />}</Show>}>
+          {(at) => <ArchivedNote what="ticket's board" at={at()}><A href={`/b/${t().board_id}`}>Open the board</A></ArchivedNote>}
+        </Show>
         <div class="scroll ticket">
           <div class="ticket-main">
             <Show when={!editing()} fallback={
@@ -49,13 +57,16 @@ export function TicketPage() {
                 const done = await act("ticket.update", { title: form.get("title"), description: form.get("description") });
                 if (done) { sayDelivery(done as Delivery); setEditing(false); }
               }}>
-                <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
-                <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
-                <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
+                {/* Read-only while archived, but the draft stays. */}
+                <fieldset class="stack" disabled={fixed()}>
+                  <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
+                  <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
+                </fieldset>
+                <div class="row"><button class="primary" disabled={fixed()}>Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
               </form>
             }>
               <h1>{t().title}</h1>
-              <Show when={t().description} fallback={<p class="gone">No description. <button class="link" onClick={() => setEditing(true)}>Add one</button></p>}><Markdown text={t().description} /></Show>
+              <Show when={t().description} fallback={<p class="gone">No description. <Show when={!fixed()}><button class="link" onClick={() => setEditing(true)}>Add one</button></Show></p>}><Markdown text={t().description} /></Show>
             </Show>
 
             <section class="comments" aria-label="Comments">
@@ -73,21 +84,22 @@ export function TicketPage() {
                   )}
                 </For>
               </ol>
-              <Composer label="Write a comment" button="Comment" also={involved()} onSend={async (body) => sayDelivery(await call<Comment & Delivery>("ticket.comment", { id: id(), body }))} />
+              {/* Hidden, not removed: a draft survives until the ticket is restored. */}
+              <div hidden={fixed()}><Composer label="Write a comment" button="Comment" also={involved()} onSend={async (body) => sayDelivery(await call<Comment & Delivery>("ticket.comment", { id: id(), body }))} /></div>
             </section>
           </div>
 
           <aside class="facts">
             <dl>
               <dt>Column</dt>
-              <dd><select aria-label="Column" onChange={(e) => act("ticket.move", { column: e.currentTarget.value })}>
+              <dd><select aria-label="Column" disabled={fixed()} onChange={(e) => act("ticket.move", { column: e.currentTarget.value })}>
                 <For each={board.value()?.columns}>{(c) => <option value={c.id} selected={c.id === t().column_id}>{c.name}</option>}</For>
               </select>
                 <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
               </dd>
               <dt>Held by</dt>
               <dd>
-                <Show when={t().assignee} fallback={
+                <Show when={t().assignee} fallback={fixed() ? "Nobody" :
                   <>
                     <button class="primary" onClick={() => act("ticket.claim")}>Claim it</button>
                     <select aria-label="Assign to" onChange={(e) => { void act("ticket.assign", { username: e.currentTarget.value }); }}>
@@ -98,15 +110,15 @@ export function TicketPage() {
                   {(name) => (
                     <>
                       <span class="person"><Avatar name={name()} />{name()}</span>
-                      <Show when={name() === me().username}><button onClick={() => act("ticket.release")}>Release</button></Show>
+                      <Show when={name() === me().username && !fixed()}><button onClick={() => act("ticket.release")}>Release</button></Show>
                     </>
                   )}
                 </Show>
               </dd>
-              <Show when={!t().redacted_at}>
+              <Show when={!t().redacted_at && (t().tags.length || !fixed())}>
               <dt>Tags</dt>
               <dd class="ticket-tags">
-                <TagField label="Add a tag" create chosen={t().tags} href={(tag) => `/b/${t().board_id}?tags=${encodeURIComponent(tag)}`}
+                <TagField label="Add a tag" create fixed={fixed()} chosen={t().tags} href={(tag) => `${t().archived_at ? `/tickets?archived=1&board=${t().board_id}&` : `/b/${t().board_id}?`}tags=${encodeURIComponent(tag)}`}
                   onChange={(_, { add, remove }) => act("ticket.tag", { add: add ? [add] : null, remove: remove ? [remove] : null })} />
               </dd>
               </Show>
@@ -138,6 +150,8 @@ function describe(e: TicketEvent): string {
       const said = [d.added?.length && `added ${d.added.join(", ")}`, d.removed?.length && `removed ${d.removed.join(", ")}`].filter(Boolean);
       return said.join(" and ") || "changed the tags";
     }
+    case "archived": return "archived it";
+    case "restored": return "restored it";
     case "commented": return "commented";
     case "redacted": return `redacted the ${d.kind}`;
     default: return e.type;

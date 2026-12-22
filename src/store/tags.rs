@@ -27,10 +27,12 @@ pub fn change(ctx: &mut Ctx, ticket: i64, current: &[Value], add: Vec<&str>, rem
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let scope = match args.opt("board") {
         // Resolve to an integer ID before inserting it into the grouping query.
-        Some(board) => format!("JOIN tickets t ON t.id = tt.ticket_id WHERE t.board_id = {}", ctx.container("boards", board)?),
+        Some(board) => format!("AND t.board_id = {}", ctx.container("boards", board)?),
         None => String::new(),
     };
-    let select = format!("SELECT tag, ticket_count FROM (SELECT tag, count(*) AS ticket_count FROM ticket_tags tt {scope} GROUP BY tag)");
+    let select = format!("SELECT tag, ticket_count FROM (
+        SELECT tag, count(*) AS ticket_count FROM ticket_tags tt JOIN tickets t ON t.id = tt.ticket_id JOIN boards b ON b.id = t.board_id
+        WHERE t.archived_at IS NULL AND b.archived_at IS NULL {scope} GROUP BY tag)");
     ctx.page_by::<String>(args, &select, "tag", Filter::default(), false, |_, r| {
         Ok(json!({ "tag": r.get::<_, String>(0)?, "ticket_count": r.get::<_, i64>(1)? }))
     })

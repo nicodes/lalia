@@ -1,9 +1,13 @@
 use super::*;
 
 const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, f.content, d.created_at,
-    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE d.kind = 'message' AND m.id = d.item_id),
-    CASE d.kind WHEN 'ticket' THEN d.item_id WHEN 'comment' THEN (SELECT ticket_id FROM comments WHERE id = d.item_id) END
-    FROM documents d JOIN documents_fts f ON f.rowid = d.id JOIN users u ON u.id = d.author_id";
+    c.name, t.id, (c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR b.archived_at IS NOT NULL)
+    FROM documents d JOIN documents_fts f ON f.rowid = d.id JOIN users u ON u.id = d.author_id
+    LEFT JOIN messages m ON d.kind = 'message' AND m.id = d.item_id
+    LEFT JOIN channels c ON c.id = m.channel_id
+    LEFT JOIN comments k ON d.kind = 'comment' AND k.id = d.item_id
+    LEFT JOIN tickets t ON t.id = CASE d.kind WHEN 'ticket' THEN d.item_id WHEN 'comment' THEN k.ticket_id END
+    LEFT JOIN boards b ON b.id = t.board_id";
 
 fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     let mut filter = Filter::default();
@@ -20,6 +24,7 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
         Ok(json!({
             "kind": r.get::<_, String>(1)?, "id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
             "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
+            "archived": r.get::<_, bool>(8)?,
         }))
     })
 }

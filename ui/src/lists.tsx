@@ -27,6 +27,29 @@ const ListPage = (props: { title: string; about: string; action?: JSX.Element; c
   </>
 );
 
+/** What was put away, out of the way until somebody opens it. */
+function PutAway<T extends { id: number; archived_at: string | null; created_by: string }>(props: { what: "channel" | "board"; href: (item: T) => string; name: (item: T) => JSX.Element }) {
+  const { me } = useSession();
+  const items = live(() => 1, () => all<T>(`${props.what}.list`, { archived: true }), (c) => c.type === (props.what === "board" ? "board" : "channels"));
+  return (
+    <Show when={items.value()?.length}>
+      <details class="put-away">
+        <summary>Archived {props.what}s <span>{items.value()!.length}</span></summary>
+        <ul class="rows">
+          <For each={items.value()}>
+            {(item) => (
+              <li>
+                <A href={props.href(item)}><b>{props.name(item)}</b><span>Archived <Time at={item.archived_at!} /></span></A>
+                <Show when={me().admin || item.created_by === me().username}><button onClick={() => attempt(() => call(`${props.what}.restore`, { [props.what]: String(item.id) }))}>Restore</button></Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </details>
+    </Show>
+  );
+}
+
 export function ChannelsPage() {
   const navigate = useNavigate();
   const channels = live(() => 1, () => all<Channel>("channel.list"), (c) => c.type === "channels" || c.type === "message");
@@ -42,6 +65,7 @@ export function ChannelsPage() {
             {(c) => <li><A href={`/c/${c.name}`}><b><span class="mark">#</span>{c.name}</b><span>{c.topic}</span><small>{c.message_count} {c.message_count === 1 ? "message" : "messages"}<Show when={c.last_message_at}>, last <Time at={c.last_message_at!} /></Show></small></A></li>}
           </For>
         </ul>
+        <PutAway<Channel> what="channel" href={(c) => `/c/${c.name}`} name={(c) => <><span class="mark">#</span>{c.name}</>} />
       </Show>
     </ListPage>
   );
@@ -60,6 +84,7 @@ export function BoardsPage() {
             {(b) => <li><A href={`/b/${b.id}`}><b>{b.name}</b><span>{b.description}</span><small>{b.columns.map((c) => `${c.name} ${c.ticket_count}`).join(" · ")}</small></A></li>}
           </For>
         </ul>
+        <PutAway<Board> what="board" href={(b) => `/b/${b.id}`} name={(b) => b.name} />
       </Show>
     </ListPage>
   );
@@ -158,30 +183,34 @@ async function some<T>(pages: number, op: string, args: object): Promise<Page<T>
 /** Tickets on every board, narrowed by tags, board and holder. */
 export function TicketsPage() {
   const { users } = useSession();
-  const [params, setParams] = useSearchParams<{ board?: string; held?: string }>();
+  const [params, setParams] = useSearchParams<{ board?: string; held?: string; archived?: string }>();
   const filter = useTagFilter();
   const [pages, setPages] = createSignal(1);
-  const boards = live(() => 1, () => all<Board>("board.list"), (c) => c.type === "board");
-  const tags = allTags();
-  const tickets = live(() => JSON.stringify({ board: params.board, held: params.held, tags: filter.chosen(), pages: pages() }), () =>
+  const boards = live(() => 1, async () => (await Promise.all([false, true].map((archived) => all<Board>("board.list", { archived })))).flat(), (c) => c.type === "board");
+  const tags = allTags(() => params.board);
+  const tickets = live(() => JSON.stringify({ board: params.board, held: params.held, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
     some<Ticket>(pages(), "ticket.list", {
       board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
-      assign: params.held && params.held !== "-" ? params.held : null, unassigned: params.held === "-",
+      assign: params.held && params.held !== "-" ? params.held : null, unassigned: params.held === "-", archived: !!params.archived,
     }), (c) => c.type === "ticket" || c.type === "board" || c.type === "redacted");
-  createEffect(on([() => params.board, () => params.held, () => filter.chosen().join()], () => setPages(1), { defer: true }));
+  createEffect(on([() => params.board, () => params.held, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
   return (
     <ListPage title="Tickets" about="On every board, by tag.">
       <div class="create">
-        <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
+        <TagField label="Filter by tag" board={params.board} chosen={filter.chosen()} onChange={filter.choose} />
         <select aria-label="Board" onChange={(e) => setParams({ board: e.currentTarget.value || undefined })}>
-          <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}</option>}</For>
+          <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}{b.archived_at ? " (archived)" : ""}</option>}</For>
         </select>
         <select aria-label="Held by" onChange={(e) => setParams({ held: e.currentTarget.value || undefined })}>
           <option value="">Held by anyone</option><option value="-" selected={params.held === "-"}>Held by nobody</option>
           <For each={users()}>{(u) => <option value={u.username} selected={u.username === params.held}>Held by {u.username}</option>}</For>
         </select>
+        <div class="switch" role="group" aria-label="Show">
+          <button aria-pressed={!params.archived} onClick={() => setParams({ archived: undefined })}>Current</button>
+          <button aria-pressed={!!params.archived} onClick={() => setParams({ archived: "1" })}>Archived</button>
+        </div>
       </div>
-      <Show when={!filter.chosen().length && tags.value()?.length}>
+      <Show when={!filter.chosen().length && !params.archived && tags.value()?.length}>
         <section class="tags-in-use" aria-label="Tags in use">
           <h2>Tags in use</h2>
           <p class="tags"><For each={tags.value()}>{(t) => <button class="tag" onClick={() => filter.toggle(t.tag)}>{t.tag} <small>{t.ticket_count}</small></button>}</For></p>
@@ -191,7 +220,7 @@ export function TicketsPage() {
         <Show when={tickets.value()}>
           {(page) => (
             <ul class="rows tickets">
-              <For each={page().data} fallback={<Empty title="No tickets match" />}>
+              <For each={page().data} fallback={<Empty title={params.archived ? "No archived tickets here" : "No tickets match"} />}>
                 {(t) => (
                   <li><A href={`/t/${t.id}`}>
                     <b><span class="number">#{t.id}</span> {t.title}</b>
@@ -214,7 +243,7 @@ export function SearchPage() {
   const [pages, setPages] = createSignal(1);
   const hits = live(() => (params.q ? { q: params.q, pages: pages() } : undefined), async ({ q, pages }) => {
     return some<Hit>(pages, "search", { query: q });
-  }, (c) => c.type === "redacted");
+  }, (c) => ["redacted", "channels", "board", "ticket"].includes(c.type));
   return (
     <ListPage title="Search" about="Messages, tickets and comments as they are now. Your inbox has its own search.">
       <form class="create" role="search" onSubmit={(e) => { e.preventDefault(); setPages(1); setParams({ q: String(new FormData(e.currentTarget).get("q")).trim() || undefined }); }}>
@@ -228,7 +257,7 @@ export function SearchPage() {
               <For each={page().data} fallback={<Empty title={`Nothing contains “${params.q}”`} />}>
                 {(h) => (
                   <li><A href={h.kind === "message" ? `/c/${h.channel}?m=${h.id}` : `/t/${h.ticket_id}`}>
-                    <b>{h.kind === "message" ? `#${h.channel}` : `${h.kind === "comment" ? "Comment on" : "Ticket"} #${h.ticket_id}`}</b><span>{h.preview}</span><small>{h.author}, <Time at={h.created_at} /></small>
+                    <b>{h.kind === "message" ? `#${h.channel}` : `${h.kind === "comment" ? "Comment on" : "Ticket"} #${h.ticket_id}`}</b><span>{h.preview}</span><small>{h.archived ? "Archived. " : ""}{h.author}, <Time at={h.created_at} /></small>
                   </A></li>
                 )}
               </For>

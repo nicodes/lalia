@@ -2,18 +2,18 @@
 import { createSignal } from "solid-js";
 
 export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string }
-export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null }
+export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null; archived_at: string | null }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
 export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }
-export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number }
-export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string }
-export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignee: string | null; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null }
+export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number }
+export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string; archived_at: string | null }
+export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignee: string | null; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null }
 export interface Tag { tag: string; ticket_count: number }
 export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null }
 export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
-export type Reason = "mention" | "reply" | "assignment" | "comment";
+export type Reason = "mention" | "reply" | "assignment" | "comment" | "archive";
 export interface Notification { id: number; reasons: Reason[]; from: string; source: { kind: "message" | "ticket" | "comment"; id: number; channel?: string; ticket_id?: number; board?: string }; source_state: "available" | "edited" | "deleted" | "redacted"; content: string; truncated: boolean; created_at: string; read_at: string | null }
-export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string }
+export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string; archived: boolean }
 export interface Page<T> { data: T[]; next_cursor: string | null }
 export interface Delivery { notified: string[]; unresolved_mentions: string[] }
 

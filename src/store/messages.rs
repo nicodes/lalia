@@ -2,13 +2,14 @@ use super::*;
 
 const CHANNEL: &str = "SELECT c.id, c.name, c.topic, u.name, c.created_at,
     (SELECT count(*) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL),
-    (SELECT max(created_at) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL)
+    (SELECT max(created_at) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL), c.archived_at
     FROM channels c JOIN users u ON u.id = c.created_by";
 
 fn channel_json(r: &Row) -> Res<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?, "created_by": r.get::<_, String>(3)?,
         "message_count": r.get::<_, i64>(5)?, "last_message_at": r.get::<_, Option<String>>(6)?, "created_at": r.get::<_, String>(4)?,
+        "archived_at": r.get::<_, Option<String>>(7)?,
     }))
 }
 
@@ -19,6 +20,7 @@ fn load_channel(ctx: &Ctx, id: i64) -> Res<Value> {
 pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let name = args.str("name").trim_start_matches('#');
     check_container_name(name, true)?;
+    archives::reserve_name(ctx, "channels", name, "Channel")?;
     ctx.tx
         .execute("INSERT INTO channels (name, topic, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("topic"), ctx.me.id, ctx.now])
         .map_err(taken("Channel", name))?;
@@ -28,7 +30,9 @@ pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.page(args, CHANNEL, "c.id", Filter::default(), false, |_, r| channel_json(r))
+    let mut filter = Filter::default();
+    filter.raw(archives::state("c.archived_at", args.flag("archived")));
+    ctx.page(args, CHANNEL, "c.id", filter, false, |_, r| channel_json(r))
 }
 
 pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -38,8 +42,10 @@ pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn update_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.container("channels", args.str("channel"))?;
     ctx.manage("channels", id)?;
+    archives::require_active(ctx, "channels", id, "This channel")?;
     if let Some(name) = args.opt("name") {
         check_container_name(name, true)?;
+        archives::reserve_name(ctx, "channels", name, "Channel")?;
         ctx.tx.execute("UPDATE channels SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Channel", name))?;
     }
     if let Some(topic) = args.opt("topic") {
@@ -47,6 +53,22 @@ pub fn update_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     ctx.emit(json!({ "type": "channels" }));
     load_channel(ctx, id)
+}
+
+fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
+    let id = ctx.container("channels", args.str("channel"))?;
+    if archives::set_container(ctx, "channels", id, archived)? {
+        ctx.emit(json!({ "type": "channels" }));
+    }
+    load_channel(ctx, id)
+}
+
+pub fn archive_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_archived(ctx, args, true)
+}
+
+pub fn restore_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    set_archived(ctx, args, false)
 }
 
 const MESSAGE: &str = "SELECT m.id, c.name, m.channel_id, u.name, m.body, m.created_at, m.edited_at, m.deleted_at, m.redacted_at,
@@ -101,16 +123,19 @@ fn source(message: &Value) -> Value {
 
 pub fn send(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let channel = ctx.container("channels", args.str("channel"))?;
+    archives::require_active(ctx, "channels", channel, "This channel")?;
     post(ctx, channel, args.str("body"), None)
 }
 
 pub fn reply(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let original = load(ctx, args.id())?;
+    let channel = original["channel_id"].as_i64().unwrap_or_default();
+    archives::require_active(ctx, "channels", channel, "This channel")?;
     if !original["deleted_at"].is_null() {
         return Err(Error::new("CONFLICT", format!("Message {} was deleted.", args.id())));
     }
     let author = ctx.user_id(original["author"].as_str().unwrap_or_default())?;
-    post(ctx, original["channel_id"].as_i64().unwrap_or_default(), args.str("body"), Some((args.id(), author)))
+    post(ctx, channel, args.str("body"), Some((args.id(), author)))
 }
 
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -134,6 +159,7 @@ fn mine(ctx: &Ctx, id: i64, verb: &str) -> Res<Value> {
     if message["author"] != ctx.me.name.as_str() {
         return Err(Error::new("FORBIDDEN", format!("Only the author can {verb} message {id}.")));
     }
+    archives::require_active(ctx, "channels", message["channel_id"].as_i64().unwrap_or_default(), "This channel")?;
     Ok(message)
 }
 

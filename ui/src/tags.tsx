@@ -7,8 +7,8 @@ import { live } from "./live";
 /** What the daemon would store. A space becomes a hyphen, so that nobody has to know the rule. */
 const tidy = (text: string) => text.trim().toLowerCase().replace(/\s+/g, "-");
 
-/** Tags in use, the most used first. */
-export const allTags = () => live(() => 1, async () => (await all<Tag>("tag.list")).sort((a, b) => b.ticket_count - a.ticket_count), (c) => c.type === "ticket" || c.type === "redacted");
+/** Tags in use, on one board or all, the most used first. */
+export const allTags = (board?: () => string | undefined) => live(() => board?.() ?? "", async (board) => (await all<Tag>("tag.list", { board: board || null })).sort((a, b) => b.ticket_count - a.ticket_count), (c) => ["ticket", "board", "redacted"].includes(c.type));
 
 /** The tags in the address, so that a filtered view can be linked to and gone back to. */
 export function useTagFilter() {
@@ -22,11 +22,12 @@ export function useTagFilter() {
 
 /**
  * Chosen tags, and a field to add one from those in use. With `create` it also takes new
- * ones; what was typed comes first, so Enter never swaps it for something similar.
+ * ones; what was typed comes first, so Enter never swaps it for something similar. A filter
+ * offers it last: only archived tickets may have it, and those are not counted as in use.
  */
-export function TagField(props: { label: string; chosen: string[]; create?: boolean; href?: (tag: string) => string; onChange: (tags: string[], changed: { add?: string; remove?: string }) => unknown }) {
+export function TagField(props: { label: string; chosen: string[]; board?: string; create?: boolean; fixed?: boolean; href?: (tag: string) => string; onChange: (tags: string[], changed: { add?: string; remove?: string }) => unknown }) {
   const id = createUniqueId();
-  const known = allTags();
+  const known = allTags(() => props.board);
   const [text, setText] = createSignal("");
   const [open, setOpen] = createSignal(false);
   const [choice, setChoice] = createSignal(0);
@@ -36,8 +37,8 @@ export function TagField(props: { label: string; chosen: string[]; create?: bool
     const typed = tidy(text());
     const free = (known.value() ?? []).filter((t) => !props.chosen.includes(t.tag));
     const found = free.filter((t) => t.tag.includes(typed)).sort((a, b) => Number(b.tag === typed) - Number(a.tag === typed) || Number(b.tag.startsWith(typed)) - Number(a.tag.startsWith(typed))).slice(0, 7);
-    const fresh = props.create && typed && !props.chosen.includes(typed) && !free.some((t) => t.tag === typed);
-    return [...(fresh ? [{ tag: typed, ticket_count: 0 }] : []), ...found];
+    const fresh = typed && !props.chosen.includes(typed) && !free.some((t) => t.tag === typed) ? [{ tag: typed, ticket_count: 0 }] : [];
+    return props.create ? [...fresh, ...found] : [...found, ...fresh];
   };
   const shown = () => (open() ? options() : []);
   const write = (value: string) => { input.value = value; setText(value); setChoice(0); };
@@ -60,8 +61,7 @@ export function TagField(props: { label: string; chosen: string[]; create?: bool
       const picked = shown()[choice()];
       if (picked) add(picked.tag);
     } else if (e.key === "," && text().trim()) {
-      const typed = tidy(text());
-      if (props.create || options().some((t) => t.tag === typed)) add(typed);
+      add(tidy(text()));
     } else if (e.key === "Escape" && (text() || shown().length)) {
       write("");
       setOpen(false);
@@ -72,20 +72,20 @@ export function TagField(props: { label: string; chosen: string[]; create?: bool
   };
 
   return (
-    <div class="tag-field" onClick={(e) => e.target === e.currentTarget && input.focus()}>
+    <div class="tag-field" classList={{ fixed: props.fixed }} onClick={(e) => e.target === e.currentTarget && !props.fixed && input.focus()}>
       <For each={props.chosen}>
-        {(tag) => <span class="tag"><Show when={props.href} fallback={tag}>{(href) => <A href={href()(tag)} title="Show tickets with this tag">{tag}</A>}</Show><button type="button" aria-label={`Remove ${tag}`} onClick={() => remove(tag)}>✕</button></span>}
+        {(tag) => <span class="tag"><Show when={props.href} fallback={tag}>{(href) => <A href={href()(tag)} title="Show tickets with this tag">{tag}</A>}</Show><Show when={!props.fixed}><button type="button" aria-label={`Remove ${tag}`} onClick={() => remove(tag)}>✕</button></Show></span>}
       </For>
-      <input ref={input} aria-label={props.label} placeholder={props.label} maxLength={40} autocomplete="off" autocapitalize="none" spellcheck={false}
+      <Show when={!props.fixed}><input ref={input} aria-label={props.label} placeholder={props.label} maxLength={40} autocomplete="off" autocapitalize="none" spellcheck={false}
         role="combobox" aria-expanded={shown().length > 0} aria-controls={id} aria-activedescendant={shown().length ? `${id}-${choice()}` : undefined}
         onClick={() => setOpen(true)} onInput={(e) => { setText(e.currentTarget.value); setChoice(0); setOpen(true); }} onKeyDown={keys}
-        onBlur={() => { setOpen(false); if (props.create) add(tidy(text())); }} />
+        onBlur={() => { setOpen(false); if (props.create) add(tidy(text())); }} /></Show>
       <Show when={shown().length}>
         <ul class="suggestions" role="listbox" id={id} aria-label="Tags">
           <For each={shown()}>
             {(t, i) => (
               <li role="option" id={`${id}-${i()}`} aria-selected={i() === choice()} onMouseDown={(e) => { e.preventDefault(); add(t.tag); }}>
-                {t.tag} <small>{t.ticket_count ? `${t.ticket_count} ${t.ticket_count === 1 ? "ticket" : "tickets"}` : "new tag"}</small>
+                {t.tag} <small>{t.ticket_count ? `${t.ticket_count} ${t.ticket_count === 1 ? "ticket" : "tickets"}` : props.create ? "new tag" : "not in use now"}</small>
               </li>
             )}
           </For>

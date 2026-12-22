@@ -102,7 +102,8 @@ export function Failure(props: { error: ApiError; what: string; retry: () => voi
   );
 }
 
-export function Dialog(props: { title: string; onClose: () => void; children: JSX.Element }) {
+/** If what it is about gets archived meanwhile, it says so and keeps what was typed until that is undone. */
+export function Dialog(props: { title: string; archived?: Archived; onClose: () => void; children: JSX.Element }) {
   let dialog!: HTMLDialogElement;
   let gone = false;
   createEffect(() => dialog.showModal());
@@ -112,11 +113,23 @@ export function Dialog(props: { title: string; onClose: () => void; children: JS
     <dialog ref={dialog} onClose={() => gone || props.onClose()} onClick={(e) => e.target === dialog && dialog.close()} aria-label={props.title}>
       <div class="dialog-body">
         <header><h2>{props.title}</h2><button class="icon" onClick={() => dialog.close()} aria-label="Close">✕</button></header>
-        {props.children}
+        <Show when={props.archived}>{(a) => <ArchivedNote {...a()} />}</Show>
+        <fieldset disabled={!!props.archived}>{props.children}</fieldset>
       </div>
     </dialog>
   );
 }
+
+export interface Archived { what: string; at: string; restore?: () => unknown }
+
+/** Says why something cannot be changed, and offers the way back to those who may take it. */
+export const ArchivedNote = (props: Archived & { children?: JSX.Element }) => (
+  <p class="notice archived-note">
+    <span>This {props.what} was archived <Time at={props.at} />. You can read it, but not change it.</span>
+    <Show when={props.restore}><button class="link" onClick={() => props.restore!()}>Restore it</button></Show>
+    {props.children}
+  </p>
+);
 
 // Writing
 

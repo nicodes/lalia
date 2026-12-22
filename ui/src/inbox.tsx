@@ -4,7 +4,7 @@ import { call, type Notification, type Page, type Reason } from "./api";
 import { live } from "./live";
 import { attempt, Avatar, Empty, Failure, Markdown, Time, useSession } from "./shared";
 
-const REASON: Record<Reason, string> = { mention: "mentioned you", reply: "replied to you", assignment: "assigned a ticket", comment: "commented on your ticket" };
+const REASON: Record<Reason, string> = { mention: "mentioned you", reply: "replied to you", assignment: "assigned a ticket", comment: "commented on your ticket", archive: "archived a ticket you hold" };
 const why = (n: Notification) => n.reasons.map((r) => REASON[r]).join(" and ");
 const where = (n: Notification) => (n.source.channel ? `#${n.source.channel}` : `ticket #${n.source.ticket_id ?? n.source.id}`);
 const link = (n: Notification) => (n.source.kind === "message" ? `/c/${n.source.channel}?m=${n.source.id}` : `/t/${n.source.ticket_id ?? n.source.id}`);
@@ -48,7 +48,7 @@ export function InboxPage() {
           <form class="filters" onSubmit={(e) => { e.preventDefault(); setQuery(String(new FormData(e.currentTarget).get("q"))); setPages(1); }}>
             <input type="search" name="q" placeholder="Search your inbox" aria-label="Search your inbox" onInput={(e) => !e.currentTarget.value && setQuery("")} />
             <select aria-label="Type" onChange={(e) => { setType(e.currentTarget.value as Reason | ""); setPages(1); }}>
-              <option value="">All types</option><option value="mention">Mentions</option><option value="reply">Replies</option><option value="assignment">Assignments</option><option value="comment">Comments</option>
+              <option value="">All types</option><option value="mention">Mentions</option><option value="reply">Replies</option><option value="assignment">Assignments</option><option value="comment">Comments</option><option value="archive">Archived</option>
             </select>
           </form>
           <Show when={!list.error()} fallback={<Failure error={list.error()!} what="inbox" retry={list.refresh} />}>
