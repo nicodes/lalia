@@ -187,7 +187,7 @@ export function TicketsPage() {
   const filter = useTagFilter();
   const [pages, setPages] = createSignal(1);
   const boards = live(() => 1, async () => (await Promise.all([false, true].map((archived) => all<Board>("board.list", { archived })))).flat(), (c) => c.type === "board");
-  const tags = allTags();
+  const tags = allTags(() => params.board);
   const tickets = live(() => JSON.stringify({ board: params.board, held: params.held, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
     some<Ticket>(pages(), "ticket.list", {
       board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
@@ -197,7 +197,7 @@ export function TicketsPage() {
   return (
     <ListPage title="Tickets" about="On every board, by tag.">
       <div class="create">
-        <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
+        <TagField label="Filter by tag" board={params.board} chosen={filter.chosen()} onChange={filter.choose} />
         <select aria-label="Board" onChange={(e) => setParams({ board: e.currentTarget.value || undefined })}>
           <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}{b.archived_at ? " (archived)" : ""}</option>}</For>
         </select>

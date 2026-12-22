@@ -115,7 +115,7 @@ export function TicketPage() {
               <Show when={!t().redacted_at && (t().tags.length || !fixed())}>
               <dt>Tags</dt>
               <dd class="ticket-tags">
-                <TagField label="Add a tag" create fixed={fixed()} chosen={t().tags} href={(tag) => `/b/${t().board_id}?tags=${encodeURIComponent(tag)}`}
+                <TagField label="Add a tag" create fixed={fixed()} chosen={t().tags} href={(tag) => `${t().archived_at ? `/tickets?archived=1&board=${t().board_id}&` : `/b/${t().board_id}?`}tags=${encodeURIComponent(tag)}`}
                   onChange={(_, { add, remove }) => act("ticket.tag", { add: add ? [add] : null, remove: remove ? [remove] : null })} />
               </dd>
               </Show>

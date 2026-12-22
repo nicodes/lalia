@@ -140,7 +140,7 @@ export function BoardPage() {
       <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} restore={mayRestore() ? () => put("restore") : undefined} />}</Show>
       <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
         <div class="filter-bar">
-          <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
+          <TagField label="Filter by tag" board={params.id} chosen={filter.chosen()} onChange={filter.choose} />
           <Show when={filter.chosen().length}>
             <span role="status">{found()} of {tickets.value()?.length ?? 0} tickets</span>
             <A href={`/tickets?tags=${encodeURIComponent(filter.chosen().join(","))}`}>Look on all boards</A>
