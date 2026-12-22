@@ -39,6 +39,10 @@ fn board_changed(ctx: &mut Ctx, board: i64) {
 
 fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str) -> Res<i64> {
     check_container_name(name, false)?;
+    // `board create --columns` supplies a list rather than a single line.
+    if name.len() > 80 || name.chars().any(char::is_control) {
+        return Err(invalid("Each column name must be one line of at most 80 bytes."));
+    }
     let count: i64 = ctx.tx.query_row("SELECT count(*) FROM columns WHERE board_id = ?1", [board], |r| r.get(0))?;
     if count >= 30 {
         return Err(invalid("A board can have at most 30 columns."));

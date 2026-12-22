@@ -804,6 +804,7 @@ fn boards_keep_their_order() {
 fn column_descriptions_and_deletion() {
     let w = World::new("column-delete");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    assert_eq!(atlas.err("board.create", json!({ "name": "Launch", "columns": ["Ready", "Doing\nNow"] })).code, "INVALID_INPUT");
     let board = atlas.ok("board.create", json!({ "name": "Launch", "columns": ["Ready", "Doing"] }));
     let (ready, doing) = (&board["columns"][0]["id"], &board["columns"][1]["id"]);
     assert_eq!(board["columns"][0]["description"], "");
