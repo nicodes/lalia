@@ -1,0 +1,128 @@
+//! Talks to the daemon, starting it when a command needs it.
+
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::error::{Error, Res, internal, invalid};
+use crate::files::{self, Home};
+
+pub struct Client {
+    pub home: Home,
+    fixed_url: Option<String>,
+    agent: ureq::Agent,
+    pub timeout: Duration,
+}
+
+fn failed(message: impl Into<String>) -> Error {
+    Error::new("CONNECTION_FAILED", message)
+}
+
+impl Client {
+    pub fn new(home: Home, timeout: Duration) -> Res<Self> {
+        let fixed_url = std::env::var("LALIA_URL").ok().filter(|u| !u.is_empty()).map(|u| u.trim_end_matches('/').to_string());
+        let loopback = |u: &String| ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| u.strip_prefix(p).is_some_and(|port| port.parse::<u16>().is_ok()));
+        if fixed_url.as_ref().is_some_and(|u| !loopback(u)) {
+            return Err(invalid("LALIA_URL must be a loopback address such as http://127.0.0.1:7420."));
+        }
+        let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).max_redirects(0).build();
+        Ok(Self { home, fixed_url, agent: config.into(), timeout })
+    }
+
+    /// Whether to drive the daemon's life cycle, or just use the address we were given.
+    pub fn is_remote(&self) -> bool {
+        self.fixed_url.is_some()
+    }
+
+    /// The running daemon for this LALIA_HOME, if there is one.
+    pub fn running(&self) -> Option<Value> {
+        if let Some(url) = &self.fixed_url {
+            let mut info = self.health(url)?;
+            info["url"] = json!(url);
+            return Some(info);
+        }
+        let info: Value = serde_json::from_slice(&std::fs::read(self.home.daemon()).ok()?).ok()?;
+        // Another program may have taken the port since, so check whose it is.
+        let health = self.health(info["url"].as_str()?)?;
+        (health["instance"] == info["instance"]).then_some(info)
+    }
+
+    fn health(&self, url: &str) -> Option<Value> {
+        let request = self.agent.get(format!("{url}/health")).config().timeout_global(Some(Duration::from_secs(2))).build();
+        request.call().ok()?.body_mut().read_to_vec().ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    /// Return the daemon's details, starting it if necessary. Several callers may race
+    /// here: each may launch a daemon, only one gets the lock, and all of them find it.
+    pub fn start(&self) -> Res<Value> {
+        if let Some(info) = self.running() {
+            return Ok(info);
+        }
+        if let Some(url) = &self.fixed_url {
+            return Err(failed(format!("Nothing answers at LALIA_URL {url}.")));
+        }
+        self.home.create()?;
+        let log = files::open_private(&self.home.log(), true)?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("serve").current_dir(&self.home.0).env("LALIA_HOME", &self.home.0);
+        for name in ["LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
+            command.env_remove(name);
+        }
+        command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        // Its own session, so closing the terminal or ending the agent leaves it running.
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut child = command.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(info) = self.running() {
+                return Ok(info);
+            }
+            let exit = child.try_wait()?.and_then(|s| s.code());
+            // Exit 6 means another daemon won; it will answer in a moment.
+            if exit.is_some_and(|code| code != 6) || Instant::now() > deadline {
+                return Err(failed(format!("The daemon did not start. See {}", self.home.log().display())));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn post(&self, url: &str, token: Option<&str>, body: &Value, timeout: Duration) -> Res<Value> {
+        let mut request = self.agent.post(url).header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| failed(format!("The daemon did not answer: {e}")))?;
+        let status = response.status();
+        let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| failed(format!("The answer was cut short: {e}")))?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(internal)?;
+        if status.is_success() {
+            return Ok(value);
+        }
+        Err(Error::from_json(&value).unwrap_or_else(|| internal(format!("The daemon answered {status}."))))
+    }
+
+    /// Call one operation, starting the daemon first if necessary.
+    pub fn call(&self, op: &str, token: Option<&str>, args: &Value) -> Res<Value> {
+        let info = self.start()?;
+        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, self.timeout)
+    }
+
+    /// Call a daemon that must already be running. Listeners use this so that they do not
+    /// bring back a daemon somebody stopped.
+    pub fn call_running(&self, op: &str, token: Option<&str>, args: &Value, timeout: Duration) -> Res<Value> {
+        let info = self.running().ok_or_else(|| failed("The daemon is not running."))?;
+        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, timeout)
+    }
+
+    /// An action reserved for whoever can read LALIA_HOME.
+    pub fn control(&self, info: &Value, action: &str, args: &Value) -> Res<Value> {
+        let token = std::fs::read_to_string(self.home.control())?;
+        self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout)
+    }
+}

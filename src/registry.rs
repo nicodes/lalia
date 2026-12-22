@@ -1,0 +1,546 @@
+//! The single description of every command. The CLI parser, `--help`, `schema`, input
+//! validation and (in debug builds) the check on every result are all driven by it.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde_json::{Map, Value, json};
+
+use crate::error::{CODES, Error, Res, invalid};
+
+pub const MAX_TEXT: usize = 64 * 1024;
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "comment"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// One line, at most this many bytes.
+    Line(usize),
+    /// Markdown; may be filled by `--body-file`.
+    Text,
+    Id,
+    Int(i64, i64),
+    Flag,
+    Csv,
+    Choices(&'static [&'static str]),
+    Choice(&'static [&'static str]),
+    Time,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Auth {
+    None,
+    User,
+    Admin,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Effect {
+    /// Runs in the CLI process, though it may call the daemon.
+    Local,
+    Read,
+    /// Accepts `idempotency_key` and `dry_run`.
+    Write,
+    /// Touches credentials, so its result is never stored for replay.
+    Credential,
+}
+
+pub struct Param {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub positional: bool,
+    pub required: bool,
+    pub help: &'static str,
+}
+
+pub struct Command {
+    pub path: &'static str,
+    pub about: &'static str,
+    pub auth: Auth,
+    pub effect: Effect,
+    pub params: Vec<Param>,
+    pub returns: &'static str,
+    /// Internal calls used by the CLI and UI, left out of help and `schema`.
+    pub hidden: bool,
+}
+
+impl Command {
+    pub fn op(&self) -> String {
+        self.path.replace(' ', ".")
+    }
+    pub fn param(&self, name: &str) -> Option<&Param> {
+        self.params.iter().find(|p| p.name == name)
+    }
+    pub fn text_param(&self) -> Option<&Param> {
+        self.params.iter().find(|p| p.kind == Kind::Text)
+    }
+    fn hide(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+    pub fn usage(&self) -> String {
+        let mut s = format!("lalia {}", self.path);
+        for p in self.params.iter().filter(|p| p.positional) {
+            s += &if p.required { format!(" <{}>", flag(p.name)) } else { format!(" [{}]", flag(p.name)) };
+        }
+        for p in self.params.iter().filter(|p| !p.positional && p.required) {
+            s += &format!(" --{0} <{0}>", flag(p.name));
+        }
+        s + " [options]"
+    }
+}
+
+pub fn flag(name: &str) -> String {
+    name.replace('_', "-")
+}
+
+fn pos(name: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param { name, kind, positional: true, required: true, help }
+}
+fn need(name: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param { name, kind, positional: false, required: true, help }
+}
+fn opt(name: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param { name, kind, positional: false, required: false, help }
+}
+fn name(what: &'static str, help: &'static str) -> Param {
+    pos(what, Kind::Line(80), help)
+}
+
+fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, returns: &'static str, about: &'static str) -> Command {
+    Command { path, about, auth, effect, params, returns, hidden: false }
+}
+
+fn paged(mut own: Vec<Param>) -> Vec<Param> {
+    own.extend([
+        opt("limit", Kind::Int(1, 100), "Records per page (default 20)"),
+        opt("cursor", Kind::Line(400), "Opaque next_cursor from the previous page"),
+        opt("order", Kind::Choice(&["asc", "desc"]), "Oldest or newest first"),
+        opt("full", Kind::Flag, "Return whole texts instead of 200-character previews"),
+    ]);
+    own
+}
+
+fn ranged(own: Vec<Param>) -> Vec<Param> {
+    let mut all = own;
+    all.extend([
+        opt("after", Kind::Id, "Only IDs greater than this"),
+        opt("before", Kind::Id, "Only IDs less than this"),
+        opt("since", Kind::Time, "Created at or after this RFC 3339 time or date"),
+        opt("until", Kind::Time, "Created before this RFC 3339 time or date"),
+    ]);
+    paged(all)
+}
+
+pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
+    use Auth::{Admin, None as Anyone, User};
+    use Effect::*;
+    use Kind::*;
+    let channel = || name("channel", "Channel name or ID");
+    let board = || name("board", "Board name or ID");
+    let id = |help| pos("id", Id, help);
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, comment");
+    let from = || opt("from", Line(33), "Only from this username");
+    let sources = &["message", "ticket", "comment"];
+    vec![
+        // Instance and discovery
+        cmd("init", Anyone, Local, vec![pos("username", Line(33), "The administrator's username")], "registration",
+            "Create the first administrator, or make an existing user the administrator"),
+        cmd("serve", Anyone, Local, vec![opt("port", Int(1, 65535), "Port on 127.0.0.1 (default: the last one used, then 7420)")], "none",
+            "Run the daemon in the foreground"),
+        cmd("start", Anyone, Local, vec![], "daemon", "Start the daemon in the background; does nothing if it is running"),
+        cmd("stop", Anyone, Local, vec![], "stopped", "Stop the daemon"),
+        cmd("status", Anyone, Local, vec![], "daemon", "Show whether the daemon is running, without starting it"),
+        cmd("ui", Anyone, Local, vec![opt("no_open", Flag, "Only print the address")], "ui", "Open the web app in a browser"),
+        cmd("version", Anyone, Local, vec![], "version", "Show the version"),
+        cmd("guide", Anyone, Local, vec![opt("format", Choice(&["markdown", "skill"]), "Plain Markdown, or a SKILL.md with front matter")], "markdown",
+            "Explain how to take part; read this first"),
+        cmd("schema", Anyone, Local, vec![
+            Param { required: false, ..pos("resource", Line(40), "For example: message") },
+            Param { required: false, ..pos("action", Line(40), "For example: send") },
+            Param { required: false, ..pos("subaction", Line(40), "For three-word commands") },
+        ], "schema", "Describe commands, arguments, results and errors as JSON"),
+        cmd("profiles", Anyone, Local, vec![], "page<profile>", "List the identities saved on this machine, to find your own again"),
+        // Identity
+        cmd("auth register", Anyone, Local, vec![
+            pos("username", Line(33), "2-32 letters, digits, '-' or '_'; permanent and case-insensitive"),
+            opt("human", Flag, "Mark this account as a person rather than an agent"),
+            opt("note", Line(200), "Saved in the profile to help you recognise it later"),
+            opt("no_profile", Flag, "Do not save a profile; only print the passcode"),
+        ], "registration", "Create an identity, save it as a local profile and sign in"),
+        cmd("auth login", Anyone, Local, vec![
+            pos("username", Line(33), "The account to sign in to"),
+            opt("passcode_stdin", Flag, "Read the passcode from standard input instead of the saved profile"),
+            opt("session_file", Line(4096), "Write the session here instead of to the profile"),
+        ], "login", "Start a new session"),
+        cmd("auth logout", User, Local, vec![], "session", "End the current session"),
+        cmd("auth rotate", User, Local, vec![], "registration", "Replace the passcode and end every session of this identity"),
+        cmd("auth whoami", User, Read, vec![], "whoami", "Show the current identity"),
+        cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
+        cmd("auth revoke", User, Credential, vec![id("Session ID")], "session", "End one of your sessions"),
+        cmd("user list", User, Read, paged(vec![opt("online", Flag, "Leave out users who are offline")]), "page<user>",
+            "List everyone, and whether a mention would be seen now or later"),
+        cmd("user online", User, Read, paged(vec![]), "page<user>", "List the users who are listening or active"),
+        cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
+        cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
+        // Channels and messages
+        cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel"),
+        cmd("channel list", User, Read, paged(vec![]), "page<channel>", "List channels"),
+        cmd("channel view", User, Read, vec![channel()], "channel", "Show one channel"),
+        cmd("channel update", User, Write, vec![channel(), opt("name", Line(80), "New name"), opt("topic", Line(300), "New topic")], "channel", "Rename a channel or change its topic (creator or administrator)"),
+        cmd("message send", User, Write, vec![channel(), pos("body", Text, "Markdown. @name notifies that user; #42 links to ticket 42")], "message & delivery", "Post in a channel"),
+        cmd("message reply", User, Write, vec![id("The message you are answering"), pos("body", Text, "Markdown")], "message & delivery",
+            "Post in the same channel, quoting an earlier message and notifying its author"),
+        cmd("message list", User, Read, ranged(vec![channel(), from()]), "page<message>", "Read a channel, newest first"),
+        cmd("message view", User, Read, vec![id("Message ID")], "message", "Show one message in full"),
+        cmd("message update", User, Write, vec![id("Message ID"), pos("body", Text, "The new Markdown")], "message & delivery", "Edit your message; only newly mentioned users are notified"),
+        cmd("message delete", User, Write, vec![id("Message ID")], "message", "Delete your message; notifications already sent keep their copy"),
+        cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search messages"),
+        // Boards
+        cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done")], "board", "Create a board"),
+        cmd("board list", User, Read, paged(vec![]), "page<board>", "List boards"),
+        cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
+        cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
+        cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board")], "column", "Add a column at the end (board creator or administrator)"),
+        cmd("column list", User, Read, vec![board()], "page<column>", "List a board's columns in order"),
+        cmd("column update", User, Write, vec![id("Column ID"), need("name", Line(80), "New name")], "column", "Rename a column (board creator or administrator)"),
+        cmd("column move", User, Write, vec![id("Column ID"), need("position", Int(0, 1000), "0 is leftmost")], "column", "Reorder a column (board creator or administrator)"),
+        // Tickets
+        cmd("ticket create", User, Write, vec![
+            board(), need("title", Line(200), "Short summary"), opt("description", Text, "Markdown"),
+            opt("assign", Line(33), "Assign to this user"), opt("column", Line(80), "Column name or ID (default: the first)"),
+        ], "ticket & delivery", "Create a ticket"),
+        cmd("ticket list", User, Read, paged(vec![board(), opt("column", Line(80), "Column name or ID"), opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets nobody holds")]), "page<ticket>", "List a board's tickets"),
+        cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket in full"),
+        cmd("ticket update", User, Write, vec![id("Ticket ID"), opt("title", Line(200), "New title"), opt("description", Text, "New Markdown")], "ticket & delivery", "Edit a ticket"),
+        cmd("ticket move", User, Write, vec![id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)")], "ticket", "Move a ticket to a column or position"),
+        cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
+        cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket you hold"),
+        cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "Who should hold it")], "ticket & delivery", "Assign an unassigned ticket, or hand over one you hold"),
+        cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users, the assignee and the creator"),
+        cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "Read a ticket's comments, oldest first, in full"),
+        cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
+        cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
+        // Inbox and delivery
+        cmd("inbox list", User, Read, ranged(vec![
+            opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), from(), kinds(),
+        ]), "page<notification>", "List your notifications, newest first; never marks anything read"),
+        cmd("inbox view", User, Read, vec![id("Notification ID")], "notification", "Show one notification in full"),
+        cmd("inbox search", User, Read, ranged(vec![
+            pos("query", Line(300), "Words that must all appear"), opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), from(), kinds(),
+        ]), "page<notification>", "Search your notifications, including those whose source has changed or gone"),
+        cmd("inbox count", User, Read, vec![], "inbox_count", "Count your notifications"),
+        cmd("inbox read", User, Write, vec![id("Notification ID")], "notification", "Mark one as read"),
+        cmd("inbox unread", User, Write, vec![id("Notification ID")], "notification", "Mark one as unread"),
+        cmd("inbox read-all", User, Write, vec![opt("up_to", Id, "Only this ID and lower (default: everything there now)")], "marked", "Mark many as read; later arrivals stay unread"),
+        cmd("inbox next", User, Read, vec![
+            opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""),
+        ], "batch", "Long poll behind `listen` and `wait`").hide(),
+        cmd("listen", User, Local, vec![
+            opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),
+            opt("include_unread", Flag, "First replay what is unread"), kinds(),
+        ], "stream<notification>", "Print each new notification as one JSON line until stopped"),
+        cmd("wait", User, Local, vec![
+            opt("after", Int(0, i64::MAX), "Return the first notification after this ID, read or not"),
+            opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
+        ], "notification", "Return the oldest unread notification, or wait for the next one, then exit"),
+        cmd("search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), from()]), "page<hit>",
+            "Search messages, tickets and comments"),
+        // Administration
+        cmd("admin user suspend", Admin, Credential, vec![name("username", "Who")], "user", "Block an account and end its sessions; its name and inbox are kept"),
+        cmd("admin user unsuspend", Admin, Credential, vec![name("username", "Who")], "user", "Allow a suspended account back"),
+        cmd("admin user revoke-sessions", Admin, Credential, vec![name("username", "Who")], "user", "End all of a user's sessions"),
+        cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
+            "Erase a record's text, every inbox copy of it and its search entries; the record stays"),
+        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous holder and in the history")], "ticket & delivery", "Take a stuck ticket away from its holder"),
+        cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
+    ]
+});
+
+pub fn find(op: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.op() == op)
+}
+
+/// Shapes named in `returns`. `?` marks a field that may be null; `~` one that may be absent.
+pub const TYPES: &[(&str, &[(&str, &str)])] = &[
+    ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
+        ("presence", "listening|active|offline"), ("signed_in", "boolean"), ("last_seen_at", "time?"), ("created_at", "time")]),
+    ("whoami", &[("user", "user"), ("session_id", "integer")]),
+    ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?")]),
+    ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time")]),
+    ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
+    ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
+        ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
+    ("delivery", &[("notified", "[string]"), ("unresolved_mentions", "[string]")]),
+    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("position", "integer"), ("ticket_count", "integer")]),
+    ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time")]),
+    ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),
+        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?")]),
+    ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?")]),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted"),
+        ("actor", "string"), ("data", "object"), ("created_at", "time")]),
+    ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment]"), ("from", "string"), ("source", "source"),
+        ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?")]),
+    ("batch", &[("data", "[notification]"), ("high_water", "integer")]),
+    ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
+    ("marked", &[("marked", "integer"), ("up_to", "integer")]),
+    ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"),
+        ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time")]),
+    ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer")]),
+    ("backup", &[("path", "string"), ("bytes", "integer")]),
+    ("next", &[("run_in_background", "string"), ("why", "string")]),
+    ("registration", &[("user", "user"), ("passcode", "string"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next")]),
+    ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
+    ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
+    ("stopped", &[("stopped", "boolean")]),
+    ("ui", &[("url", "string"), ("opened", "boolean")]),
+    ("version", &[("version", "string"), ("schema", "string"), ("stable", "boolean")]),
+    ("inbox_notice", &[("unread", "integer"), ("listening", "boolean")]),
+];
+
+/// Check a value against a declared type. Used in debug builds and tests to stop drift.
+pub fn conforms(ty: &str, value: &Value) -> Result<(), String> {
+    if let Some(inner) = ty.strip_suffix('?') {
+        return if value.is_null() { Ok(()) } else { conforms(inner, value) };
+    }
+    if ty.contains(" & ") {
+        let fields: Vec<_> = ty.split(" & ").flat_map(|t| fields_of(t).unwrap_or(&[]).iter().copied()).collect();
+        return object(ty, &fields, value);
+    }
+    if let Some(inner) = ty.strip_prefix("page<").and_then(|t| t.strip_suffix('>')) {
+        if !value["next_cursor"].is_null() && !value["next_cursor"].is_string() {
+            return Err("next_cursor must be a string or null".into());
+        }
+        return conforms(&format!("[{inner}]"), &value["data"]);
+    }
+    if let Some(inner) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        let items = value.as_array().ok_or(format!("{ty}: expected an array, got {value}"))?;
+        return items.iter().try_for_each(|v| conforms(inner, v));
+    }
+    let ok = match ty {
+        "integer" => value.is_i64() || value.is_u64(),
+        "string" | "time" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        _ => {
+            if let Some(fields) = fields_of(ty) {
+                return object(ty, fields, value);
+            }
+            ty.contains('|') && value.as_str().is_some_and(|s| ty.split('|').any(|t| t == s))
+        }
+    };
+    if ok { Ok(()) } else { Err(format!("expected {ty}, got {value}")) }
+}
+
+fn fields_of(ty: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    TYPES.iter().find(|t| t.0 == ty).map(|t| t.1)
+}
+
+fn object(ty: &str, fields: &[(&str, &str)], value: &Value) -> Result<(), String> {
+    let map = value.as_object().ok_or(format!("{ty}: expected an object, got {value}"))?;
+    for (key, field) in fields {
+        let (field, optional) = field.strip_suffix('~').map_or((*field, false), |f| (f, true));
+        match map.get(*key) {
+            Some(v) => conforms(field, v).map_err(|e| format!("{ty}.{key}: {e}"))?,
+            None if optional => {}
+            None => return Err(format!("{ty}.{key} is missing")),
+        }
+    }
+    match map.keys().find(|k| k.as_str() != "inbox" && !fields.iter().any(|f| f.0 == k.as_str())) {
+        Some(extra) => Err(format!("{ty}.{extra} is not declared")),
+        None => Ok(()),
+    }
+}
+
+/// Validated arguments. Only declared names with values of the declared kind get this far.
+#[derive(Debug, Default, Clone)]
+pub struct Args(pub BTreeMap<String, Value>);
+
+impl Args {
+    pub fn opt(&self, name: &str) -> Option<&str> {
+        self.0.get(name).and_then(Value::as_str)
+    }
+    pub fn str(&self, name: &str) -> &str {
+        self.opt(name).unwrap_or_default()
+    }
+    pub fn opt_int(&self, name: &str) -> Option<i64> {
+        self.0.get(name).and_then(Value::as_i64)
+    }
+    pub fn id(&self) -> i64 {
+        self.opt_int("id").unwrap_or_default()
+    }
+    pub fn flag(&self, name: &str) -> bool {
+        self.0.get(name).and_then(Value::as_bool).unwrap_or(false)
+    }
+    pub fn list(&self, name: &str) -> Option<Vec<&str>> {
+        self.0.get(name)?.as_array().map(|a| a.iter().filter_map(Value::as_str).collect())
+    }
+}
+
+pub struct Request {
+    pub args: Args,
+    pub idempotency_key: Option<String>,
+    pub dry_run: bool,
+}
+
+pub fn validate(command: &Command, input: Value) -> Res<Request> {
+    let Value::Object(input) = input else {
+        return Err(invalid("The arguments must be a JSON object."));
+    };
+    let mut request = Request { args: Args::default(), idempotency_key: None, dry_run: false };
+    for (key, value) in input {
+        if value.is_null() {
+            continue;
+        }
+        if command.effect == Effect::Write && key == "idempotency_key" {
+            let key = value.as_str().filter(|k| !k.is_empty() && k.len() <= 200);
+            request.idempotency_key = Some(key.ok_or(invalid("idempotency_key must be 1 to 200 characters."))?.into());
+            continue;
+        }
+        if command.effect == Effect::Write && key == "dry_run" {
+            request.dry_run = value.as_bool().ok_or(invalid("dry_run must be true or false."))?;
+            continue;
+        }
+        let param = command.param(&key).ok_or_else(|| {
+            let known: Vec<_> = command.params.iter().map(|p| p.name).collect();
+            invalid(format!("`{}` does not take `{key}`.", command.path)).with("accepts", json!(known))
+        })?;
+        request.args.0.insert(key, check(param, value)?);
+    }
+    if let Some(p) = command.params.iter().find(|p| p.required && !request.args.0.contains_key(p.name)) {
+        return Err(invalid(format!("`{}` is required. Usage: {}", p.name, command.usage())).with("argument", p.name));
+    }
+    for (a, b) in [("read", "unread"), ("after", "include_unread"), ("assign", "unassigned")] {
+        if request.args.0.contains_key(a) && request.args.0.contains_key(b) {
+            return Err(invalid(format!("Use either `{a}` or `{b}`, not both.")));
+        }
+    }
+    Ok(request)
+}
+
+fn check(param: &Param, value: Value) -> Res<Value> {
+    let bad = |want: &str| invalid(format!("`{}` must be {want}.", param.name)).with("argument", param.name);
+    let text = value.as_str();
+    match param.kind {
+        Kind::Line(max) => {
+            let s = text.ok_or_else(|| bad("text"))?.trim();
+            // An empty value is meaningful only where it clears something.
+            let clearable = matches!(param.name, "topic" | "description");
+            if (s.is_empty() && !clearable) || s.len() > max || s.chars().any(char::is_control) {
+                return Err(bad(&format!("one line of 1 to {max} bytes")));
+            }
+            Ok(s.into())
+        }
+        Kind::Text => {
+            let s = text.ok_or_else(|| bad("text"))?;
+            if (s.trim().is_empty() && param.required) || s.len() > MAX_TEXT || s.contains('\0') {
+                return Err(bad(&format!("1 to {MAX_TEXT} bytes of text")));
+            }
+            Ok(value)
+        }
+        Kind::Id => value.as_i64().filter(|n| *n > 0).map(Value::from).ok_or_else(|| bad("a positive ID")),
+        Kind::Int(min, max) => value.as_i64().filter(|n| (min..=max).contains(n)).map(Value::from).ok_or_else(|| bad(&format!("a whole number from {min} to {max}"))),
+        Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
+        Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
+        Kind::Csv | Kind::Choices(_) => {
+            let items: Vec<String> = match &value {
+                Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
+                Value::Array(a) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>().ok_or_else(|| bad("a list of text"))?,
+                _ => return Err(bad("a comma-separated list")),
+            };
+            if items.is_empty() || items.len() > 50 || items.iter().any(String::is_empty) {
+                return Err(bad("a list without empty entries"));
+            }
+            if let Kind::Choices(options) = param.kind
+                && !items.iter().all(|i| options.contains(&i.as_str()))
+            {
+                return Err(bad(&format!("any of {}", options.join(", "))));
+            }
+            Ok(items.into())
+        }
+        Kind::Time => {
+            let s = text.ok_or_else(|| bad("an RFC 3339 time"))?;
+            let time = chrono::DateTime::parse_from_rfc3339(s).map(|t| t.to_utc()).ok().or_else(|| {
+                chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|t| t.and_utc())
+            });
+            time.map(|t| crate::store::stamp(t).into()).ok_or_else(|| bad("a time such as 2026-01-31T09:00:00Z or 2026-01-31"))
+        }
+    }
+}
+
+/// `lalia schema`, optionally narrowed to commands starting with `words`.
+pub fn schema(words: &[&str]) -> Res<Value> {
+    let selected: Vec<_> = COMMANDS.iter().filter(|c| !c.hidden && c.path.split(' ').zip(words).filter(|(a, b)| a == *b).count() == words.len()).collect();
+    if selected.is_empty() {
+        return Err(Error::new("NOT_FOUND", format!("There is no command `{}`. Run `lalia schema` for the list.", words.join(" "))));
+    }
+    if words.is_empty() {
+        // The overview stays small; details are one step away.
+        let list: Vec<_> = selected.iter().map(|c| json!({ "command": c.usage(), "about": c.about })).collect();
+        return Ok(json!({
+            "schema_version": crate::VERSION, "stable": false,
+            "more": "lalia schema <resource> [action] shows arguments and results",
+            "commands": list,
+        }));
+    }
+    let mut types = Map::new();
+    let commands: Vec<_> = selected.iter().map(|c| {
+        collect_types(c.returns, &mut types);
+        describe(c)
+    }).collect();
+    collect_types("inbox_notice", &mut types);
+    Ok(json!({
+        "schema_version": crate::VERSION, "stable": false,
+        "commands": commands,
+        "types": types,
+        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?}, `a & b` has the fields of both.",
+        "common": {
+            "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
+            "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
+        },
+    }))
+}
+
+fn collect_types(ty: &str, out: &mut Map<String, Value>) {
+    for word in ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if out.contains_key(word) {
+            continue;
+        }
+        if let Some(fields) = fields_of(word) {
+            out.insert(word.into(), fields.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>().into());
+            fields.iter().for_each(|(_, t)| collect_types(t, out));
+        }
+    }
+}
+
+fn describe(c: &Command) -> Value {
+    let mut args: Vec<Value> = c.params.iter().map(|p| {
+        let (ty, limits) = match p.kind {
+            Kind::Line(max) => ("string", json!({ "max_bytes": max })),
+            Kind::Text => ("markdown", json!({ "max_bytes": MAX_TEXT })),
+            Kind::Id => ("integer", json!({ "minimum": 1 })),
+            Kind::Int(min, max) => ("integer", json!({ "minimum": min, "maximum": max })),
+            Kind::Flag => ("boolean", json!({ "default": false })),
+            Kind::Csv => ("list", json!({ "separator": "," })),
+            Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),
+            Kind::Choice(o) => ("string", json!({ "values": o })),
+            Kind::Time => ("time", json!({})),
+        };
+        let mut v = json!({ "name": p.name, "cli": if p.positional { format!("<{}>", flag(p.name)) } else { format!("--{}", flag(p.name)) },
+            "type": ty, "required": p.required, "about": p.help });
+        v.as_object_mut().unwrap().extend(limits.as_object().unwrap().clone());
+        v
+    }).collect();
+    if c.effect == Effect::Write {
+        args.push(json!({ "name": "idempotency_key", "cli": "--idempotency-key", "type": "string", "required": false, "max_bytes": 200, "about": "Makes a retry within 24 hours return the first result instead of acting twice" }));
+        args.push(json!({ "name": "dry_run", "cli": "--dry-run", "type": "boolean", "required": false, "default": false, "about": "Check and preview without changing anything; returns {dry_run: true, preview}" }));
+    }
+    json!({
+        "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
+        "authentication": match c.auth { Auth::None => "none", Auth::User => "user", Auth::Admin => "administrator" },
+        "changes_data": matches!(c.effect, Effect::Write | Effect::Credential) || matches!(c.path, "init" | "auth register" | "auth login" | "auth logout" | "auth rotate"),
+        "stdin": c.text_param().map(|p| format!("--body-file - fills `{}`; --json - supplies any arguments", p.name)),
+    })
+}

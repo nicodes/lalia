@@ -1,0 +1,110 @@
+use super::*;
+
+/// `source_state` is worked out from the live item; the content is always the stored copy.
+const NOTIFICATION: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content, n.created_at, n.read_at,
+    CASE n.source_kind
+      WHEN 'message' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' WHEN deleted_at IS NOT NULL THEN 'deleted'
+          WHEN edited_at > n.created_at THEN 'edited' END FROM messages WHERE id = n.source_id)
+      WHEN 'ticket' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM tickets WHERE id = n.source_id)
+      ELSE (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
+    END
+    FROM notifications n JOIN users f ON f.id = n.from_id";
+
+fn json_of(r: &Row, full: bool) -> Res<Value> {
+    let (content, truncated) = preview(&r.get::<_, String>(4)?, full);
+    let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": parse(3)?,
+        "source_state": r.get::<_, Option<String>>(7)?.unwrap_or("available".into()), "content": content, "truncated": truncated,
+        "created_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?,
+    }))
+}
+
+fn load(ctx: &Ctx, id: i64) -> Res<Value> {
+    ctx.tx
+        .query_row(&format!("{NOTIFICATION} WHERE n.id = ?1 AND n.user_id = ?2"), [id, ctx.me.id], |r| Ok(json_of(r, true)))
+        .optional()?
+        .ok_or_else(|| not_found(format!("Notification {id}")))?
+}
+
+fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
+    let mut filter = Filter::default();
+    filter.and("n.user_id = ?", ctx.me.id);
+    if args.flag("unread") {
+        filter.raw("n.read_at IS NULL");
+    }
+    if args.flag("read") {
+        filter.raw("n.read_at IS NOT NULL");
+    }
+    if let Some(from) = args.opt("from") {
+        filter.and("n.from_id = ?", ctx.user_id(from)?);
+    }
+    if let Some(types) = args.list("type") {
+        // The names are checked against a fixed list, so they are safe to splice in.
+        let any: Vec<_> = types.iter().map(|t| format!("n.reasons LIKE '%\"{t}\"%'")).collect();
+        filter.raw(format!("({})", any.join(" OR ")));
+    }
+    if let Some(query) = args.opt("query") {
+        filter.and("n.id IN (SELECT rowid FROM notifications_fts WHERE notifications_fts MATCH ?)", words(query)?);
+    }
+    filter.range(args, "n.id", "n.created_at");
+    Ok(filter)
+}
+
+pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let full = args.flag("full");
+    ctx.page(args, NOTIFICATION, "n.id", filter(ctx, args)?, true, |_, r| json_of(r, full))
+}
+
+pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    load(ctx, args.id())
+}
+
+pub fn count(ctx: &mut Ctx, _: &Args) -> Res<Value> {
+    ctx.tx
+        .query_row("SELECT count(*), count(*) - count(read_at) FROM notifications WHERE user_id = ?1", [ctx.me.id], |r| {
+            Ok(json!({ "total": r.get::<_, i64>(0)?, "unread": r.get::<_, i64>(1)? }))
+        })
+        .map_err(Error::from)
+}
+
+/// Keep the inbox in step across every session of this identity.
+fn changed(ctx: &mut Ctx) {
+    let me = ctx.me.id;
+    ctx.events.push(Event { to: Some(me), body: json!({ "type": "inbox" }) });
+}
+
+pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3 AND read_at IS NULL", params![ctx.now, args.id(), ctx.me.id])?;
+    changed(ctx);
+    load(ctx, args.id())
+}
+
+pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2", [args.id(), ctx.me.id])?;
+    changed(ctx);
+    load(ctx, args.id())
+}
+
+pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let newest = high_water(ctx)?;
+    let up_to = args.opt_int("up_to").unwrap_or(newest).min(newest);
+    let marked = ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND id <= ?3 AND read_at IS NULL", params![ctx.now, ctx.me.id, up_to])?;
+    changed(ctx);
+    Ok(json!({ "marked": marked, "up_to": up_to }))
+}
+
+/// The highest ID issued to anyone. Every later notification has a greater one.
+fn high_water(ctx: &Ctx) -> Res<i64> {
+    Ok(ctx.tx.query_row("SELECT coalesce(max(id), 0) FROM notifications", [], |r| r.get(0))?)
+}
+
+/// Whole notifications, oldest first, and the point up to which this answer is complete.
+pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let high_water = high_water(ctx)?;
+    if args.opt_int("after").is_none() && !args.flag("unread") {
+        return Ok(json!({ "data": [], "high_water": high_water }));
+    }
+    let page = ctx.page(args, NOTIFICATION, "n.id", filter(ctx, args)?, false, |_, r| json_of(r, true))?;
+    Ok(json!({ "data": page["data"], "high_water": high_water }))
+}

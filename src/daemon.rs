@@ -1,0 +1,361 @@
+//! The local daemon: owns the database and serves the CLI and the web app on loopback.
+
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{self, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
+
+use crate::error::{Error, Res, internal, invalid, not_found};
+use crate::files::{self, Home};
+use crate::store::{Actor, Event, Registration, Store, hash, secret};
+
+const DEFAULT_PORT: u16 = 7420;
+/// Keeps an identity "listening" across the moment between two long polls.
+const GRACE: Duration = Duration::from_millis(1500);
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "ui/dist"]
+struct Ui;
+
+#[derive(Clone)]
+struct App {
+    store: Arc<Store>,
+    port: u16,
+    control: Arc<str>,
+    closing: watch::Sender<bool>,
+}
+
+/// Run the daemon until it is told to stop.
+pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
+    home.create()?;
+    let lock = files::open_private(&home.lock(), false)?;
+    let mut attempts = 0;
+    // A daemon that is shutting down may hold the lock a moment longer.
+    while lock.try_lock().is_err() {
+        attempts += 1;
+        if attempts > 30 {
+            return Err(Error::new("CONFLICT", "A daemon is already running for this LALIA_HOME."));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    drop(files::open_private(&home.database(), false)?);
+    let store = Arc::new(Store::open(&home.database())?);
+    let listener = bind(port, store.meta("port").and_then(|p| p.parse().ok()))?;
+    let port = listener.local_addr()?.port();
+    store.set_meta("port", &port.to_string())?;
+    let control = secret();
+    files::write_private(&home.control(), control.as_bytes())?;
+    let url = format!("http://127.0.0.1:{port}");
+    let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
+    let app = App { store, port, control: control.into(), closing: watch::channel(false).0 };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(async {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let mut closing = app.closing.subscribe();
+        let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
+            let _ = closing.wait_for(|c| *c).await;
+        });
+        tokio::spawn(signals(app.closing.clone()));
+        // Announced only now that requests will be answered.
+        files::write_private(&home.daemon(), info.to_string().as_bytes())?;
+        eprintln!("lalia {} is running at {url}", crate::VERSION);
+        let mut closed = app.closing.subscribe();
+        tokio::select! {
+            done = async { server.await } => done.map_err(Error::from),
+            _ = async { let _ = closed.wait_for(|c| *c).await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
+        }
+    });
+    let _ = std::fs::remove_file(home.daemon());
+    eprintln!("lalia has stopped");
+    result
+}
+
+fn bind(wanted: Option<u16>, last: Option<u16>) -> Res<TcpListener> {
+    let on = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    if let Some(port) = wanted {
+        return on(port).map_err(|e| Error::new("CONFLICT", format!("Port {port} is not available: {e}")));
+    }
+    // Reusing a port keeps bookmarks and browser sign-ins working.
+    Ok(on(last.unwrap_or(DEFAULT_PORT)).or_else(|_| on(DEFAULT_PORT)).or_else(|_| on(0))?)
+}
+
+async fn signals(closing: watch::Sender<bool>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    if let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        closing.send_replace(true);
+    }
+}
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/v1/{op}", post(call))
+        .route("/api/events", get(events))
+        .route("/control/{action}", post(control))
+        .fallback(page)
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        if self.code == "INTERNAL" {
+            eprintln!("error: {}", self.message);
+        }
+        let status = StatusCode::from_u16(self.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, Json(self.to_json())).into_response()
+    }
+}
+
+/// Keep other websites out. A page elsewhere can make a browser send requests here, so:
+/// the Host must be a loopback name (DNS rebinding), a declared origin must be ours, and
+/// calls must be JSON, which a cross-site form cannot send.
+async fn guard(State(app): State<App>, request: Request, next: Next) -> Response {
+    let refuse = |why: &str| Error::new("FORBIDDEN", why).into_response();
+    let headers = request.headers();
+    let text = |name| headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    let host = text(header::HOST).unwrap_or_default();
+    if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
+        return refuse("Lalia only answers on its loopback address.");
+    }
+    if headers.contains_key(header::ORIGIN) && text(header::ORIGIN) != Some(&format!("http://{host}")) {
+        return refuse("Requests from other websites are refused.");
+    }
+    let path = request.uri().path();
+    let is_page = !path.starts_with("/api/") && !path.starts_with("/control/");
+    if !is_page && headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
+        return refuse("Requests from other websites are refused.");
+    }
+    if request.method() == Method::POST && !text(header::CONTENT_TYPE).is_some_and(|t| t.split(';').next() == Some("application/json")) {
+        return invalid("Send application/json.").into_response();
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let mut set = |name, value| headers.insert(name, HeaderValue::from_static(value));
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::REFERRER_POLICY, "no-referrer");
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+    if !is_page {
+        set(header::CACHE_CONTROL, "no-store");
+    }
+    response
+}
+
+async fn health(State(app): State<App>) -> Json<Value> {
+    Json(json!({ "ok": true, "version": crate::VERSION, "instance": app.store.instance }))
+}
+
+fn token(headers: &HeaderMap) -> Option<String> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(String::from)
+}
+
+fn parse(body: Result<Bytes, BytesRejection>) -> Res<Value> {
+    let body = body.map_err(|_| invalid("The request is too large."))?;
+    serde_json::from_slice(&body).map_err(|e| invalid(format!("The request is not valid JSON: {e}")))
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+    tokio::task::spawn_blocking(work).await.map_err(internal)?
+}
+
+fn credentials(r: Registration) -> Value {
+    json!({ "user": r.user, "passcode": r.passcode, "token": r.token, "session_id": r.session_id })
+}
+
+async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Json<Value>> {
+    let input = parse(body)?;
+    let token = token(&headers);
+    if op == "inbox.next" {
+        return next(app, token, input).await.map(Json);
+    }
+    let store = app.store.clone();
+    let result = blocking(move || {
+        let text = |name: &str| input[name].as_str().ok_or_else(|| invalid(format!("`{name}` is required.")));
+        Ok(match op.as_str() {
+            "auth.register" => credentials(store.register(text("username")?, input["human"] == true)?),
+            "auth.login" => credentials(store.login(text("username")?, text("passcode")?)?),
+            "auth.logout" => store.logout(&store.authenticate(token.as_deref())?)?,
+            "auth.rotate" => credentials(store.rotate(&store.authenticate(token.as_deref())?)?),
+            "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
+            _ => store.call(&op, token.as_deref(), input)?,
+        })
+    });
+    result.await.map(Json)
+}
+
+/// Counts an open connection as listening until shortly after it closes.
+struct Listening(App, Actor, Duration);
+
+impl Listening {
+    fn start(app: &App, me: Actor) -> Self {
+        if app.store.connect(&me) {
+            app.store.emit(json!({ "type": "people" }));
+        }
+        Self(app.clone(), me, GRACE)
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let (app, me, grace) = (self.0.clone(), self.1.clone(), self.2);
+        let end = move || {
+            if app.store.disconnect(&me) {
+                app.store.emit(json!({ "type": "people" }));
+            }
+        };
+        if grace.is_zero() {
+            return end();
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            end();
+        });
+    }
+}
+
+/// Long poll for notifications. Subscribing before looking means that whatever commits
+/// after the look wakes us, so nothing falls in between.
+async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
+    let deadline = Instant::now() + Duration::from_secs(input["hold"].as_u64().unwrap_or(0).min(25));
+    let mut events = app.store.events.subscribe();
+    let mut closing = app.closing.subscribe();
+    let look = || {
+        let (store, token, input) = (app.store.clone(), token.clone(), input.clone());
+        blocking(move || {
+            let me = store.authenticate(token.as_deref())?;
+            Ok((me, store.call("inbox.next", token.as_deref(), input)?))
+        })
+    };
+    let mut listening: Option<Listening> = None;
+    loop {
+        let (me, mut batch) = look().await?;
+        let has_cursor = input["after"].is_i64() || input["unread"] == true;
+        let found = !batch["data"].as_array().is_none_or(Vec::is_empty);
+        if found && input["once"] == true && let Some(mut live) = listening.take() {
+            // `wait` ends here, so say whether anything is still listening without it.
+            live.2 = Duration::ZERO;
+            drop(live);
+            batch["inbox"]["listening"] = app.store.is_listening(me.id).into();
+        }
+        if !has_cursor || found || Instant::now() >= deadline {
+            return Ok(batch);
+        }
+        let id = me.id;
+        listening.get_or_insert_with(|| Listening::start(&app, me));
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    // Our own notification, or a hint that sessions changed.
+                    Ok(Event { to, body }) if to == Some(id) || (to.is_none() && body["type"] == "people") => break,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(e) => return Err(internal(e)),
+                },
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = closing.wait_for(|c| *c) => return Err(Error::new("CONNECTION_FAILED", "The daemon is stopping.")),
+            }
+        }
+    }
+}
+
+/// Live hints for the web app. They say what changed, never what it says.
+async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
+    let token = token(&headers);
+    let receiver = app.store.events.subscribe();
+    let (store, t) = (app.store.clone(), token.clone());
+    let me = blocking(move || store.authenticate(t.as_deref())).await?;
+    let id = me.id;
+    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me), true);
+    let stream = futures_util::stream::unfold(state, move |(mut receiver, mut closing, live, first)| {
+        let token = token.clone();
+        async move {
+            let send = |body: Value| Some(Ok::<_, Infallible>(sse::Event::default().data(body.to_string())));
+            if first {
+                return send(json!({ "type": "hello" })).map(|e| (e, (receiver, closing, live, false)));
+            }
+            loop {
+                let event = tokio::select! {
+                    event = receiver.recv() => event,
+                    _ = closing.wait_for(|c| *c) => return None,
+                };
+                let body = match event {
+                    Ok(Event { to, .. }) if to.is_some_and(|to| to != id) => continue,
+                    Ok(Event { body, .. }) => body,
+                    Err(broadcast::error::RecvError::Lagged(_)) => json!({ "type": "hello" }),
+                    Err(_) => return None,
+                };
+                if body["type"] == "people" {
+                    // Sessions may have changed; stop if ours has gone.
+                    let (store, token) = (live.0.store.clone(), token.clone());
+                    blocking(move || store.authenticate(token.as_deref())).await.ok()?;
+                }
+                return send(body).map(|e| (e, (receiver, closing, live, false)));
+            }
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response())
+}
+
+/// For whoever can read LALIA_HOME: the operator of this machine account.
+async fn control(State(app): State<App>, Path(action): Path<String>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Json<Value>> {
+    let input = parse(body)?;
+    // Comparing digests leaks nothing useful through timing.
+    if token(&headers).is_none_or(|t| hash(&t) != hash(&app.control)) {
+        return Err(Error::new("FORBIDDEN", "This needs the control token from LALIA_HOME."));
+    }
+    match action.as_str() {
+        "stop" => {
+            app.closing.send_replace(true);
+            Ok(Json(json!({ "stopped": true })))
+        }
+        "state" => Ok(Json(json!({ "initialized": app.store.has_admin() }))),
+        "init" => {
+            let name = input["username"].as_str().unwrap_or_default().to_string();
+            let done = blocking(move || app.store.bootstrap(&name)).await?;
+            Ok(Json(match done {
+                Ok(created) => credentials(created),
+                Err(user) => json!({ "user": user }),
+            }))
+        }
+        _ => Err(not_found("That action")),
+    }
+}
+
+async fn page(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") || path.starts_with("control/") {
+        return not_found("That address").into_response();
+    }
+    // Unknown paths are routes inside the app.
+    let (name, file) = match Ui::get(path) {
+        Some(file) => (path, file),
+        None if path.starts_with("assets/") => return not_found("That file").into_response(),
+        None => match Ui::get("index.html") {
+            Some(file) => ("index.html", file),
+            None => return (StatusCode::NOT_FOUND, "This build has no web app. Build ui/ first, then Lalia.").into_response(),
+        },
+    };
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    ([(header::CONTENT_TYPE, mime.as_ref()), (header::CACHE_CONTROL, cache)], file.data.into_owned()).into_response()
+}

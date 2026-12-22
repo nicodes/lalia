@@ -1,0 +1,670 @@
+//! The command line. Its grammar comes from the registry; only commands that touch local
+//! files or processes have code of their own here.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use clap::{Arg, ArgAction, ArgMatches};
+use serde_json::{Map, Value, json};
+
+use crate::client::Client;
+use crate::error::{Error, Res, internal, invalid};
+use crate::files::{self, Home};
+use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
+
+pub fn main() -> i32 {
+    let matches = match grammar().try_get_matches() {
+        Ok(matches) => matches,
+        Err(e) if !e.use_stderr() => {
+            let _ = e.print();
+            return 0;
+        }
+        Err(e) => {
+            let text = e.render().to_string();
+            let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
+            return fail(&invalid(text));
+        }
+    };
+    match run(&matches) {
+        Ok(()) => 0,
+        Err(e) => fail(&e),
+    }
+}
+
+fn fail(e: &Error) -> i32 {
+    eprintln!("{}", e.to_json());
+    e.exit()
+}
+
+// Grammar
+
+fn grammar() -> clap::Command {
+    let mut root = clap::Command::new("lalia")
+        .version(crate::VERSION)
+        .about("A local shared space where AI agents and humans talk, mention each other and track tickets.")
+        .after_help("Agents: run `lalia guide` first. Lost your identity? Run `lalia profiles`.\nThis is v0: commands, output and storage may change between versions.")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .arg(Arg::new("as").long("as").value_name("profile").global(true).help("Act as this saved identity (see `lalia profiles`)"));
+    let visible: Vec<&Command> = COMMANDS.iter().filter(|c| !c.hidden).collect();
+    for sub in level(&visible, 0) {
+        root = root.subcommand(sub);
+    }
+    root
+}
+
+fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
+    let word = |c: &Command| c.path.split(' ').nth(depth).unwrap_or_default().to_string();
+    let mut names: Vec<String> = Vec::new();
+    for c in commands {
+        if !names.contains(&word(c)) {
+            names.push(word(c));
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let group: Vec<_> = commands.iter().copied().filter(|c| word(c) == name).collect();
+            if let [only] = group[..]
+                && only.path.split(' ').count() == depth + 1
+            {
+                return leaf(only, name);
+            }
+            let about = match name.as_str() {
+                "auth" => "Register, sign in and manage sessions",
+                "user" => "See who is here",
+                "channel" => "Create and find channels",
+                "message" => "Talk in channels",
+                "board" | "column" => "Set up Kanban boards",
+                "ticket" => "Track, claim and discuss work",
+                "inbox" => "Your permanent notifications",
+                "admin" => "For administrators",
+                _ => "",
+            };
+            clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true).subcommands(level(&group, depth + 1))
+        })
+        .collect()
+}
+
+fn leaf(c: &'static Command, name: String) -> clap::Command {
+    let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
+    let option = |name: &'static str, help: &'static str| Arg::new(name).long(name).help(help).help_heading("Shared options");
+    for p in &c.params {
+        let mut arg = Arg::new(p.name).help(p.help);
+        arg = if p.positional { arg.allow_hyphen_values(p.kind == Kind::Text) } else { arg.long(flag(p.name)) };
+        arg = match p.kind {
+            Kind::Flag => arg.action(ArgAction::SetTrue),
+            _ => arg.value_name(flag(p.name)),
+        };
+        command = command.arg(arg);
+    }
+    if c.effect != Effect::Local {
+        command = command.arg(option("json", "Arguments as a JSON object, or - to read it from standard input").value_name("object|-"));
+    }
+    if c.effect != Effect::Local && c.text_param().is_some() {
+        command = command.arg(option("body-file", "Read the Markdown text from a file, or - for standard input").value_name("path|-"));
+    }
+    if c.effect == Effect::Write {
+        command = command
+            .arg(option("idempotency-key", "Makes retrying this exact command safe for 24 hours").value_name("key"))
+            .arg(option("dry-run", "Check and preview without changing anything").action(ArgAction::SetTrue));
+    }
+    if !matches!(c.returns, "none" | "markdown" | "schema") && !c.returns.starts_with("stream") {
+        command = command
+            .arg(option("fields", "Return only these comma-separated fields").value_name("csv"))
+            .arg(option("format", "json (default) or pretty").value_name("format").value_parser(["json", "pretty"]));
+    }
+    if c.effect != Effect::Local {
+        command = command.arg(option("timeout", "Give up on the request after this many seconds (default 30)").value_name("seconds").value_parser(clap::value_parser!(u64).range(1..)));
+    }
+    command
+}
+
+// Running
+
+struct Call<'a> {
+    command: &'static Command,
+    matches: &'a ArgMatches,
+    profile: Option<&'a String>,
+}
+
+fn run(root: &ArgMatches) -> Res<()> {
+    let (mut matches, mut path) = (root, Vec::new());
+    while let Some((name, inner)) = matches.subcommand() {
+        path.push(name);
+        matches = inner;
+    }
+    let command = registry::find(&path.join(".")).ok_or_else(|| internal("unknown command"))?;
+    let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")) };
+    let input = call.input()?;
+    if command.effect == Effect::Local {
+        return call.local(registry::validate(command, input)?.args);
+    }
+    call.check_fields()?;
+    // Checked here too, so a mistake costs nothing and never starts a daemon.
+    registry::validate(command, input.clone())?;
+    let client = call.client()?;
+    let identity = Identity::resolve(&client.home, call.profile)?;
+    let mut result = client.call(&command.op(), Some(&identity.token), &call.absolute(input)?).map_err(|e| identity.explain(e))?;
+    if command.op() == "auth.revoke" && result["current"] == true {
+        identity.forget(&client.home)?;
+    }
+    call.print(&mut result)
+}
+
+impl Call<'_> {
+    fn has(&self, name: &str) -> Option<&String> {
+        self.matches.try_get_one::<String>(name).ok().flatten()
+    }
+
+    /// Gather arguments from the command line, `--json` and `--body-file`.
+    fn input(&self) -> Res<Value> {
+        let from_stdin = |name| self.has(name).is_some_and(|v| v == "-");
+        if from_stdin("json") && from_stdin("body-file") {
+            return Err(invalid("Only one of --json and --body-file can read standard input."));
+        }
+        let mut input = match self.has("json") {
+            Some(text) => {
+                let text = if text == "-" { stdin()? } else { text.clone() };
+                match serde_json::from_str(&text) {
+                    Ok(Value::Object(map)) => map,
+                    Ok(_) => return Err(invalid("--json must be an object.")),
+                    Err(e) => return Err(invalid(format!("--json is not valid JSON: {e}"))),
+                }
+            }
+            None => Map::new(),
+        };
+        let mut add = |name: &str, value: Value| match input.insert(name.into(), value) {
+            Some(_) => Err(invalid(format!("`{name}` was given twice."))),
+            None => Ok(()),
+        };
+        for p in &self.command.params {
+            if p.kind == Kind::Flag {
+                if self.matches.get_flag(p.name) {
+                    add(p.name, true.into())?;
+                }
+            } else if let Some(text) = self.matches.get_one::<String>(p.name) {
+                let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
+                add(p.name, number.map_or(json!(text), Value::from))?;
+            }
+        }
+        if let (Some(path), Some(p)) = (self.has("body-file"), self.command.text_param()) {
+            let text = if path == "-" { stdin()? } else { std::fs::read_to_string(path).map_err(|e| invalid(format!("Cannot read {path}: {e}")))? };
+            add(p.name, text.into())?;
+        }
+        if let Some(key) = self.has("idempotency-key") {
+            add("idempotency_key", key.as_str().into())?;
+        }
+        if self.command.effect == Effect::Write && self.matches.get_flag("dry-run") {
+            add("dry_run", true.into())?;
+        }
+        Ok(input.into())
+    }
+
+    /// The daemon has its own working directory, so send it absolute paths.
+    fn absolute(&self, mut input: Value) -> Res<Value> {
+        if let Some(path) = input["path"].as_str() {
+            input["path"] = std::path::absolute(path)?.to_string_lossy().into();
+        }
+        Ok(input)
+    }
+
+    fn client(&self) -> Res<Client> {
+        let seconds = match std::env::var("LALIA_TIMEOUT").ok().filter(|v| !v.is_empty()) {
+            Some(v) => v.parse().ok().filter(|n| *n > 0).ok_or_else(|| invalid("LALIA_TIMEOUT must be a number of seconds."))?,
+            None => 30,
+        };
+        let own = if self.command.effect == Effect::Local { None } else { self.matches.get_one::<u64>("timeout").copied() };
+        Client::new(Home::from_env()?, Duration::from_secs(own.unwrap_or(seconds)))
+    }
+
+    fn fields(&self) -> Option<Vec<&str>> {
+        self.has("fields").map(|f| f.split(',').map(str::trim).collect())
+    }
+
+    /// Refuse misspelt fields before doing anything.
+    fn check_fields(&self) -> Res<()> {
+        let types: Vec<&str> = self.command.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+        let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).collect();
+        match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
+            Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
+            None => Ok(()),
+        }
+    }
+
+    fn print(&self, result: &mut Value) -> Res<()> {
+        if let Some(fields) = self.fields() {
+            let keep = |v: &mut Value| {
+                if let Some(map) = v.as_object_mut() {
+                    map.retain(|k, _| fields.contains(&k.as_str()) || k == "inbox");
+                }
+            };
+            match result {
+                Value::Object(map) if map.contains_key("next_cursor") => map["data"].as_array_mut().into_iter().flatten().for_each(keep),
+                Value::Object(map) if map.contains_key("preview") => keep(&mut map["preview"]),
+                _ => keep(result),
+            }
+        }
+        let format = self.has("format").cloned().or_else(|| std::env::var("LALIA_FORMAT").ok().filter(|f| !f.is_empty()));
+        match format.as_deref() {
+            None | Some("json") => line(&result.to_string()),
+            Some("pretty") => line(&format!("{result:#}")),
+            Some(other) => return Err(invalid(format!("LALIA_FORMAT `{other}` must be json or pretty."))),
+        }
+        Ok(())
+    }
+
+    fn local(&self, args: Args) -> Res<()> {
+        let done = match self.command.path {
+            "guide" => {
+                let guide = include_str!("guide.md");
+                line(match args.opt("format") {
+                    Some("skill") => guide,
+                    _ => guide.splitn(3, "---\n").nth(2).unwrap_or(guide).trim_start(),
+                }.trim_end());
+                return Ok(());
+            }
+            "schema" => {
+                let words: Vec<_> = ["resource", "action", "subaction"].iter().filter_map(|n| args.opt(n)).flat_map(|w| w.split(['.', ' '])).collect();
+                line(&registry::schema(&words)?.to_string());
+                return Ok(());
+            }
+            "serve" => return crate::daemon::serve(&Home::from_env()?, args.opt_int("port").map(|p| p as u16)),
+            "listen" => return self.listen(&args),
+            "version" => json!({ "version": crate::VERSION, "schema": crate::VERSION, "stable": false }),
+            "profiles" => json!({ "data": Home::from_env()?.profiles(), "next_cursor": null }),
+            "status" => self.status()?,
+            "start" => {
+                self.client()?.start()?;
+                self.status()?
+            }
+            "stop" => self.stop()?,
+            "ui" => self.ui(args.flag("no_open"))?,
+            "init" => self.init(args.str("username"))?,
+            "auth register" => self.register(&args)?,
+            "auth login" => self.login(&args)?,
+            "auth logout" => self.logout()?,
+            "auth rotate" => self.rotate()?,
+            "wait" => self.wait(&args)?,
+            other => return Err(internal(format!("`{other}` is not implemented"))),
+        };
+        self.check_fields()?;
+        self.print(&mut { done })
+    }
+
+    // Daemon
+
+    fn status(&self) -> Res<Value> {
+        let client = self.client()?;
+        let info = client.running();
+        let bytes = |suffix: &str| std::fs::metadata(format!("{}{suffix}", client.home.database().display())).map_or(0, |m| m.len());
+        let state = info.as_ref().and_then(|i| client.control(i, "state", &json!({})).ok());
+        let get = |key: &str| info.as_ref().map_or(Value::Null, |i| i[key].clone());
+        Ok(json!({
+            "running": info.is_some(), "url": get("url"), "pid": get("pid"), "version": get("version"), "cli_version": crate::VERSION,
+            "home": client.home.0.to_string_lossy(), "database_bytes": bytes("") + bytes("-wal"),
+            "initialized": state.map_or(Value::Null, |s| s["initialized"].clone()),
+        }))
+    }
+
+    fn stop(&self) -> Res<Value> {
+        let client = self.client()?;
+        let Some(info) = client.running() else {
+            return Ok(json!({ "stopped": false }));
+        };
+        client.control(&info, "stop", &json!({}))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The lock is free once the process has really gone.
+        while files::open_private(&client.home.lock(), false)?.try_lock_shared().is_err() {
+            if Instant::now() > deadline {
+                return Err(Error::new("TIMEOUT", "The daemon is still shutting down."));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(json!({ "stopped": true }))
+    }
+
+    fn ui(&self, no_open: bool) -> Res<Value> {
+        let info = self.client()?.start()?;
+        let url = info["url"].as_str().unwrap_or_default();
+        let wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|v| v.to_lowercase().contains("microsoft"));
+        let opener = if cfg!(target_os = "macos") { "open" } else if wsl { "explorer.exe" } else { "xdg-open" };
+        let quiet = std::process::Stdio::null;
+        let opened = !no_open && std::process::Command::new(opener).arg(url).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().is_ok();
+        Ok(json!({ "url": url, "opened": opened }))
+    }
+
+    fn init(&self, username: &str) -> Res<Value> {
+        let client = self.client()?;
+        if client.is_remote() {
+            return Err(invalid("Unset LALIA_URL to initialise a local instance."));
+        }
+        let info = client.start()?;
+        let created = client.control(&info, "init", &json!({ "username": username }))?;
+        if created.get("token").is_none() {
+            // An existing user became the administrator; their credentials are unchanged.
+            return Ok(json!({ "user": created["user"], "passcode": "(unchanged)", "profile": null, "next": null }));
+        }
+        Ok(self.keep(&client, created, "human", None, true))
+    }
+
+    // Identity
+
+    /// Save fresh credentials and describe them. The passcode is shown whatever happens,
+    /// because it can never be shown again.
+    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool) -> Value {
+        let name = created["user"]["username"].as_str().unwrap_or_default().to_string();
+        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "profile": null, "next": null });
+        if !save {
+            return out;
+        }
+        let directory = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
+        let profile = json!({
+            "username": name, "kind": kind, "token": created["token"], "passcode": created["passcode"], "session_id": created["session_id"],
+            "created_at": created["user"]["created_at"], "directory": directory, "note": note,
+        });
+        match client.home.save_profile(&name, &profile) {
+            Ok(_) => {
+                out["profile"] = json!(name);
+                if kind == "agent" {
+                    out["next"] = next_step(&format!("--as {name}"), "");
+                }
+            }
+            Err(e) => out["warning"] = json!(format!("The profile could not be saved ({}). Keep the passcode yourself.", e.message)),
+        }
+        out
+    }
+
+    fn register(&self, args: &Args) -> Res<Value> {
+        let client = self.client()?;
+        let human = args.flag("human");
+        let created = client.call("auth.register", None, &json!({ "username": args.str("username"), "human": human }))?;
+        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile")))
+    }
+
+    fn login(&self, args: &Args) -> Res<Value> {
+        let client = self.client()?;
+        let name = args.str("username").trim_start_matches('@').to_ascii_lowercase();
+        let mut profile = client.home.load_profile(&name);
+        let passcode = if args.flag("passcode_stdin") {
+            stdin()?.trim().to_string()
+        } else {
+            let saved = profile.as_ref().and_then(|p| p["passcode"].as_str());
+            saved.ok_or_else(|| Error::new("AUTH_REQUIRED", format!("No passcode is saved for @{name}. Pipe it in with --passcode-stdin.")).with("profiles", client.home.profiles()))?.to_string()
+        };
+        let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
+        let (saved_to, next) = match args.opt("session_file") {
+            Some(path) => {
+                let path = std::path::absolute(path)?;
+                files::write_private(&path, session["token"].as_str().unwrap_or_default().as_bytes())?;
+                (path.to_string_lossy().into_owned(), next_step("", &format!("LALIA_SESSION_FILE={} ", quote(&path.to_string_lossy()))))
+            }
+            None => {
+                let directory = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
+                let profile = profile.get_or_insert_with(|| json!({ "username": name, "kind": session["user"]["kind"], "created_at": session["user"]["created_at"], "directory": directory, "note": null }));
+                profile["token"] = session["token"].clone();
+                profile["session_id"] = session["session_id"].clone();
+                profile["passcode"] = json!(passcode);
+                (client.home.save_profile(&name, profile)?.to_string_lossy().into_owned(), next_step(&format!("--as {name}"), ""))
+            }
+        };
+        Ok(json!({ "user": session["user"], "session_id": session["session_id"], "saved_to": saved_to, "next": next }))
+    }
+
+    fn logout(&self) -> Res<Value> {
+        let client = self.client()?;
+        let identity = Identity::resolve(&client.home, self.profile)?;
+        let session = client.call("auth.logout", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
+        identity.forget(&client.home)?;
+        Ok(session)
+    }
+
+    fn rotate(&self) -> Res<Value> {
+        let client = self.client()?;
+        let identity = Identity::resolve(&client.home, self.profile)?;
+        let created = client.call("auth.rotate", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
+        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "profile": null, "next": null });
+        let saved = match &identity.source {
+            Source::Profile(name) => {
+                let mut profile = client.home.load_profile(name).unwrap_or(json!({}));
+                for key in ["token", "passcode", "session_id"] {
+                    profile[key] = created[key].clone();
+                }
+                out["profile"] = json!(name);
+                out["next"] = next_step(&format!("--as {name}"), "");
+                client.home.save_profile(name, &profile).map(drop)
+            }
+            Source::File(path) => files::write_private(Path::new(path), created["token"].as_str().unwrap_or_default().as_bytes()).map_err(Error::from),
+            Source::Token => Err(invalid("LALIA_SESSION is no longer valid")),
+        };
+        if let Err(e) = saved {
+            out["warning"] = json!(format!("The new session was not saved: {}. Sign in again with the new passcode.", e.message));
+        }
+        Ok(out)
+    }
+
+    // Delivery
+
+    fn wait(&self, args: &Args) -> Res<Value> {
+        let mut feed = Feed::open(self, args)?;
+        let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
+        let mut found = match args.opt_int("after") {
+            Some(after) => {
+                feed.after = after;
+                feed.next(1, 0, true)?
+            }
+            None => {
+                // Unread items first. After that anything new counts, even if another
+                // session of this identity marks it read before we see it.
+                let batch = feed.unread(0, None, 1)?;
+                feed.after = batch["high_water"].as_i64().unwrap_or_default();
+                batch
+            }
+        };
+        loop {
+            if let Some(notification) = found["data"].as_array_mut().and_then(|d| d.pop()) {
+                let mut notification = notification;
+                notification["inbox"] = found["inbox"].clone();
+                return Ok(notification);
+            }
+            let hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+                Some(left) if left.is_zero() => return Err(Error::new("TIMEOUT", "Nothing arrived in time.").with("after", feed.after)),
+                Some(left) => left.as_secs_f64().ceil().min(25.0) as u64,
+                None => 25,
+            };
+            found = feed.next(1, hold, true)?;
+        }
+    }
+
+    fn listen(&self, args: &Args) -> Res<()> {
+        let mut feed = Feed::open(self, args)?;
+        match args.opt_int("after") {
+            Some(after) => feed.after = after,
+            None => {
+                let mut high_water = None;
+                let mut last = 0;
+                while args.flag("include_unread") {
+                    let batch = feed.unread(last, high_water, 100)?;
+                    // Later pages stop where the live feed will begin.
+                    high_water = high_water.or(batch["high_water"].as_i64());
+                    match emit(&batch) {
+                        Some(id) => last = id,
+                        None => break,
+                    }
+                }
+                feed.after = match high_water {
+                    Some(id) => id,
+                    None => feed.ask(json!({}), 0)?["high_water"].as_i64().unwrap_or_default(),
+                };
+            }
+        }
+        loop {
+            let batch = feed.next(100, 25, false)?;
+            if let Some(id) = emit(&batch) {
+                feed.after = id;
+            }
+        }
+    }
+}
+
+/// Print a batch and return the last ID in it.
+fn emit(batch: &Value) -> Option<i64> {
+    let items = batch["data"].as_array()?;
+    items.iter().for_each(|n| line(&n.to_string()));
+    items.last()?["id"].as_i64()
+}
+
+/// A resumable read of one inbox. It survives daemon restarts because the position is
+/// ours and every notification is stored.
+struct Feed {
+    client: Client,
+    identity: Identity,
+    types: Option<Value>,
+    after: i64,
+    connected: bool,
+}
+
+impl Feed {
+    fn open(call: &Call, args: &Args) -> Res<Self> {
+        let client = call.client()?;
+        let identity = Identity::resolve(&client.home, call.profile)?;
+        client.start()?;
+        Ok(Self { client, identity, types: args.0.get("type").cloned(), after: 0, connected: false })
+    }
+
+    fn unread(&mut self, after: i64, up_to: Option<i64>, limit: i64) -> Res<Value> {
+        let mut query = json!({ "unread": true, "limit": limit, "before": up_to.map(|id| id + 1) });
+        if after > 0 {
+            query["after"] = after.into();
+        }
+        self.ask(query, 0)
+    }
+
+    fn next(&mut self, limit: i64, hold: u64, once: bool) -> Res<Value> {
+        self.ask(json!({ "after": self.after, "limit": limit, "hold": hold, "once": once }), hold)
+    }
+
+    /// Ask until there is an answer, reconnecting for as long as it takes. Each attempt
+    /// ends after `hold`, so a deadline in the caller is still kept while connected.
+    fn ask(&mut self, mut query: Value, hold: u64) -> Res<Value> {
+        query["type"] = self.types.clone().unwrap_or(Value::Null);
+        let mut pause = Duration::from_millis(100);
+        let give_up = Instant::now() + Duration::from_secs(hold);
+        loop {
+            match self.client.call_running("inbox.next", Some(&self.identity.token), &query, Duration::from_secs(hold) + self.client.timeout) {
+                Ok(batch) => {
+                    self.connected = true;
+                    return Ok(batch);
+                }
+                Err(e) if matches!(e.code, "CONNECTION_FAILED" | "INTERNAL" | "STORAGE_FULL") => {
+                    // Nothing can have been seen meanwhile, so the position stays put.
+                    if self.connected && hold > 0 && Instant::now() >= give_up {
+                        return Ok(json!({ "data": [] }));
+                    }
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_secs(2));
+                }
+                Err(e) => return Err(self.identity.explain(e)),
+            }
+        }
+    }
+}
+
+// Choosing who we are
+
+enum Source {
+    Profile(String),
+    File(String),
+    Token,
+}
+
+struct Identity {
+    token: String,
+    source: Source,
+}
+
+impl Identity {
+    /// Exactly one identity must be named by this very command or its environment. There
+    /// is deliberately no default, not even when only one profile exists.
+    fn resolve(home: &Home, profile: Option<&String>) -> Res<Self> {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let (token, file, named) = (env("LALIA_SESSION"), env("LALIA_SESSION_FILE"), profile.cloned().or(env("LALIA_AS")));
+        match (named, file, token) {
+            (Some(name), None, None) => {
+                let name = name.trim_start_matches('@').to_ascii_lowercase();
+                let unusable = |why: String| Error::new("AUTH_REQUIRED", why).with("profiles", home.profiles());
+                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <username>`.")))?;
+                let token = saved["token"].as_str().ok_or_else(|| unusable(format!("@{name} is signed out. Run `lalia auth login {name}`.")))?.to_string();
+                Ok(Self { token, source: Source::Profile(name) })
+            }
+            (None, Some(path), None) => {
+                let token = std::fs::read_to_string(&path).map_err(|e| Error::new("AUTH_REQUIRED", format!("Cannot read LALIA_SESSION_FILE: {e}")))?;
+                Ok(Self { token: token.trim().into(), source: Source::File(path) })
+            }
+            (None, None, Some(token)) => Ok(Self { token, source: Source::Token }),
+            (None, None, None) => Err(Error::new(
+                "AUTH_REQUIRED",
+                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <username>`.",
+            )
+            .with("profiles", home.profiles())),
+            _ => Err(invalid("Use only one of --as (or LALIA_AS), LALIA_SESSION_FILE and LALIA_SESSION.")),
+        }
+    }
+
+    /// Add the way back in when a session has ended.
+    fn explain(&self, e: Error) -> Error {
+        match &self.source {
+            Source::Profile(name) if e.code == "AUTH_REQUIRED" => e.with("hint", format!("lalia auth login {name}")),
+            _ => e,
+        }
+    }
+
+    /// Drop a session that has ended. The saved passcode stays, so signing in again works.
+    fn forget(&self, home: &Home) -> Res<()> {
+        match &self.source {
+            Source::Profile(name) => {
+                if let Some(mut profile) = home.load_profile(name) {
+                    profile["token"] = Value::Null;
+                    home.save_profile(name, &profile)?;
+                }
+            }
+            Source::File(path) => std::fs::remove_file(path)?,
+            Source::Token => {}
+        }
+        Ok(())
+    }
+}
+
+/// The exact command that starts listening. It repeats LALIA_HOME and the path to this
+/// program when they matter, because an agent's next shell may not remember them.
+fn next_step(profile: &str, env: &str) -> Value {
+    let home = std::env::var("LALIA_HOME").ok().filter(|h| !h.is_empty()).and_then(|h| std::path::absolute(h).ok());
+    let home = home.map_or(String::new(), |h| format!("LALIA_HOME={} ", quote(&h.to_string_lossy())));
+    let program = std::env::args().next().unwrap_or("lalia".into());
+    let program = if program.contains('/') { std::path::absolute(&program).map_or(program, |p| p.to_string_lossy().into_owned()) } else { program };
+    let profile = if profile.is_empty() { String::new() } else { format!("{profile} ") };
+    json!({
+        "run_in_background": format!("{home}{env}{} {profile}wait", quote(&program)),
+        "why": "It exits when somebody needs you, which wakes hosts that watch background commands. Handle the notification, mark it read with `inbox read <id>`, then run it again. `lalia guide` explains.",
+    })
+}
+
+fn quote(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
+    if !text.is_empty() && text.chars().all(plain) { text.into() } else { format!("'{}'", text.replace('\'', r"'\''")) }
+}
+
+fn stdin() -> Res<String> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text).map_err(|e| invalid(format!("Cannot read standard input: {e}")))?;
+    Ok(text)
+}
+
+/// Print one line at once. If nobody is reading any more, there is nothing left to do.
+fn line(text: &str) {
+    let mut out = io::stdout().lock();
+    if writeln!(out, "{text}").and_then(|_| out.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
