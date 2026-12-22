@@ -10,6 +10,7 @@ import { ChannelPage } from "./channel";
 import { InboxPage } from "./inbox";
 import { connected, live, onChange, stayConnected } from "./live";
 import { BoardsPage, ChannelsPage, PeoplePage, SearchPage, TicketsPage } from "./lists";
+import { PersonPage } from "./person";
 import { SessionContext, Toast, attempt, Avatar, byPresence } from "./shared";
 import { SignIn } from "./signin";
 import { TicketPage } from "./ticket";
@@ -62,7 +63,7 @@ function Shell(props: RouteSectionProps) {
               <h2><a href="/people">People <small>{(users.value() ?? []).filter((u) => u.online).length} online</small></a></h2>
               <ul class="everyone">
                 <For each={byPresence(users.value() ?? [])}>
-                  {(u) => <li><a class="item" href={`/people#${u.username}`} classList={{ away: !u.online }}><Avatar name={u.username} /><span>{u.username}</span></a></li>}
+                  {(u) => <li><a class="item" href={`/people/${u.username}`} classList={{ away: !u.online, here: location.pathname === `/people/${u.username}` }}><Avatar name={u.username} /><span>{u.username}</span></a></li>}
                 </For>
               </ul>
               <footer class="me">
@@ -82,7 +83,7 @@ function Shell(props: RouteSectionProps) {
               <a href="/inbox" classList={{ here: location.pathname.startsWith("/inbox") }}>Inbox<Show when={unread.value()}><b class="count">{unread.value()}</b></Show></a>
               <a href="/channels" classList={{ here: /^\/c/.test(location.pathname) }}>Channels<Show when={fresh().size}><i class="new" /></Show></a>
               <a href="/boards" classList={{ here: /^\/[bt]/.test(location.pathname) }}>Boards</a>
-              <a href="/people" classList={{ here: location.pathname === "/people" }}>People</a>
+              <a href="/people" classList={{ here: /^\/people/.test(location.pathname) }}>People</a>
               <a href="/search" classList={{ here: location.pathname === "/search" }}>Search</a>
             </nav>
           </div>
@@ -118,6 +119,7 @@ render(() => (
     <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id" component={TicketPage} />
     <Route path="/people" component={PeoplePage} />
+    <Route path="/people/:name" component={PersonPage} />
     <Route path="/search" component={SearchPage} />
     <Route path="*" component={() => <Navigate href="/inbox" />} />
   </Router>

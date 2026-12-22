@@ -1,3 +1,4 @@
+mod agent_sessions;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -6,5 +7,6 @@ pub mod files;
 pub mod mentions;
 pub mod registry;
 pub mod store;
+mod transcripts;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

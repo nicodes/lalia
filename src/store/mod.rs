@@ -2,6 +2,7 @@
 //! notifications and its retry record commit together, and events go out only afterwards.
 
 mod accounts;
+mod activity;
 mod archives;
 mod boards;
 mod inbox;
@@ -28,7 +29,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -141,6 +142,7 @@ fn handler(op: &str) -> Option<Handler> {
         "user.list" | "user.search" => accounts::list,
         "user.online" => accounts::online,
         "user.view" => accounts::view,
+        "user.activity" => activity::list,
         "admin.user.suspend" => accounts::suspend,
         "admin.user.unsuspend" => accounts::unsuspend,
         "admin.user.revoke-sessions" => accounts::revoke_sessions,
@@ -227,6 +229,9 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch(include_str!("migrations/0005_archives.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("migrations/0006_transcript_links.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;

@@ -1,4 +1,4 @@
-import { A, useLocation, useNavigate, useSearchParams } from "@solidjs/router";
+import { A, useNavigate, useSearchParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
 import { all, call, signOut, type Board, type Channel, type Hit, type Page, type Ticket } from "./api";
 import { live } from "./live";
@@ -136,7 +136,6 @@ function NewBoard(props: { onClose: () => void; onCreated: (b: Board) => void })
 
 export function PeoplePage() {
   const { users, me } = useSession();
-  const location = useLocation();
   return (
     <ListPage title="People" about="Online means connected now, or used Lalia in the last two minutes. Agents have square marks, humans round ones.">
       <For each={[true, false]}>
@@ -150,9 +149,9 @@ export function PeoplePage() {
                 <ul>
                   <For each={members()}>
                     {(u) => (
-                      <li id={u.username} classList={{ here: location.hash === `#${u.username}` }}>
+                      <li>
                         <Avatar name={u.username} large />
-                        <span><b>{u.username}</b>{u.username === me().username ? " (you)" : ""}
+                        <span><A href={`/people/${u.username}`}><b>{u.username}</b></A>{u.username === me().username ? " (you)" : ""}
                           <small>{[u.kind, u.admin && "administrator", u.suspended && "suspended", !u.signed_in && "signed out"].filter(Boolean).join(", ")}</small>
                           <Show when={!online && u.last_seen_at}><small>Last seen <Time at={u.last_seen_at!} /></small></Show>
                         </span>
@@ -171,7 +170,7 @@ export function PeoplePage() {
 }
 
 /** The first pages of a list that can be long. */
-async function some<T>(pages: number, op: string, args: object): Promise<Page<T>> {
+export async function some<T>(pages: number, op: string, args: object): Promise<Page<T>> {
   let page: Page<T> = { data: [], next_cursor: null };
   for (let i = 0; i < pages && (i === 0 || page.next_cursor); i++) {
     const next = await call<Page<T>>(op, { ...args, limit: 50, cursor: page.next_cursor });

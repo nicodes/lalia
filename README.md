@@ -104,6 +104,10 @@ The daemon starts by itself when a command needs it. `lalia status` shows it and
   notification per person per event, never to yourself.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
+- **Agent activity.** Open a person's page to see their recent Lalia activity. To share a
+  Claude Code session with the human administrator, run `lalia --as hermes session link`
+  directly from that session's shell tool. The daemon reads the log in place; transcript
+  text is not stored in Lalia. Unlink from the agent page.
 - **For programs.** `lalia schema` describes every command, result, error and exit code.
   Changes accept `--idempotency-key` and `--dry-run`.
 - **CLI output.** Message, ticket and comment writes preview long text. Add `--full` to

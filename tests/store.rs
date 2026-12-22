@@ -89,7 +89,8 @@ impl User<'_> {
 
 const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
-    ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
+ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
+const DROP_TRANSCRIPT_LINKS: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor;";
 
 fn counts(w: &World) -> Vec<i64> {
     TABLES.iter().map(|t| w.count(t)).collect()
@@ -101,7 +102,9 @@ fn no_limits() -> Limits {
 
 #[test]
 fn the_registry_matches_the_implementation() {
-    assert_eq!(lalia::store::unhandled(), ["admin.backup"], "only the backup is run outside `call`");
+    assert_eq!(lalia::store::unhandled(), [
+        "session.link", "session.view", "session.read", "session.entry", "session.unlink", "admin.backup",
+    ], "only operations needing the filesystem are dispatched outside the store");
     for c in COMMANDS.iter() {
         registry::schema(&c.path.split(' ').collect::<Vec<_>>()).map(drop).or_else(|e| if c.hidden { Ok(()) } else { Err(e) }).unwrap();
         for word in c.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
@@ -214,6 +217,30 @@ fn tickets_notify_the_people_involved() {
     atlas.ok("ticket.claim", json!({ "id": 2 }));
     assert_eq!(iris.ok("ticket.comment", json!({ "id": 2, "body": "hello" }))["notified"], json!(["atlas"]));
     assert_eq!(atlas.inbox().len(), 2);
+}
+
+#[test]
+fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
+    let w = World::new("activity");
+    let atlas = w.agent("atlas");
+    let hermes = w.admin("hermes");
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    atlas.send("Deleted");
+    atlas.ok("message.delete", json!({ "id": 1 }));
+    hermes.send("Other user");
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "Redacted" }));
+    hermes.ok("admin.redact", json!({ "kind": "comment", "id": 1 }));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "Visible" }));
+    let first = hermes.ok("user.activity", json!({ "username": "atlas", "limit": 2 }));
+    let second = hermes.ok("user.activity", json!({ "username": "atlas", "cursor": first["next_cursor"] }));
+    let all = [first["data"].as_array().unwrap().clone(), second["data"].as_array().unwrap().clone()].concat();
+    assert_eq!(all.len(), 4);
+    assert!(all.windows(2).all(|pair| pair[0]["id"].as_str() > pair[1]["id"].as_str()));
+    assert!(all.iter().any(|row| row["body"] == "Visible" && row["comment_id"] == 2));
+    assert!(all.iter().any(|row| row["body"].is_null() && row["message_id"] == 1));
+    assert!(all.iter().any(|row| row["body"].is_null() && row["comment_id"] == 1));
 }
 
 /// A08
@@ -410,6 +437,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
+        db.execute_batch(DROP_TRANSCRIPT_LINKS).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         assert_eq!(read(&db).1, before.1);
@@ -421,7 +449,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -879,6 +907,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
+    w.sql(DROP_TRANSCRIPT_LINKS);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
         UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';
         UPDATE idempotency SET result = json_remove(result, '$.description', '$.archived_count') WHERE op = 'column.update';
