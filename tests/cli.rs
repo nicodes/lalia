@@ -371,6 +371,49 @@ fn only_explicit_actions_change_read_state() {
     assert_eq!(w.ok(&["--as", "hermes", "inbox", "unread", "1"])["inbox"]["unread"], 1);
 }
 
+#[test]
+fn a_move_and_its_note_commit_together() {
+    let w = World::new("move-note");
+    w.team(&["atlas", "hermes"]);
+    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T"]);
+    let move_note = ["--as", "atlas", "ticket", "move", "1", "Done", "--body-file", "-", "--idempotency-key", "handoff"];
+    let text = "@hermes ready to review\n\nSecond paragraph.";
+    let preview = w.feed(&[&move_note[..], &["--dry-run"]].concat(), text);
+    assert_eq!(preview.code, 0, "{}", preview.err);
+    assert_eq!(preview.out["preview"]["column"], "Done");
+    assert_eq!(preview.out["preview"]["notified"], json!(["hermes"]));
+    let ticket = || w.ok(&["--as", "atlas", "ticket", "view", "1"]);
+    assert_eq!(ticket()["column"], "Backlog");
+    assert_eq!(ticket()["comment_count"], 0);
+
+    let too_many_mentions = (0..51).map(|i| format!("@agent{i}")).collect::<Vec<_>>().join(" ");
+    let failed = w.feed(&move_note, &too_many_mentions);
+    assert_eq!(failed.code, 2, "{}", failed.err);
+    assert_eq!(ticket()["column"], "Backlog");
+    assert_eq!(ticket()["comment_count"], 0);
+
+    let result = w.feed(&move_note, text);
+    assert_eq!(result.code, 0, "{}", result.err);
+    assert_eq!(result.out["column"], "Done");
+    assert_eq!(result.out["comment_id"], 1);
+    assert_eq!(result.out["comment_count"], 1);
+    assert_eq!(result.out["notified"], json!(["hermes"]));
+    assert_eq!(w.feed(&move_note, text).out, result.out);
+    assert_eq!(ticket()["comment_count"], 1);
+    let inbox = w.ok(&["--as", "hermes", "inbox", "list", "--unread", "--full"]);
+    let notifications = inbox["data"].as_array().unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["source"]["ticket_id"], 1);
+    assert_eq!(notifications[0]["content"], text);
+
+    let no_move = w.ok(&["--as", "atlas", "ticket", "move", "1", "Done", "--note", "Follow-up"]);
+    assert_eq!(no_move["comment_count"], 2);
+    let history = w.ok(&["--as", "atlas", "ticket", "history", "1"]);
+    let events = history["data"].as_array().unwrap().iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(events, ["created", "moved", "commented", "commented"]);
+}
+
 /// A13
 #[test]
 fn text_round_trips_and_bad_input_writes_nothing() {
