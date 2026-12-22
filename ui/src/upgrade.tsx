@@ -6,8 +6,8 @@ import { onChange } from "./live";
 const build = (page: Document) => [...page.querySelectorAll('script[src^="/assets/"], link[rel=stylesheet][href^="/assets/"]')].map((e) => e.getAttribute("src") ?? e.getAttribute("href")).sort().join();
 const mine = build(document);
 
-/** Something typed here that a refresh would lose. What is typed in a search box is no loss. */
-const unsent = () => [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("textarea, input:not([type=search])")].some((e) => e.value.trim() && e.value !== e.defaultValue);
+/** Something written or cleared here that a refresh would lose. What is typed in a search box is no loss. */
+const unsent = () => [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("textarea, input:not([type=search])")].some((e) => e.value !== e.defaultValue.replace(/\r\n?/g, "\n"));
 
 /** Only ever offers: the page may hold a draft, so when to refresh is up to whoever is using it. */
 export function UpgradeNotice() {
