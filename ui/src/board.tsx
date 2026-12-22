@@ -3,11 +3,12 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { all, call, type Board, type Column, type Delivery, type Ticket } from "./api";
 import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
-import { attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession } from "./shared";
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
   const { me } = useSession();
+  const navigate = useNavigate();
   const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
   const tickets = live(() => params.id, (id) => all<Ticket>("ticket.list", { board: id }), (c) => c.type === "ticket" && String(c.board_id) === params.id);
   const [creating, setCreating] = createSignal(false);
@@ -18,7 +19,13 @@ export function BoardPage() {
   const [dragged, setDragged] = createSignal<Ticket>();
   const [target, setTarget] = createSignal<{ column: number; index: number }>();
   const [spoken, setSpoken] = createSignal("");
-  const mayManage = () => me().admin || board.value()?.created_by === me().username;
+  const fixed = () => !!board.value()?.archived_at;
+  const mayRestore = () => me().admin || board.value()?.created_by === me().username;
+  const mayManage = () => mayRestore() && !fixed();
+  const put = (verb: "archive" | "restore") => attempt(async () => {
+    await call(`board.${verb}`, { board: params.id });
+    await Promise.all([board.refresh(), tickets.refresh()]);
+  });
 
   const columns = () => board.value()?.columns ?? [];
   const inColumn = createMemo(() => {
@@ -57,7 +64,7 @@ export function BoardPage() {
   const nudge = async (e: KeyboardEvent, ticket: Ticket) => {
     const sideways = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
     const along = { ArrowUp: -1, ArrowDown: 1 }[e.key];
-    if (!e.shiftKey || !(sideways || along)) return;
+    if (!e.shiftKey || !(sideways || along) || fixed()) return;
     e.preventDefault();
     const at = columns().findIndex((c) => c.id === ticket.column_id);
     const column = columns()[at + (sideways ?? 0)];
@@ -124,8 +131,13 @@ export function BoardPage() {
       <header class="bar">
         <h1>{board.value()?.name}</h1>
         <p>{board.value()?.description}</p>
-        <button class="primary" onClick={() => setCreating(true)}>New ticket</button>
+        <Show when={!fixed()}><button class="primary" onClick={() => setCreating(true)}>New ticket</button></Show>
+        <Menu label="More actions">
+          <button onClick={() => navigate(`/tickets?board=${params.id}&archived=1`)}>Archived tickets</button>
+          <Show when={mayManage()}><button onClick={() => put("archive")}>Archive board</button></Show>
+        </Menu>
       </header>
+      <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} restore={mayRestore() ? () => put("restore") : undefined} />}</Show>
       <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
         <div class="filter-bar">
           <TagField label="Filter by tag" chosen={filter.chosen()} onChange={filter.choose} />
@@ -174,7 +186,7 @@ export function BoardPage() {
                     {(ticket, i) => (
                       <li>
                         <Show when={marker(i())}><div class="slot" /></Show>
-                        <article class="card" classList={{ dragged: dragged()?.id === ticket.id }} draggable="true"
+                        <article class="card" classList={{ dragged: dragged()?.id === ticket.id }} draggable={!fixed()}
                           onDragStart={(e) => { e.dataTransfer!.effectAllowed = "move"; e.dataTransfer!.setData("text/plain", `#${ticket.id}`); setDragged(ticket); }}
                           onDragEnd={() => { setDragged(undefined); setTarget(undefined); }}>
                           <A id={`t${ticket.id}`} href={`/t/${ticket.id}`} draggable={false} onKeyDown={(e) => nudge(e, ticket)} aria-describedby="move-help">{ticket.title}</A>
@@ -184,12 +196,12 @@ export function BoardPage() {
                           <footer>
                             <span class="number">#{ticket.id}</span>
                             <Show when={ticket.comment_count}><span title="Comments">{ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}</span></Show>
-                            <select aria-label={`Move ${ticket.title} to a column`} onChange={(e) => {
+                            <Show when={!fixed()}><select aria-label={`Move ${ticket.title} to a column`} onChange={(e) => {
                               const to = columns().find((c) => String(c.id) === e.currentTarget.value)!;
                               void move(ticket, to, Infinity);
                             }}>
                               <For each={columns()}>{(c) => <option value={c.id} selected={c.id === column.id}>{c.id === column.id ? "Move" : c.name}</option>}</For>
-                            </select>
+                            </select></Show>
                             <Show when={ticket.assignee}>{(name) => <span class="holder" title={`Assigned to ${name()}`}><Avatar name={name()} /></span>}</Show>
                           </footer>
                         </article>
@@ -205,13 +217,13 @@ export function BoardPage() {
         </For>
         <Show when={mayManage() && board.value()}><button class="add-column" onClick={() => setAsking({ to: "add" })}>Add column</button></Show>
       </div>
-      <p class="keys" id="move-help">Drag a card to move it, or focus one and press Shift with an arrow key.<Show when={mayManage()}> Columns move the same way, by their heading or its menu.</Show></p>
+      <p class="keys" id="move-help" hidden={fixed()}>Drag a card to move it, or focus one and press Shift with an arrow key.<Show when={mayManage()}> Columns move the same way, by their heading or its menu.</Show></p>
       <Show when={asking()?.to === "add"}><ColumnForm board={board.value()!} onClose={() => setAsking(undefined)} onAdded={async (id) => {
         await board.refresh();
         document.getElementById(`c${id}`)?.scrollIntoView({ inline: "nearest", block: "nearest" });
       }} /></Show>
       <Show when={asked("edit")}>{(column) => <ColumnForm board={board.value()!} column={column()} onClose={() => setAsking(undefined)} />}</Show>
-      <Show when={asked("delete")}>{(column) => <DeleteColumn column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} onClose={() => setAsking(undefined)} />}</Show>
+      <Show when={asked("delete")}>{(column) => <DeleteColumn column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} archived={column().archived_count} onClose={() => setAsking(undefined)} />}</Show>
       <Show when={creating()}><NewTicket board={board.value()} onClose={() => setCreating(false)} onCreated={() => {}} /></Show>
     </Show>
   );
@@ -242,34 +254,35 @@ function ColumnForm(props: { board: Board; column?: Column; onClose: () => void;
   );
 }
 
-function DeleteColumn(props: { column: Column; columns: Column[]; count: number; onClose: () => void }) {
+function DeleteColumn(props: { column: Column; columns: Column[]; count: number; archived: number; onClose: () => void }) {
   const others = () => props.columns.filter((c) => c.id !== props.column.id);
   // The neighbour on the left is the likeliest home, or on the right for the first column.
   const likely = props.columns[props.columns.findIndex((c) => c.id === props.column.id) - 1]?.id ?? others()[0]?.id;
   const [to, setTo] = createSignal(likely);
+  const total = () => props.count + props.archived;
   // Undefined once somebody deletes the chosen column: then the user has to choose again.
   const home = () => others().find((c) => c.id === to());
-  const stuck = () => !others().length || (props.count > 0 && !home());
-  const tickets = () => (props.count === 1 ? "1 ticket" : `${props.count} tickets`);
+  const stuck = () => !others().length || (total() > 0 && !home());
+  const tickets = () => (total() === 1 ? "1 ticket" : `${total()} tickets`);
   return (
     <Dialog title={`Delete ${props.column.name}?`} onClose={props.onClose}>
       <form class="stack" onSubmit={async (e) => {
         e.preventDefault();
-        const [name, moved, target] = [props.column.name, props.count && tickets(), home()];
+        const [name, moved, target] = [props.column.name, total() && tickets(), home()];
         if (!(await attempt(() => call("column.delete", { id: props.column.id, move_to: moved ? String(target!.id) : null })))) return;
         say(moved ? `Deleted ${name} and moved ${moved} to ${target!.name}.` : `Deleted ${name}.`);
         props.onClose();
       }}>
-        <Show when={props.count} fallback={<p>It has no tickets.</p>}>
-          <p>Its {tickets()} will move to the bottom of another column, in the same order.</p>
+        <Show when={total()} fallback={<p>It has no tickets.</p>}>
+          <p>Its {tickets()}{props.archived ? `, ${props.archived === total() ? (total() === 1 ? "which is" : "all") : `${props.archived} of them`} archived,` : ""} will move to the bottom of another column, in the same order.</p>
           <label>Move {tickets()} to<select onChange={(e) => setTo(Number(e.currentTarget.value))}>
             <Show when={!home()}><option value="" selected disabled>Choose a column</option></Show>
             <For each={others()}>{(c) => <option value={c.id} selected={c.id === home()?.id}>{c.name}</option>}</For>
           </select></label>
         </Show>
         <Show when={!others().length}><p class="problem">This is now the only column. A board needs at least one.</p></Show>
-        <Show when={props.count && others().length && !home()}><p class="problem">The column you chose was deleted. Choose another.</p></Show>
-        <div class="row"><button class="primary" disabled={stuck()}>{props.count ? "Move and delete" : "Delete column"}</button><button type="button" onClick={(e) => e.currentTarget.closest("dialog")!.close()}>Cancel</button></div>
+        <Show when={total() && others().length && !home()}><p class="problem">The column you chose was deleted. Choose another.</p></Show>
+        <div class="row"><button class="primary" disabled={stuck()}>{total() ? "Move and delete" : "Delete column"}</button><button type="button" onClick={(e) => e.currentTarget.closest("dialog")!.close()}>Cancel</button></div>
       </form>
     </Dialog>
   );

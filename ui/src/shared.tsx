@@ -118,6 +118,15 @@ export function Dialog(props: { title: string; onClose: () => void; children: JS
   );
 }
 
+/** Says why something cannot be changed, and offers the way back to those who may take it. */
+export const ArchivedNote = (props: { what: string; at: string; restore?: () => unknown; children?: JSX.Element }) => (
+  <p class="notice archived-note">
+    <span>This {props.what} was archived <Time at={props.at} />. You can read it, but not change it.</span>
+    <Show when={props.restore}><button class="link" onClick={() => props.restore!()}>Restore it</button></Show>
+    {props.children}
+  </p>
+);
+
 // Writing
 
 /** Says who a draft will reach, and whether they are online to see it now. */
