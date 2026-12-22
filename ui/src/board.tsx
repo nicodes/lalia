@@ -9,7 +9,7 @@ export function BoardPage() {
   const params = useParams<{ id: string }>();
   const { me } = useSession();
   const navigate = useNavigate();
-  const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
+  const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => (c.type === "board" || c.type === "ticket") && String(c.board_id) === params.id);
   const tickets = live(() => params.id, (id) => all<Ticket>("ticket.list", { board: id }), (c) => c.type === "ticket" && String(c.board_id) === params.id);
   const [creating, setCreating] = createSignal(false);
   const [asking, setAsking] = createSignal<{ to: "edit" | "delete"; column: number } | { to: "add"; column?: undefined }>();
@@ -224,7 +224,7 @@ export function BoardPage() {
         document.getElementById(`c${id}`)?.scrollIntoView({ inline: "nearest", block: "nearest" });
       }} /></Show>
       <Show when={asked("edit")}>{(column) => <ColumnForm archived={note()} board={board.value()!} column={column()} onClose={() => setAsking(undefined)} />}</Show>
-      <Show when={asked("delete")}>{(column) => <DeleteColumn note={note()} column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} archived={column().archived_count} onClose={() => setAsking(undefined)} />}</Show>
+      <Show when={asked("delete")}>{(column) => <DeleteColumn note={note()} column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} archived={column().archived_count} onRefused={() => Promise.all([board.refresh(), tickets.refresh()])} onClose={() => setAsking(undefined)} />}</Show>
       <Show when={creating()}><NewTicket archived={note()} board={board.value()} onClose={() => setCreating(false)} onCreated={() => {}} /></Show>
     </Show>
   );
@@ -255,7 +255,7 @@ function ColumnForm(props: { archived?: Archived; board: Board; column?: Column;
   );
 }
 
-function DeleteColumn(props: { note?: Archived; column: Column; columns: Column[]; count: number; archived: number; onClose: () => void }) {
+function DeleteColumn(props: { note?: Archived; column: Column; columns: Column[]; count: number; archived: number; onRefused: () => unknown; onClose: () => void }) {
   const others = () => props.columns.filter((c) => c.id !== props.column.id);
   // The neighbour on the left is the likeliest home, or on the right for the first column.
   const likely = props.columns[props.columns.findIndex((c) => c.id === props.column.id) - 1]?.id ?? others()[0]?.id;
@@ -270,7 +270,7 @@ function DeleteColumn(props: { note?: Archived; column: Column; columns: Column[
       <form class="stack" onSubmit={async (e) => {
         e.preventDefault();
         const [name, moved, target] = [props.column.name, total() && tickets(), home()];
-        if (!(await attempt(() => call("column.delete", { id: props.column.id, move_to: moved ? String(target!.id) : null })))) return;
+        if (!(await attempt(() => call("column.delete", { id: props.column.id, move_to: moved ? String(target!.id) : null })))) return props.onRefused();
         say(moved ? `Deleted ${name} and moved ${moved} to ${target!.name}.` : `Deleted ${name}.`);
         props.onClose();
       }}>
