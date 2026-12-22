@@ -42,14 +42,10 @@ struct App {
 pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     home.create()?;
     let lock = files::open_private(&home.lock(), false)?;
-    let mut attempts = 0;
-    // A daemon that is shutting down may hold the lock a moment longer.
-    while lock.try_lock().is_err() {
-        attempts += 1;
-        if attempts > 30 {
-            return Err(Error::new("CONFLICT", "A daemon is already running for this LALIA_HOME."));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    // Never wait here: a daemon queueing for the lock would start the moment somebody
+    // stops this one. Clients that still want a daemon try again themselves.
+    if lock.try_lock().is_err() {
+        return Err(Error::new("CONFLICT", "A daemon is already running for this LALIA_HOME."));
     }
 
     drop(files::open_private(&home.database(), false)?);
@@ -143,7 +139,7 @@ async fn guard(State(app): State<App>, request: Request, next: Next) -> Response
     if !is_page && headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
         return refuse("Requests from other websites are refused.");
     }
-    if request.method() == Method::POST && !text(header::CONTENT_TYPE).is_some_and(|t| t.split(';').next() == Some("application/json")) {
+    if request.method() == Method::POST && text(header::CONTENT_TYPE).is_none_or(|t| t.split(';').next() != Some("application/json")) {
         return invalid("Send application/json.").into_response();
     }
     let mut response = next.run(request).await;

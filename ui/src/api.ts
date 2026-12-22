@@ -1,0 +1,80 @@
+/** The daemon's operations, the same ones the CLI uses. */
+import { createSignal } from "solid-js";
+
+export type Presence = "listening" | "active" | "offline";
+export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; presence: Presence; signed_in: boolean; last_seen_at: string | null; created_at: string }
+export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null }
+export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
+export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }
+export interface Column { id: number; board_id: number; name: string; position: number; ticket_count: number }
+export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string }
+export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; assignee: string | null; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null }
+export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null }
+export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
+export type Reason = "mention" | "reply" | "assignment" | "comment";
+export interface Notification { id: number; reasons: Reason[]; from: string; source: { kind: "message" | "ticket" | "comment"; id: number; channel?: string; ticket_id?: number; board?: string }; source_state: "available" | "edited" | "deleted" | "redacted"; content: string; truncated: boolean; created_at: string; read_at: string | null }
+export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string }
+export interface Page<T> { data: T[]; next_cursor: string | null }
+export interface Delivery { notified: string[]; unresolved_mentions: string[] }
+
+export class ApiError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+// Kept in storage rather than a cookie: a cookie would also be sent to every other server
+// on this host, whatever its port. The content policy keeps other scripts off the page.
+const KEY = "lalia.session";
+const [token, setToken] = createSignal(localStorage.getItem(KEY));
+/** Why the last session ended, for the sign-in page. */
+export const [ended, setEnded] = createSignal<string>();
+export { token };
+
+export function signIn(value: string) {
+  localStorage.setItem(KEY, value);
+  setEnded(undefined);
+  setToken(value);
+}
+
+export function signOut(reason?: string) {
+  localStorage.removeItem(KEY);
+  setEnded(reason);
+  setToken(null);
+}
+
+// Signing out in one tab signs out the others.
+window.addEventListener("storage", (e) => e.key === KEY && setToken(e.newValue));
+
+export async function call<T>(op: string, args: object = {}): Promise<T> {
+  const used = token();
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1/${op}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(used && { authorization: `Bearer ${used}` }) },
+      body: JSON.stringify(args),
+    });
+  } catch {
+    throw new ApiError("CONNECTION_FAILED", "Lalia is not answering. Nothing was saved.");
+  }
+  const body = await response.json().catch(() => null);
+  if (response.ok) return body as T;
+  const error = body?.error ?? { code: "INTERNAL", message: `The daemon answered ${response.status}.` };
+  if (used && used === token() && (error.code === "AUTH_REQUIRED" || error.code === "ACCOUNT_SUSPENDED")) {
+    signOut(error.code === "ACCOUNT_SUSPENDED" ? "An administrator suspended this account. Your inbox is kept." : "Your session ended. Sign in again.");
+  }
+  throw new ApiError(error.code, error.message);
+}
+
+/** Every page of a list that is known to stay small. */
+export async function all<T>(op: string, args: object = {}): Promise<T[]> {
+  const found: T[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: Page<T> = await call(op, { ...args, limit: 100, cursor });
+    found.push(...page.data);
+    cursor = page.next_cursor;
+  } while (cursor);
+  return found;
+}

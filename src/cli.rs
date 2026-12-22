@@ -226,7 +226,7 @@ impl Call<'_> {
     /// Refuse misspelt fields before doing anything.
     fn check_fields(&self) -> Res<()> {
         let types: Vec<&str> = self.command.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
-        let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).collect();
+        let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).chain(["inbox"]).collect();
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
             Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
             None => Ok(()),
@@ -317,6 +317,10 @@ impl Call<'_> {
         let deadline = Instant::now() + Duration::from_secs(10);
         // The lock is free once the process has really gone.
         while files::open_private(&client.home.lock(), false)?.try_lock_shared().is_err() {
+            // Another command may already have started a new one.
+            if client.running().is_some_and(|now| now["pid"] != info["pid"]) {
+                break;
+            }
             if Instant::now() > deadline {
                 return Err(Error::new("TIMEOUT", "The daemon is still shutting down."));
             }
@@ -557,7 +561,7 @@ impl Feed {
                     self.connected = true;
                     return Ok(batch);
                 }
-                Err(e) if matches!(e.code, "CONNECTION_FAILED" | "INTERNAL" | "STORAGE_FULL") => {
+                Err(e) if e.code == "CONNECTION_FAILED" || (self.connected && matches!(e.code, "INTERNAL" | "STORAGE_FULL")) => {
                     // Nothing can have been seen meanwhile, so the position stays put.
                     if self.connected && hold > 0 && Instant::now() >= give_up {
                         return Ok(json!({ "data": [] }));

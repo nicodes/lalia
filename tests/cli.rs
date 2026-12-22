@@ -215,10 +215,15 @@ fn many_first_commands_start_one_daemon() {
     assert!(pids.iter().all(|p| *p == (0, pids[0].1.clone())), "{pids:?}");
     let log = std::fs::read_to_string(w.0.join("daemon.log")).unwrap();
     assert_eq!(log.matches("is running at").count(), 1, "{log}");
+    // None of the losers may still be waiting to take over once this one stops.
+    w.ok(&["stop"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(w.ok(&["status"])["running"], false);
     // A crash leaves stale files behind; the next command recovers.
-    assert!(Command::new("kill").args(["-9", &pids[0].1.to_string()]).status().unwrap().success());
+    let pid = w.ok(&["start"])["pid"].to_string();
+    assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
     w.ok(&["auth", "register", "atlas"]);
-    assert_ne!(w.ok(&["status"])["pid"], pids[0].1);
+    assert_ne!(w.ok(&["status"])["pid"].to_string(), pid);
 }
 
 #[test]

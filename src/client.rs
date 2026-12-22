@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -65,6 +65,32 @@ impl Client {
             return Err(failed(format!("Nothing answers at LALIA_URL {url}.")));
         }
         self.home.create()?;
+        let mut child = self.launch()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            if let Some(info) = self.running() {
+                return Ok(info);
+            }
+            if Instant::now() > deadline {
+                break;
+            }
+            match child.try_wait()?.map(|s| s.code()) {
+                None => {}
+                // Another daemon holds the lock. It is about to answer, or shutting down.
+                Some(Some(6)) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if self.running().is_none() {
+                        child = self.launch()?;
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        Err(failed(format!("The daemon did not start. See {}", self.home.log().display())))
+    }
+
+    fn launch(&self) -> Res<Child> {
         let log = files::open_private(&self.home.log(), true)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("serve").current_dir(&self.home.0).env("LALIA_HOME", &self.home.0);
@@ -77,19 +103,7 @@ impl Client {
         unsafe {
             command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
-        let mut child = command.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(info) = self.running() {
-                return Ok(info);
-            }
-            let exit = child.try_wait()?.and_then(|s| s.code());
-            // Exit 6 means another daemon won; it will answer in a moment.
-            if exit.is_some_and(|code| code != 6) || Instant::now() > deadline {
-                return Err(failed(format!("The daemon did not start. See {}", self.home.log().display())));
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        Ok(command.spawn()?)
     }
 
     fn post(&self, url: &str, token: Option<&str>, body: &Value, timeout: Duration) -> Res<Value> {

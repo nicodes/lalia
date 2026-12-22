@@ -1,0 +1,131 @@
+import { A, useParams } from "@solidjs/router";
+import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { all, call, type Board, type Comment, type Delivery, type Ticket, type TicketEvent } from "./api";
+import { live } from "./live";
+import { attempt, Avatar, Composer, Failure, Markdown, Menu, REDACT_WARNING, sayDelivery, Time, useSession } from "./shared";
+
+export function TicketPage() {
+  const params = useParams<{ id: string }>();
+  const { me, users } = useSession();
+  const id = () => Number(params.id);
+  const mine = (c: { type: string; id?: number }) => (c.type === "ticket" && c.id === id()) || c.type === "redacted";
+  const ticket = live(id, (id) => call<Ticket>("ticket.view", { id }), (c) => mine(c) || c.type === "board");
+  const comments = live(id, (id) => all<Comment>("ticket.comments", { id }), mine);
+  const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), mine);
+  const board = live(() => ticket.value()?.board_id, (id) => call<Board>("board.view", { board: String(id) }), (c) => c.type === "board");
+  const [editing, setEditing] = createSignal(false);
+  createEffect(on(id, () => setEditing(false)));
+
+  const t = () => ticket.value()!;
+  const involved = () => [t().created_by, ...(t().assignee ? [t().assignee!] : [])];
+  const act = (op: string, args: object = {}) => attempt(async () => {
+    const done = await call<Ticket & Partial<Delivery>>(op, { id: id(), ...args });
+    await ticket.refresh();
+    return done;
+  });
+
+  return (
+    <Show when={!ticket.error()} fallback={<Failure error={ticket.error()!} what="ticket" retry={ticket.refresh} />}>
+      <Show when={ticket.value()}>
+        <header class="bar">
+          <A class="back" href={`/b/${t().board_id}`}>{t().board}</A>
+          <span class="number">#{t().id}</span>
+          <span class="spacer" />
+          <Menu label="More actions">
+            <button onClick={() => setEditing(true)}>Edit</button>
+            <Show when={me().admin && t().assignee && t().assignee !== me().username}>
+              <button onClick={() => { const reason = prompt(`Take this ticket away from ${t().assignee}? You can give a reason.`); if (reason !== null) void act("admin.release", { reason: reason.trim() || null }); }}>Force release</button>
+            </Show>
+            <Show when={me().admin}><button class="danger" onClick={() => confirm(REDACT_WARNING) && act("admin.redact", { kind: "ticket" })}>Redact</button></Show>
+          </Menu>
+        </header>
+        <div class="scroll ticket">
+          <div class="ticket-main">
+            <Show when={!editing()} fallback={
+              <form class="stack" onSubmit={async (e) => {
+                e.preventDefault();
+                const form = new FormData(e.currentTarget);
+                const done = await act("ticket.update", { title: form.get("title"), description: form.get("description") });
+                if (done) { sayDelivery(done as Delivery); setEditing(false); }
+              }}>
+                <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
+                <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
+                <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
+              </form>
+            }>
+              <h1>{t().title}</h1>
+              <Show when={t().description} fallback={<p class="gone">No description. <button class="link" onClick={() => setEditing(true)}>Add one</button></p>}><Markdown text={t().description} /></Show>
+            </Show>
+
+            <section class="comments" aria-label="Comments">
+              <h2>Comments <span>{comments.value()?.length || ""}</span></h2>
+              <ol class="messages">
+                <For each={comments.value()} fallback={<p class="gone">No comments yet.</p>}>
+                  {(c) => (
+                    <li class="message">
+                      <Avatar name={c.author} />
+                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} /></p><Markdown text={c.body} /></div>
+                      <Show when={me().admin && !c.redacted_at}>
+                        <div class="actions"><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></div>
+                      </Show>
+                    </li>
+                  )}
+                </For>
+              </ol>
+              <Composer label="Write a comment" button="Comment" also={involved()} onSend={async (body) => sayDelivery(await call<Comment & Delivery>("ticket.comment", { id: id(), body }))} />
+            </section>
+          </div>
+
+          <aside class="facts">
+            <dl>
+              <dt>Column</dt>
+              <dd><select aria-label="Column" onChange={(e) => act("ticket.move", { column: e.currentTarget.value })}>
+                <For each={board.value()?.columns}>{(c) => <option value={c.id} selected={c.id === t().column_id}>{c.name}</option>}</For>
+              </select></dd>
+              <dt>Held by</dt>
+              <dd>
+                <Show when={t().assignee} fallback={
+                  <>
+                    <button class="primary" onClick={() => act("ticket.claim")}>Claim it</button>
+                    <select aria-label="Assign to" onChange={(e) => { void act("ticket.assign", { username: e.currentTarget.value }); }}>
+                      <option value="">or assign</option><For each={users().filter((u) => !u.suspended)}>{(u) => <option>{u.username}</option>}</For>
+                    </select>
+                  </>
+                }>
+                  {(name) => (
+                    <>
+                      <span class="person"><Avatar name={name()} presence />{name()}</span>
+                      <Show when={name() === me().username}><button onClick={() => act("ticket.release")}>Release</button></Show>
+                    </>
+                  )}
+                </Show>
+              </dd>
+              <dt>Created by</dt>
+              <dd><span class="person"><Avatar name={t().created_by} presence />{t().created_by}</span></dd>
+            </dl>
+            <h2>History</h2>
+            <ol class="history">
+              <For each={history.value()}>{(e) => <li><b>{e.actor}</b> {describe(e)} <Time at={e.created_at} /></li>}</For>
+            </ol>
+          </aside>
+        </div>
+      </Show>
+    </Show>
+  );
+}
+
+function describe(e: TicketEvent): string {
+  const d = e.data as Record<string, string & string[]>;
+  switch (e.type) {
+    case "created": return d.assignee ? `created it for ${d.assignee}` : "created it";
+    case "updated": return `edited the ${d.fields!.join(" and ")}`;
+    case "moved": return `moved it from ${d.from} to ${d.to}`;
+    case "claimed": return "claimed it";
+    case "released": return "released it";
+    case "assigned": return `assigned it to ${d.to}`;
+    case "force_released": return `took it from ${d.from}${d.reason ? `: ${d.reason}` : ""}`;
+    case "commented": return "commented";
+    case "redacted": return `redacted the ${d.kind}`;
+    default: return e.type;
+  }
+}
