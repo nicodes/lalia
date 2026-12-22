@@ -243,7 +243,7 @@ export function SearchPage() {
   const [pages, setPages] = createSignal(1);
   const hits = live(() => (params.q ? { q: params.q, pages: pages() } : undefined), async ({ q, pages }) => {
     return some<Hit>(pages, "search", { query: q });
-  }, (c) => c.type === "redacted");
+  }, (c) => ["redacted", "channels", "board", "ticket"].includes(c.type));
   return (
     <ListPage title="Search" about="Messages, tickets and comments as they are now. Your inbox has its own search.">
       <form class="create" role="search" onSubmit={(e) => { e.preventDefault(); setPages(1); setParams({ q: String(new FormData(e.currentTarget).get("q")).trim() || undefined }); }}>

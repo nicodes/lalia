@@ -24,6 +24,7 @@ export function ChannelPage() {
   const id = () => channel.value()?.id;
   const archived = () => channel.value()?.archived_at;
   const mayManage = () => !!channel.value() && (me().admin || channel.value()!.created_by === me().username);
+  const note = () => (archived() ? { what: "channel", at: archived()!, restore: mayManage() ? () => put("restore") : undefined } : undefined);
   const put = (verb: "archive" | "restore") => attempt(async () => {
     await call(`channel.${verb}`, { channel: String(id()) });
     await channel.refresh();
@@ -171,7 +172,7 @@ export function ChannelPage() {
         </Show>
         <Show when={later()}><button class="link more" onClick={async () => { setSearch({ m: undefined }); await load(); toEnd(); }}>Go to the newest messages</button></Show>
       </div>
-      <Show when={archived()}>{(at) => <ArchivedNote what="channel" at={at()} restore={mayManage() ? () => put("restore") : undefined} />}</Show>
+      <Show when={note()}>{(n) => <ArchivedNote {...n()} />}</Show>
       {/* Hidden, not removed: a draft survives until the channel is restored. */}
       <div hidden={!!archived()}>
       <Composer label={replying() ? `Reply to ${replying()!.author}` : `Message #${params.name}`} button="Send" focus={replying()} also={replying() ? [replying()!.author] : []} onSend={send}>
@@ -183,7 +184,7 @@ export function ChannelPage() {
 
       <Show when={editing()}>
         {(m) => (
-          <Dialog title="Edit message" onClose={() => setEditing(undefined)}>
+          <Dialog title="Edit message" archived={note()} onClose={() => setEditing(undefined)}>
             <form class="stack" onSubmit={async (e) => {
               e.preventDefault();
               const body = String(new FormData(e.currentTarget).get("body"));
@@ -199,7 +200,7 @@ export function ChannelPage() {
       </Show>
       <Show when={ticketing()}>
         {(m) => (
-          <NewTicket onClose={() => setTicketing(undefined)}
+          <NewTicket archived={note()} onClose={() => setTicketing(undefined)}
             title={plain(m().body).slice(0, 80)} description={`From ${m().author} in #${m().channel}:\n\n${m().body.replace(/^/gm, "> ").replace(/@(?=\w)/g, "@\u200b")}`}
             onCreated={async (t) => {
               const linked = await attempt(() => call("message.reply", { id: m().id, body: `Moved to #${t.id}. Let's continue there.` }));

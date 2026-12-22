@@ -3,7 +3,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { all, call, type Board, type Column, type Delivery, type Ticket } from "./api";
 import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
-import { ArchivedNote, attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, Dialog, Failure, Menu, say, sayDelivery, useSession, type Archived } from "./shared";
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
@@ -22,6 +22,7 @@ export function BoardPage() {
   const fixed = () => !!board.value()?.archived_at;
   const mayRestore = () => me().admin || board.value()?.created_by === me().username;
   const mayManage = () => mayRestore() && !fixed();
+  const note = (): Archived | undefined => (fixed() ? { what: "board", at: board.value()!.archived_at!, restore: mayRestore() ? () => put("restore") : undefined } : undefined);
   const put = (verb: "archive" | "restore") => attempt(async () => {
     await call(`board.${verb}`, { board: params.id });
     await Promise.all([board.refresh(), tickets.refresh()]);
@@ -137,7 +138,7 @@ export function BoardPage() {
           <Show when={mayManage()}><button onClick={() => put("archive")}>Archive board</button></Show>
         </Menu>
       </header>
-      <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} restore={mayRestore() ? () => put("restore") : undefined} />}</Show>
+      <Show when={note()}>{(n) => <ArchivedNote {...n()} />}</Show>
       <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
         <div class="filter-bar">
           <TagField label="Filter by tag" board={params.id} chosen={filter.chosen()} onChange={filter.choose} />
@@ -218,23 +219,23 @@ export function BoardPage() {
         <Show when={mayManage() && board.value()}><button class="add-column" onClick={() => setAsking({ to: "add" })}>Add column</button></Show>
       </div>
       <p class="keys" id="move-help" hidden={fixed()}>Drag a card to move it, or focus one and press Shift with an arrow key.<Show when={mayManage()}> Columns move the same way, by their heading or its menu.</Show></p>
-      <Show when={asking()?.to === "add"}><ColumnForm board={board.value()!} onClose={() => setAsking(undefined)} onAdded={async (id) => {
+      <Show when={asking()?.to === "add"}><ColumnForm archived={note()} board={board.value()!} onClose={() => setAsking(undefined)} onAdded={async (id) => {
         await board.refresh();
         document.getElementById(`c${id}`)?.scrollIntoView({ inline: "nearest", block: "nearest" });
       }} /></Show>
-      <Show when={asked("edit")}>{(column) => <ColumnForm board={board.value()!} column={column()} onClose={() => setAsking(undefined)} />}</Show>
-      <Show when={asked("delete")}>{(column) => <DeleteColumn column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} archived={column().archived_count} onClose={() => setAsking(undefined)} />}</Show>
-      <Show when={creating()}><NewTicket board={board.value()} onClose={() => setCreating(false)} onCreated={() => {}} /></Show>
+      <Show when={asked("edit")}>{(column) => <ColumnForm archived={note()} board={board.value()!} column={column()} onClose={() => setAsking(undefined)} />}</Show>
+      <Show when={asked("delete")}>{(column) => <DeleteColumn note={note()} column={column()} columns={columns()} count={inColumn().get(column().id)?.length ?? 0} archived={column().archived_count} onClose={() => setAsking(undefined)} />}</Show>
+      <Show when={creating()}><NewTicket archived={note()} board={board.value()} onClose={() => setCreating(false)} onCreated={() => {}} /></Show>
     </Show>
   );
 }
 
 /** Add a column, or change `column`. */
-function ColumnForm(props: { board: Board; column?: Column; onClose: () => void; onAdded?: (id: number) => unknown }) {
+function ColumnForm(props: { archived?: Archived; board: Board; column?: Column; onClose: () => void; onAdded?: (id: number) => unknown }) {
   // What it was when the form opened: somebody else's change must not replace what is being typed.
   const before = { name: props.column?.name ?? "", description: props.column?.description ?? "" };
   return (
-    <Dialog title={props.column ? "Edit column" : "Add column"} onClose={props.onClose}>
+    <Dialog title={props.column ? "Edit column" : "Add column"} archived={props.archived} onClose={props.onClose}>
       <form class="stack" onSubmit={async (e) => {
         e.preventDefault();
         const form = new FormData(e.currentTarget);
@@ -254,7 +255,7 @@ function ColumnForm(props: { board: Board; column?: Column; onClose: () => void;
   );
 }
 
-function DeleteColumn(props: { column: Column; columns: Column[]; count: number; archived: number; onClose: () => void }) {
+function DeleteColumn(props: { note?: Archived; column: Column; columns: Column[]; count: number; archived: number; onClose: () => void }) {
   const others = () => props.columns.filter((c) => c.id !== props.column.id);
   // The neighbour on the left is the likeliest home, or on the right for the first column.
   const likely = props.columns[props.columns.findIndex((c) => c.id === props.column.id) - 1]?.id ?? others()[0]?.id;
@@ -265,7 +266,7 @@ function DeleteColumn(props: { column: Column; columns: Column[]; count: number;
   const stuck = () => !others().length || (total() > 0 && !home());
   const tickets = () => (total() === 1 ? "1 ticket" : `${total()} tickets`);
   return (
-    <Dialog title={`Delete ${props.column.name}?`} onClose={props.onClose}>
+    <Dialog title={`Delete ${props.column.name}?`} archived={props.note} onClose={props.onClose}>
       <form class="stack" onSubmit={async (e) => {
         e.preventDefault();
         const [name, moved, target] = [props.column.name, total() && tickets(), home()];
@@ -289,13 +290,13 @@ function DeleteColumn(props: { column: Column; columns: Column[]; count: number;
 }
 
 /** Used from a board, and from a channel to move a discussion to a ticket. */
-export function NewTicket(props: { board?: Board; title?: string; description?: string; onClose: () => void; onCreated: (t: Ticket) => unknown }) {
+export function NewTicket(props: { archived?: Archived; board?: Board; title?: string; description?: string; onClose: () => void; onCreated: (t: Ticket) => unknown }) {
   const { users } = useSession();
   const navigate = useNavigate();
   const boards = live(() => 1, () => all<Board>("board.list"), () => false);
   const [tags, setTags] = createSignal<string[]>([]);
   return (
-    <Dialog title="New ticket" onClose={props.onClose}>
+    <Dialog title="New ticket" archived={props.archived} onClose={props.onClose}>
       <Show when={props.board || boards.value()?.length !== 0} fallback={<p>There is no board yet. <button class="link" onClick={() => navigate("/boards")}>Create one</button></p>}>
         <form class="stack" onSubmit={async (e) => {
           e.preventDefault();

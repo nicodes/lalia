@@ -46,6 +46,7 @@ button, .button {
   background: var(--raised); font-weight: 550; cursor: pointer; white-space: nowrap;
 }
 button:hover:not(:disabled), .button:hover { border-color: var(--soft); }
+fieldset:disabled :is(input, textarea, select) { opacity: 0.6; }
 button:disabled { opacity: 0.45; cursor: default; }
 .primary { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 .primary:hover:not(:disabled) { background: light-dark(#36405a, #ffffff); }
@@ -106,6 +107,7 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .empty h2 { color: var(--ink); margin-bottom: 0.25rem; }
 .notice { padding: 0.5rem 0.8rem; border-radius: var(--radius); background: var(--warn-wash); font-size: 0.88rem; }
 .archived-note { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; margin: 0.8rem 1.4rem; }
+.dialog-body .archived-note { margin: 0 0 0.9rem; }
 .archived-note a { color: var(--link); font-weight: 500; }
 .problem { color: var(--signal); font-size: 0.9rem; font-weight: 550; }
 .toast-area { position: fixed; z-index: 20; right: 1.2rem; top: 4.4rem; max-width: min(26rem, calc(100vw - 2.4rem)); }

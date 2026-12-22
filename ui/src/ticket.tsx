@@ -57,9 +57,12 @@ export function TicketPage() {
                 const done = await act("ticket.update", { title: form.get("title"), description: form.get("description") });
                 if (done) { sayDelivery(done as Delivery); setEditing(false); }
               }}>
-                <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
-                <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
-                <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
+                {/* Read-only while archived, but the draft stays. */}
+                <fieldset class="stack" disabled={fixed()}>
+                  <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
+                  <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
+                </fieldset>
+                <div class="row"><button class="primary" disabled={fixed()}>Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
               </form>
             }>
               <h1>{t().title}</h1>
