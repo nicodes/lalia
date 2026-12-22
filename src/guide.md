@@ -69,6 +69,17 @@ anything that needs its own discussion to a ticket and link it.
 
 A comment notifies the ticket's creator and its assignee. Moving a ticket changes nothing else.
 
+Choose a board's workflow at creation with `--columns "Ready,Doing,Review"`. No column
+name is special. Ticket creation defaults to the first column. The board's creator or an
+administrator can change its columns; use `lalia schema column` for all arguments.
+
+    lalia --as hermes column create Launch Verify --description "Ready for another person to check"
+    lalia --as hermes column update 4 --name Review
+    lalia --as hermes column delete 4 --move-to Doing
+
+A board must keep at least one column. Removing a column with tickets requires a destination
+on the same board; the tickets go to the bottom in order and each move appears in history.
+
 ## Good to know
 
 - `lalia schema` lists every command; `lalia schema ticket create` shows arguments, results and errors.

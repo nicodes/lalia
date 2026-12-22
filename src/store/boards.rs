@@ -3,7 +3,7 @@ use super::*;
 // Boards
 
 const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at FROM boards b JOIN users u ON u.id = b.created_by";
-const COLUMN: &str = "SELECT id, board_id, name, position, (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id) FROM columns";
+const COLUMN: &str = "SELECT id, board_id, name, position, description, (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id) FROM columns";
 
 fn board_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;
@@ -20,7 +20,7 @@ fn load_board(ctx: &Ctx, id: i64) -> Res<Value> {
 fn column_json(r: &Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "board_id": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
-        "position": r.get::<_, i64>(3)?, "ticket_count": r.get::<_, i64>(4)?,
+        "position": r.get::<_, i64>(3)?, "description": r.get::<_, String>(4)?, "ticket_count": r.get::<_, i64>(5)?,
     }))
 }
 
@@ -37,13 +37,13 @@ fn board_changed(ctx: &mut Ctx, board: i64) {
     ctx.emit(json!({ "type": "board", "board_id": board }));
 }
 
-fn add_column(ctx: &Ctx, board: i64, name: &str) -> Res<i64> {
+fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str) -> Res<i64> {
     check_container_name(name, false)?;
     let count: i64 = ctx.tx.query_row("SELECT count(*) FROM columns WHERE board_id = ?1", [board], |r| r.get(0))?;
     if count >= 30 {
         return Err(invalid("A board can have at most 30 columns."));
     }
-    ctx.tx.execute("INSERT INTO columns (board_id, name, position) VALUES (?1, ?2, ?3)", params![board, name, count]).map_err(taken("Column", name))?;
+    ctx.tx.execute("INSERT INTO columns (board_id, name, position, description) VALUES (?1, ?2, ?3, ?4)", params![board, name, count, description]).map_err(taken("Column", name))?;
     Ok(ctx.tx.last_insert_rowid())
 }
 
@@ -55,7 +55,7 @@ pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         .map_err(taken("Board", name))?;
     let id = ctx.tx.last_insert_rowid();
     for column in args.list("columns").unwrap_or(vec!["Backlog", "In Progress", "Done"]) {
-        add_column(ctx, id, column)?;
+        add_column(ctx, id, column, "")?;
     }
     board_changed(ctx, id);
     load_board(ctx, id)
@@ -86,7 +86,7 @@ pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn create_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     ctx.manage("boards", board)?;
-    let id = add_column(ctx, board, args.str("name"))?;
+    let id = add_column(ctx, board, args.str("name"), args.str("description"))?;
     board_changed(ctx, board);
     load_column(ctx, id)
 }
@@ -96,28 +96,69 @@ pub fn list_columns(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "data": columns(ctx, board)?, "next_cursor": null }))
 }
 
-/// The column's board, if I may change it.
-fn managed_column(ctx: &Ctx, id: i64) -> Res<i64> {
-    let board = load_column(ctx, id)?["board_id"].as_i64().unwrap_or_default();
+/// The column and its board ID, if I may change it.
+fn managed_column(ctx: &Ctx, id: i64) -> Res<(i64, Value)> {
+    let column = load_column(ctx, id)?;
+    let board = column["board_id"].as_i64().unwrap_or_default();
     ctx.manage("boards", board)?;
-    Ok(board)
+    Ok((board, column))
 }
 
 pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    let (id, name) = (args.id(), args.str("name"));
-    let board = managed_column(ctx, id)?;
-    check_container_name(name, false)?;
-    ctx.tx.execute("UPDATE columns SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Column", name))?;
+    let id = args.id();
+    let (board, _) = managed_column(ctx, id)?;
+    let (name, description) = (args.opt("name"), args.opt("description"));
+    if name.is_none() && description.is_none() {
+        return Err(invalid("Give a `name`, a `description` or both."));
+    }
+    if let Some(name) = name {
+        check_container_name(name, false)?;
+        ctx.tx.execute("UPDATE columns SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Column", name))?;
+    }
+    if let Some(description) = description {
+        ctx.tx.execute("UPDATE columns SET description = ?1 WHERE id = ?2", params![description, id])?;
+    }
     board_changed(ctx, board);
     load_column(ctx, id)
 }
 
 pub fn move_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = args.id();
-    let board = managed_column(ctx, id)?;
+    let (board, _) = managed_column(ctx, id)?;
     place(ctx, "columns", "board_id", board, id, args.opt_int("position"))?;
     board_changed(ctx, board);
     load_column(ctx, id)
+}
+
+pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let id = args.id();
+    let (board, column) = managed_column(ctx, id)?;
+    let siblings: i64 = ctx.tx.query_row("SELECT count(*) FROM columns WHERE board_id = ?1", [board], |r| r.get(0))?;
+    if siblings == 1 {
+        return Err(Error::new("CONFLICT", "A board must keep at least one column."));
+    }
+    let ticket_count = column["ticket_count"].as_i64().unwrap_or_default();
+    if let Some(reference) = args.opt("move_to") {
+        let target = find_column(ctx, board, reference)?;
+        if target == id {
+            return Err(invalid("Choose a different destination column."));
+        }
+        let moved: Vec<i64> = ctx.tx.prepare_cached("SELECT id FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
+            .query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let destination = load_column(ctx, target)?;
+        let start = destination["ticket_count"].as_i64().unwrap_or_default();
+        let mut update = ctx.tx.prepare_cached("UPDATE tickets SET column_id = ?1, position = ?2 WHERE id = ?3")?;
+        for (offset, ticket) in moved.into_iter().enumerate() {
+            update.execute([target, start + offset as i64, ticket])?;
+            record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"] }))?;
+        }
+    } else if ticket_count > 0 {
+        return Err(Error::new("CONFLICT", "Choose where to move the column's tickets before removing it.").with("ticket_count", ticket_count));
+    }
+    ctx.tx.execute("DELETE FROM columns WHERE id = ?1", [id])?;
+    ctx.tx.execute("UPDATE columns SET position = position - 1 WHERE board_id = ?1 AND position > ?2", params![board, column["position"].as_i64()])?;
+    board_changed(ctx, board);
+    load_board(ctx, board)
 }
 
 /// Put `id` at `position` among its siblings and renumber them from 0.
