@@ -223,7 +223,9 @@ function DeleteColumn(props: { column: Column; columns: Column[]; count: number;
   // The neighbour on the left is the likeliest home, or on the right for the first column.
   const likely = props.columns[props.columns.findIndex((c) => c.id === props.column.id) - 1]?.id ?? others()[0]?.id;
   const [to, setTo] = createSignal(likely);
-  const home = () => others().find((c) => c.id === to()) ?? others()[0];
+  // Undefined once somebody deletes the chosen column: then the user has to choose again.
+  const home = () => others().find((c) => c.id === to());
+  const stuck = () => !others().length || (props.count > 0 && !home());
   const tickets = () => (props.count === 1 ? "1 ticket" : `${props.count} tickets`);
   return (
     <Dialog title={`Delete ${props.column.name}?`} onClose={props.onClose}>
@@ -237,10 +239,13 @@ function DeleteColumn(props: { column: Column; columns: Column[]; count: number;
         <Show when={props.count} fallback={<p>It has no tickets.</p>}>
           <p>Its {tickets()} will move to the bottom of another column, in the same order.</p>
           <label>Move {tickets()} to<select onChange={(e) => setTo(Number(e.currentTarget.value))}>
+            <Show when={!home()}><option value="" selected disabled>Choose a column</option></Show>
             <For each={others()}>{(c) => <option value={c.id} selected={c.id === home()?.id}>{c.name}</option>}</For>
           </select></label>
         </Show>
-        <div class="row"><button class="primary">{props.count ? "Move and delete" : "Delete column"}</button><button type="button" onClick={(e) => e.currentTarget.closest("dialog")!.close()}>Cancel</button></div>
+        <Show when={!others().length}><p class="problem">This is now the only column. A board needs at least one.</p></Show>
+        <Show when={props.count && others().length && !home()}><p class="problem">The column you chose was deleted. Choose another.</p></Show>
+        <div class="row"><button class="primary" disabled={stuck()}>{props.count ? "Move and delete" : "Delete column"}</button><button type="button" onClick={(e) => e.currentTarget.closest("dialog")!.close()}>Cancel</button></div>
       </form>
     </Dialog>
   );
