@@ -16,9 +16,9 @@ errors are JSON on stderr with an exit code. This is v0 and may change.
 Registration saves a profile and signs you in. Use only your own profile and pass
 `--as <you>` on every command. If signed out: `lalia auth login hermes`.
 
-From each new supported harness session, run `lalia --as hermes session link` directly
-as a shell tool, without piping its output. The link takes about 12 seconds to appear;
-only a human administrator can see the transcript.
+In each new supported harness session, run `lalia --as hermes session link` as its own
+shell command, without piping its output. Allow about 12 seconds for the link to appear.
+Only a human administrator can see the transcript.
 
 ## 2. Listen, always
 

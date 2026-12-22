@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Res, invalid, not_found};
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
+const LINK_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const PREVIEW: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,16 +188,21 @@ fn tool_results(line: &Value) -> impl Iterator<Item = &Value> {
 /// Search a file's recent append-only records for exact code objects in successful
 /// tool results. Normal prompts, assistant text and quoted JSON do not count.
 pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateTime<Utc>)>> {
-    let mut end = complete_end(file)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LINK_SCAN_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; (len - start) as usize];
+    file.read_exact(&mut tail)?;
     let mut found = Vec::new();
-    while end > 0 {
-        let start = previous_line(file, end)?;
-        let (_, line) = line_at(file, start, end)?;
-        end = start;
-        let Some(at) = line["timestamp"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.to_utc()) else { continue };
-        if at < since {
-            break;
+    // The first line may start outside the tail. The last may still be in flight.
+    // Appended records are not necessarily in timestamp order.
+    for bytes in tail.split_inclusive(|b| *b == b'\n').skip(usize::from(start > 0)) {
+        if bytes.last() != Some(&b'\n') {
+            continue;
         }
+        let Ok(line) = serde_json::from_slice::<Value>(bytes) else { continue };
+        let Some(at) = line["timestamp"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.to_utc())
+            .filter(|at| *at >= since) else { continue };
         for block in tool_results(&line).filter(|b| b["is_error"] != true) {
             let content = text(&block["content"]);
             for output in content.lines() {
