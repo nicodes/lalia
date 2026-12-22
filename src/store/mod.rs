@@ -209,7 +209,7 @@ impl Store {
             newer => return Err(internal(format!("This database has format {newer}, but this build of Lalia only knows {SCHEMA_VERSION}."))),
         }
         if version < 3 {
-            tx.execute_batch("ALTER TABLE columns ADD COLUMN description TEXT NOT NULL DEFAULT ''")?;
+            tx.execute_batch(include_str!("migrations/0003_column_descriptions.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;

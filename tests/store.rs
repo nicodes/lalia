@@ -865,3 +865,24 @@ fn column_descriptions_and_deletion() {
     assert_eq!(atlas.ok("column.delete", json!({ "id": check }))["columns"].as_array().unwrap().len(), 1);
     assert_eq!(atlas.err("column.delete", json!({ "id": doing })).code, "CONFLICT");
 }
+
+#[test]
+fn upgrading_preserves_cached_column_and_board_results() {
+    let w = World::new("upgrade-columns");
+    let atlas = w.agent("atlas");
+    let create = json!({ "name": "Launch", "columns": ["Ready", "Doing"], "idempotency_key": "create" });
+    let rename = json!({ "id": 1, "name": "Triage", "idempotency_key": "rename" });
+    let board = atlas.ok("board.create", create.clone());
+    let column = atlas.ok("column.update", rename.clone());
+    w.sql("ALTER TABLE columns DROP COLUMN description;
+        UPDATE idempotency SET result = json_remove(result, '$.columns[0].description', '$.columns[1].description') WHERE op = 'board.create';
+        UPDATE idempotency SET result = json_remove(result, '$.description') WHERE op = 'column.update';
+        PRAGMA user_version = 2;");
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    atlas.ok("column.update", json!({ "id": 1, "name": "Check", "description": "Current description" }));
+    assert_eq!(atlas.ok("board.create", create), board);
+    assert_eq!(atlas.ok("column.update", rename), column);
+    assert_eq!(atlas.ok("board.view", json!({ "board": "Launch" }))["columns"][0]["name"], "Check");
+}
