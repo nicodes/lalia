@@ -201,6 +201,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("user online", User, Read, paged(vec![]), "page<user>", "List who is online: connected now, or used Lalia in the last two minutes"),
         cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
+        cmd("user activity", User, Read, paged(vec![name("username", "The user to show")]), "page<activity_item>", "Show a user's channel messages and ticket activity, newest first"),
         // Channels and messages
         cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel"),
         cmd("channel list", User, Read, paged(vec![archived()]), "page<channel>", "List channels"),
@@ -309,6 +310,8 @@ pub fn find(op: &str) -> Option<&'static Command> {
 pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
         ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time")]),
+    ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("body", "string?"), ("truncated", "boolean"),
+        ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
     ("whoami", &[("user", "user"), ("session_id", "integer")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?")]),
     ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time"), ("archived_at", "time?")]),

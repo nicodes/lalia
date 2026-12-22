@@ -2,6 +2,7 @@
 //! notifications and its retry record commit together, and events go out only afterwards.
 
 mod accounts;
+mod activity;
 mod archives;
 mod boards;
 mod inbox;
@@ -141,6 +142,7 @@ fn handler(op: &str) -> Option<Handler> {
         "user.list" | "user.search" => accounts::list,
         "user.online" => accounts::online,
         "user.view" => accounts::view,
+        "user.activity" => activity::list,
         "admin.user.suspend" => accounts::suspend,
         "admin.user.unsuspend" => accounts::unsuspend,
         "admin.user.revoke-sessions" => accounts::revoke_sessions,

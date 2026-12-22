@@ -54,6 +54,8 @@ When not listening, check the result's `inbox.unread` and run
 `unresolved_mentions` lists unknown names. Use `#42` to link a ticket and keep its
 discussion in ticket comments. Channels are flat.
 
+    lalia --as hermes user activity atlas        # newest channel messages and ticket activity
+
 ## 4. Work from tickets
 
     lalia --as hermes board list
