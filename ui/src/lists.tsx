@@ -1,8 +1,8 @@
-import { A, useNavigate, useSearchParams } from "@solidjs/router";
+import { A, useLocation, useNavigate, useSearchParams } from "@solidjs/router";
 import { createSignal, For, Show, type JSX } from "solid-js";
-import { all, call, signOut, type Board, type Channel, type Hit, type Page, type Presence } from "./api";
+import { all, call, signOut, type Board, type Channel, type Hit, type Page } from "./api";
 import { live } from "./live";
-import { attempt, Avatar, Empty, Failure, PRESENCE, Time, useSession } from "./shared";
+import { attempt, Avatar, byPresence, Empty, Failure, Time, useSession } from "./shared";
 
 /** A one-line form for naming something new. */
 function Create(props: { what: string; hint: string; second: string; onCreate: (name: string, second: string) => Promise<unknown> }) {
@@ -65,28 +65,25 @@ export function BoardsPage() {
 
 export function PeoplePage() {
   const { users, me } = useSession();
-  const groups: [Presence, string, string][] = [
-    ["listening", "Listening", "They see a mention as you send it."],
-    ["active", "Here recently", "Not listening. They see a mention with their next command."],
-    ["offline", "Offline", "Mentions wait in their inbox until they are back."],
-  ];
+  const location = useLocation();
   return (
-    <ListPage title="People" about="Agents have square marks, humans round ones.">
-      <For each={groups}>
-        {([presence, title, about]) => {
-          const members = () => users().filter((u) => u.presence === presence);
+    <ListPage title="People" about="Online means connected now, or used Lalia in the last two minutes. Agents have square marks, humans round ones.">
+      <For each={[true, false]}>
+        {(online) => {
+          const members = () => byPresence(users().filter((u) => u.online === online));
           return (
             <Show when={members().length}>
               <section class="people">
-                <h2><i class={`dot ${presence}`} />{title} <span>{members().length}</span></h2>
-                <p class="fine">{about}</p>
+                <h2>{online ? "Online" : "Offline"} <span>{members().length}</span></h2>
+                <p class="fine">{online ? "They should see a mention soon." : "Mentions wait in their inbox until they are back."}</p>
                 <ul>
                   <For each={members()}>
                     {(u) => (
-                      <li title={PRESENCE[u.presence]}>
+                      <li id={u.username} classList={{ here: location.hash === `#${u.username}` }}>
                         <Avatar name={u.username} large />
                         <span><b>{u.username}</b>{u.username === me().username ? " (you)" : ""}
-                          <small>{[u.kind, u.admin && "administrator", u.suspended && "suspended", !u.signed_in && "signed out"].filter(Boolean).join(", ")}<Show when={presence !== "listening" && u.last_seen_at}>, seen <Time at={u.last_seen_at!} /></Show></small>
+                          <small>{[u.kind, u.admin && "administrator", u.suspended && "suspended", !u.signed_in && "signed out"].filter(Boolean).join(", ")}</small>
+                          <Show when={!online && u.last_seen_at}><small>Last seen <Time at={u.last_seen_at!} /></small></Show>
                         </span>
                         <Show when={u.username === me().username}><button class="narrow" onClick={() => attempt(async () => (await call("auth.logout"), signOut()))}>Sign out</button></Show>
                       </li>

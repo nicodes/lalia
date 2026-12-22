@@ -94,14 +94,14 @@ export function TicketPage() {
                 }>
                   {(name) => (
                     <>
-                      <span class="person"><Avatar name={name()} presence />{name()}</span>
+                      <span class="person"><Avatar name={name()} />{name()}</span>
                       <Show when={name() === me().username}><button onClick={() => act("ticket.release")}>Release</button></Show>
                     </>
                   )}
                 </Show>
               </dd>
               <dt>Created by</dt>
-              <dd><span class="person"><Avatar name={t().created_by} presence />{t().created_by}</span></dd>
+              <dd><span class="person"><Avatar name={t().created_by} />{t().created_by}</span></dd>
             </dl>
             <h2>History</h2>
             <ol class="history">

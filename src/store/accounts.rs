@@ -27,9 +27,11 @@ const USER: &str = "SELECT id, name, kind, is_admin, suspended_at IS NOT NULL, c
 
 fn user_json(store: &Store, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;
+    let (online, seen) = store.online(id);
+    let seen = seen.map(stamp).max(r.get(6)?);
     Ok(json!({
         "id": id, "username": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "admin": r.get::<_, bool>(3)?, "suspended": r.get::<_, bool>(4)?,
-        "presence": store.presence(id), "signed_in": r.get::<_, bool>(7)?, "last_seen_at": r.get::<_, Option<String>>(6)?, "created_at": r.get::<_, String>(5)?,
+        "online": online, "last_seen_at": seen, "signed_in": r.get::<_, bool>(7)?, "created_at": r.get::<_, String>(5)?,
     }))
 }
 

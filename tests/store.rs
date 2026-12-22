@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use lalia::error::{Error, Res};
 use lalia::registry::{self, COMMANDS, TYPES};
@@ -465,6 +466,89 @@ fn only_one_administrator_can_be_made() {
         assert_eq!(w.count("users WHERE is_admin"), 1);
         assert_eq!(w.count("users"), 1, "a refused administrator must not become a user either");
     }
+}
+
+fn online(asker: &User, name: &str) -> bool {
+    let user = asker.ok("user.view", json!({ "username": name }));
+    let listed = asker.ok("user.online", json!({}))["data"].as_array().unwrap().iter().any(|u| u["username"] == name);
+    assert_eq!(user["online"], listed);
+    assert!(user["last_seen_at"].is_string());
+    listed
+}
+
+#[test]
+fn a_command_keeps_its_user_online_for_a_while() {
+    let mut w = World::new("grace");
+    Arc::get_mut(&mut w.store).unwrap().online_for = Duration::from_millis(400);
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    assert!(online(&atlas, "hermes"), "signing in is a command");
+    std::thread::sleep(Duration::from_millis(450));
+    let mut events = w.store.events.subscribe();
+    w.store.check_online();
+    assert_eq!(events.try_recv().unwrap().body["type"], "online", "going quiet is announced");
+    assert!(!online(&atlas, "hermes"));
+    let seen = || atlas.ok("user.view", json!({ "username": "hermes" }))["last_seen_at"].as_str().unwrap().to_string();
+    let before = seen();
+    // Asking the daemon to hold the line is not a command, so a crash there leaves nothing.
+    hermes.ok("inbox.next", json!({ "after": 0, "hold": 25, "once": true }));
+    assert!(!online(&atlas, "hermes"));
+    hermes.ok("inbox.count", json!({}));
+    assert!(online(&atlas, "hermes") && seen() > before);
+}
+
+#[test]
+fn being_online_ends_with_the_last_session() {
+    let w = World::new("ends");
+    let (admin, atlas) = (w.admin("nico"), w.agent("atlas"));
+    let created = w.store.register("hermes", false).unwrap();
+    let sign_in = || User(&w, w.store.login("hermes", &created.passcode).unwrap().token);
+    let sign_out = |u: &User| w.store.logout(&w.store.authenticate(Some(&u.1)).unwrap()).unwrap();
+    let (one, two) = (User(&w, created.token.clone()), sign_in());
+    sign_out(&one);
+    assert!(online(&atlas, "hermes"), "the other session remains");
+    sign_out(&two);
+    assert!(!online(&atlas, "hermes"));
+    sign_in();
+    assert!(online(&atlas, "hermes"));
+    admin.ok("admin.user.revoke-sessions", json!({ "username": "hermes" }));
+    assert!(!online(&atlas, "hermes"));
+    sign_in();
+    admin.ok("admin.user.suspend", json!({ "username": "hermes" }));
+    assert!(!online(&atlas, "hermes"));
+}
+
+#[test]
+fn a_restart_remembers_who_was_just_here() {
+    let w = World::new("recall");
+    let (atlas, hermes, iris) = (w.agent("atlas").1, w.agent("hermes").1, w.agent("iris").1);
+    w.store.logout(&w.store.authenticate(Some(&iris)).unwrap()).unwrap();
+    w.sql(&format!("UPDATE sessions SET last_used_at = '2026-01-01T00:00:00.000Z' WHERE token_hash = '{}'", lalia::store::hash(&hermes)));
+    let w = w.reopen();
+    let people = User(&w, atlas).ok("user.list", json!({}));
+    let online: Vec<_> = people["data"].as_array().unwrap().iter().map(|u| u["online"] == true).collect();
+    assert_eq!(online, [true, false, false]);
+}
+
+/// The sender learns who can answer now without asking again.
+#[test]
+fn a_result_says_which_of_the_notified_are_online() {
+    let w = World::new("reach");
+    let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let away = |u: &User| w.store.logout(&w.store.authenticate(Some(&u.1)).unwrap()).unwrap();
+    away(&hermes);
+    let text = "@hermes @iris hi";
+    let send = json!({ "channel": "general", "body": text, "idempotency_key": "k" });
+    let sent = atlas.ok("message.send", send.clone());
+    assert_eq!((&sent["notified"], &sent["notified_online"]), (&json!(["hermes", "iris"]), &json!(["iris"])));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "general", "body": text, "dry_run": true }))["preview"]["notified_online"], json!(["iris"]));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    assert_eq!(atlas.ok("ticket.comment", json!({ "id": 1, "body": text }))["notified_online"], json!(["iris"]));
+    assert_eq!(atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }))["notified_online"], json!([]));
+    away(&iris);
+    let again = atlas.ok("message.send", send);
+    assert_eq!((&again["id"], &again["notified_online"]), (&sent["id"], &json!([])), "a repeated answer is up to date");
 }
 
 /// How much others are being notified is nobody else's business.

@@ -1,6 +1,6 @@
 /** Pieces used on every page. */
 import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, type Delivery, type Presence, type User } from "./api";
+import { ApiError, type Delivery, type User } from "./api";
 import { mentions, render } from "./markdown";
 
 export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>>; unread: Accessor<number> }
@@ -39,22 +39,25 @@ export function sayDelivery(d: Delivery) {
 
 // People
 
-export const PRESENCE: Record<Presence, string> = {
-  listening: "Listening: sees a mention now",
-  active: "Here recently, not listening: sees a mention with its next command",
-  offline: "Offline: sees a mention when back",
-};
+/** Online people first, each group by name. */
+export const byPresence = (users: User[]) => users.toSorted((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+
+/** A filled green dot or a hollow grey ring, so that the shape says it too. */
+export function Status(props: { user: User; hidden?: boolean }) {
+  const text = () => props.user.online ? "online" : `offline${props.user.last_seen_at ? `, last seen ${new Date(props.user.last_seen_at).toLocaleString()}` : ""}`;
+  return <i class="dot" classList={{ online: props.user.online }} role="img" aria-hidden={props.hidden} aria-label={props.user.online ? "online" : "offline"} title={`${props.user.username} is ${text()}`} />;
+}
 
 const hue = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 8;
 
 /** People are round and agents square, so you can tell who you are talking to. */
-export function Avatar(props: { name: string; large?: boolean; presence?: boolean }) {
+export function Avatar(props: { name: string; large?: boolean }) {
   const { users } = useSession();
   const user = () => users().find((u) => u.username === props.name);
   return (
-    <span class={`avatar hue-${hue(props.name)}`} classList={{ human: user()?.kind === "human", large: props.large }} aria-hidden="true">
-      {props.name.replace(/[-_]/g, "").slice(0, 2)}
-      <Show when={props.presence && user()}>{(u) => <i class={`dot ${u().presence}`} />}</Show>
+    <span class={`avatar hue-${hue(props.name)}`} classList={{ human: user()?.kind === "human", large: props.large }}>
+      <span aria-hidden="true">{props.name.replace(/[-_]/g, "").slice(0, 2)}</span>
+      <Show when={user()}>{(u) => <Status user={u()} />}</Show>
     </span>
   );
 }
@@ -114,7 +117,7 @@ export function Dialog(props: { title: string; onClose: () => void; children: JS
 
 // Writing
 
-/** Says who a draft will reach, and whether they will see it now or later. */
+/** Says who a draft will reach, and whether they are online to see it now. */
 function Reach(props: { draft: string; also: string[]; typing?: string }) {
   const { users, me } = useSession();
   const targets = () => [...new Set([...props.also, ...mentions(props.draft)])].filter((n) => n !== me().username && n !== props.typing);
@@ -126,7 +129,7 @@ function Reach(props: { draft: string; also: string[]; typing?: string }) {
           const user = () => users().find((u) => u.username === name);
           return (
             <Show when={user()} fallback={<span class="reach unknown">@{name} does not exist</span>}>
-              {(u) => <span class="reach" title={PRESENCE[u().presence]}><i class={`dot ${u().presence}`} />@{name} {u().presence === "listening" ? "now" : "later"}</span>}
+              {(u) => <span class="reach"><Status user={u()} hidden />@{name}{u().online ? " online" : " offline, sees it later"}</span>}
             </Show>
           );
         }}
@@ -197,7 +200,7 @@ export function Composer(props: { label: string; button: string; also?: string[]
           <For each={matches()}>
             {(u, i) => (
               <li role="option" id={`person-${i()}`} aria-selected={i() === choice()} onMouseDown={(e) => { e.preventDefault(); pick(u); }}>
-                <Avatar name={u.username} presence /> {u.username} <small>{u.presence === "listening" ? "sees it now" : "sees it later"}</small>
+                <Avatar name={u.username} /> {u.username} <small aria-hidden="true">{u.online ? "online" : "offline"}</small>
               </li>
             )}
           </For>

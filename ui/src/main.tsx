@@ -10,19 +10,17 @@ import { ChannelPage } from "./channel";
 import { InboxPage } from "./inbox";
 import { connected, live, onChange, stayConnected } from "./live";
 import { BoardsPage, ChannelsPage, PeoplePage, SearchPage } from "./lists";
-import { SessionContext, Toast, attempt, Avatar } from "./shared";
+import { SessionContext, Toast, attempt, Avatar, byPresence } from "./shared";
 import { SignIn } from "./signin";
 import { TicketPage } from "./ticket";
 
 function Shell(props: RouteSectionProps) {
   const session = () => token() ?? undefined;
   const me = live(session, () => call<{ user: User }>("auth.whoami").then((r) => r.user), () => false);
-  const users = live(session, () => all<User>("user.list"), (c) => c.type === "people");
+  const users = live(session, () => all<User>("user.list"), (c) => c.type === "people" || c.type === "online");
   const unread = live(session, () => call<{ unread: number }>("inbox.count").then((r) => r.unread), (c) => ["inbox", "notification", "redacted"].includes(c.type));
   const channels = live(session, () => all<Channel>("channel.list"), (c) => c.type === "channels");
   const boards = live(session, () => all<Board>("board.list"), (c) => c.type === "board");
-  // Presence fades with time as well as with events.
-  setInterval(() => token() && void users.refresh(), 30_000);
   stayConnected(() => void users.refresh());
 
   const names = createMemo(() => new Set((users.value() ?? []).map((u) => u.username)), undefined, { equals: (a, b) => a.size === b.size });
@@ -59,10 +57,12 @@ function Shell(props: RouteSectionProps) {
               <For each={boards.value()} fallback={<a class="item quiet" href="/boards">Create the first one</a>}>
                 {(b) => <a class="item" href={`/b/${b.id}`} classList={{ here: location.pathname === `/b/${b.id}` }}><span class="mark">▤</span>{b.name}</a>}
               </For>
-              <h2><a href="/people">People</a></h2>
-              <p class="listening-now">
-                <For each={(users.value() ?? []).filter((u) => u.presence !== "offline").slice(0, 8)}>{(u) => <a href="/people" title={`@${u.username}`}><Avatar name={u.username} presence /></a>}</For>
-              </p>
+              <h2><a href="/people">People <small>{(users.value() ?? []).filter((u) => u.online).length} online</small></a></h2>
+              <ul class="everyone">
+                <For each={byPresence(users.value() ?? [])}>
+                  {(u) => <li><a class="item" href={`/people#${u.username}`} classList={{ away: !u.online }}><Avatar name={u.username} /><span>{u.username}</span></a></li>}
+                </For>
+              </ul>
               <footer class="me">
                 <Avatar name={me.value()!.username} />
                 <span>{me.value()!.username}<Show when={me.value()!.admin}><small>administrator</small></Show></span>
