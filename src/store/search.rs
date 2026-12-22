@@ -1,0 +1,150 @@
+use super::*;
+
+const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, f.content, d.created_at,
+    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE d.kind = 'message' AND m.id = d.item_id),
+    CASE d.kind WHEN 'ticket' THEN d.item_id WHEN 'comment' THEN (SELECT ticket_id FROM comments WHERE id = d.item_id) END
+    FROM documents d JOIN documents_fts f ON f.rowid = d.id JOIN users u ON u.id = d.author_id";
+
+fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
+    let mut filter = Filter::default();
+    filter.and("d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?)", words(args.str("query"))?);
+    // The kinds are checked against a fixed list, so they are safe to splice in.
+    filter.raw(format!("d.kind IN ('{}')", kinds.join("','")));
+    if let Some(from) = args.opt("from") {
+        filter.and("d.author_id = ?", ctx.user_id(from)?);
+    }
+    filter.range(args, "d.item_id", "d.created_at");
+    let full = args.flag("full");
+    ctx.page(args, HIT, "d.id", filter, true, |_, r| {
+        let (text, truncated) = preview(&r.get::<_, String>(4)?, full);
+        Ok(json!({
+            "kind": r.get::<_, String>(1)?, "id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
+            "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
+        }))
+    })
+}
+
+pub fn all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    search(ctx, args, &args.list("type").unwrap_or(vec!["message", "ticket", "comment"]))
+}
+
+pub fn in_messages(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    search(ctx, args, &["message"])
+}
+
+pub fn in_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    search(ctx, args, &["ticket", "comment"])
+}
+
+const ERASED: &str = "[redacted by an administrator]";
+
+/// Erase an item's text everywhere it was copied: the item, the search indexes, every
+/// inbox and the stored retry results. The one exception to permanent snapshots.
+pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let (kind, id) = (args.str("kind"), args.id());
+    let sql = match kind {
+        "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = ?2 WHERE id = ?3",
+        "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = ?2, updated_at = ?2 WHERE id = ?3",
+        _ => "UPDATE comments SET body = ?1, redacted_at = ?2 WHERE id = ?3",
+    };
+    if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
+        return Err(not_found(format!("The {kind} {id}")));
+    }
+    ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
+
+    let copies: Vec<i64> = ctx
+        .tx
+        .prepare("UPDATE notifications SET content = ?1 WHERE source_kind = ?2 AND source_id = ?3 RETURNING id")?
+        .query_map(params![ERASED, kind, id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for copy in &copies {
+        ctx.tx.execute("DELETE FROM notifications_fts WHERE rowid = ?1", [copy])?;
+    }
+
+    erase_copies(ctx.tx, kind, id, &ctx.now)?;
+
+    match kind {
+        "message" => ctx.emit(json!({ "type": "message", "id": id, "channel_id": messages::load(ctx, id)?["channel_id"] })),
+        "ticket" => boards::record(ctx, id, "redacted", json!({ "kind": "ticket" }))?,
+        _ => {
+            let ticket: i64 = ctx.tx.query_row("SELECT ticket_id FROM comments WHERE id = ?1", [id], |r| r.get(0))?;
+            boards::record(ctx, ticket, "redacted", json!({ "kind": "comment", "id": id }))?;
+        }
+    }
+    ctx.emit(json!({ "type": "redacted" }));
+    ctx.scrub = true;
+    // The caller fills in `erased_from_disk` once this is committed.
+    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "erased_from_disk": false }))
+}
+
+/// Erase an item's text from the results kept for retries and from ticket history, as far
+/// as they were written by `until`.
+fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
+    let stored: Vec<(i64, String, String, String)> = tx
+        .prepare("SELECT user_id, op, key, result FROM idempotency WHERE created_at <= ?1")?
+        .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (user, op, key, result) in stored {
+        let mut result: Value = serde_json::from_str(&result).map_err(internal)?;
+        if erase_result(&mut result, &op, kind, id) {
+            tx.execute("UPDATE idempotency SET result = ?1 WHERE user_id = ?2 AND op = ?3 AND key = ?4", params![result.to_string(), user, op, key])?;
+        }
+    }
+    if kind == "ticket" {
+        // Everything else in the history is names and IDs.
+        tx.execute(
+            "UPDATE ticket_events SET data = json_set(data, '$.reason', ?1)
+             WHERE ticket_id = ?2 AND type = 'force_released' AND json_extract(data, '$.reason') IS NOT NULL AND created_at <= ?3",
+            params![ERASED, id, until],
+        )?;
+    }
+    Ok(())
+}
+
+/// A stored result holds text of the item if it is that item, a message quoting it, or a
+/// notification about it.
+fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
+    let holds = match op {
+        "ticket.comment" => "comment",
+        "admin.release" => "ticket",
+        _ => op.split('.').next().unwrap_or_default(),
+    };
+    if holds == "inbox" {
+        if result["source"]["kind"] != kind || result["source"]["id"] != id {
+            return false;
+        }
+        result["content"] = ERASED.into();
+        return true;
+    }
+    if holds != kind {
+        return false;
+    }
+    if result["id"] == id {
+        let Some(fields) = result.as_object_mut() else { return false };
+        for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([]))] {
+            if let Some(value) = fields.get_mut(name) {
+                *value = erased;
+            }
+        }
+        return true;
+    }
+    if result["reply_to"]["id"] == id {
+        result["reply_to"]["body"] = ERASED.into();
+        return true;
+    }
+    false
+}
+
+/// Version 1 left copies behind when it redacted. Erase those, but nothing written since.
+pub fn erase_leftovers(tx: &Connection) -> Res<()> {
+    for (kind, table) in [("message", "messages"), ("ticket", "tickets"), ("comment", "comments")] {
+        let redacted: Vec<(i64, String)> = tx
+            .prepare(&format!("SELECT id, redacted_at FROM {table} WHERE redacted_at IS NOT NULL"))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, at) in redacted {
+            erase_copies(tx, kind, id, &at)?;
+        }
+    }
+    Ok(())
+}

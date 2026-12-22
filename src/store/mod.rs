@@ -1,0 +1,697 @@
+//! SQLite storage and every operation on it. Each call is one transaction: a change, its
+//! notifications and its retry record commit together, and events go out only afterwards.
+
+mod accounts;
+mod boards;
+mod inbox;
+mod messages;
+mod search;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+
+use crate::error::{Error, Res, internal, invalid, not_found};
+use crate::registry::{self, Args, Auth, Command, Effect};
+
+pub use accounts::Registration;
+
+const SCHEMA_VERSION: i64 = 2;
+const BUSY: Duration = Duration::from_secs(5);
+const PREVIEW: usize = 200;
+const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
+/// How long after its last request an identity still counts as active.
+const ACTIVE: Duration = Duration::from_secs(120);
+
+pub fn stamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub fn hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A random secret with 160 bits of entropy.
+pub fn secret() -> String {
+    let mut bytes = [0u8; 20];
+    getrandom::fill(&mut bytes).expect("the operating system provides randomness");
+    // 32 symbols without the easily confused i, l, o and u; 5 bits each.
+    let symbols = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let bits = bytes.iter().fold(String::new(), |s, b| s + &format!("{b:08b}"));
+    bits.as_bytes().chunks(5).enumerate().fold(String::new(), |mut s, (i, chunk)| {
+        if i > 0 && i % 8 == 0 {
+            s.push('-');
+        }
+        s.push(symbols[chunk.iter().fold(0, |n, b| n * 2 + (b - b'0') as usize)] as char);
+        s
+    })
+}
+
+/// Something changed. Events carry IDs only; clients fetch what they may see.
+#[derive(Clone, Debug)]
+pub struct Event {
+    /// Deliver to this user only; everyone when absent.
+    pub to: Option<i64>,
+    pub body: Value,
+}
+
+#[derive(Clone)]
+pub struct Limits {
+    /// Messages, tickets and comments, each, per identity per minute.
+    pub posts_per_minute: i64,
+    /// Messages and comments by which one agent notifies the same user: (count, minutes).
+    pub pair: [(i64, i64); 2],
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { posts_per_minute: 60, pair: [(20, 10), (60, 60)] }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Actor {
+    pub id: i64,
+    pub name: String,
+    pub human: bool,
+    pub admin: bool,
+    pub session: i64,
+}
+
+#[derive(Default)]
+struct Live {
+    user: i64,
+    connections: u32,
+    seen: Option<Instant>,
+}
+
+pub struct Store {
+    db: Mutex<Connection>,
+    live: Mutex<HashMap<i64, Live>>,
+    pub events: broadcast::Sender<Event>,
+    pub limits: Limits,
+    pub instance: String,
+    /// Redacted text may still be in the write-ahead log.
+    erasing: AtomicBool,
+}
+
+/// What a handler works with: one open transaction on behalf of one identity.
+pub(crate) struct Ctx<'a> {
+    tx: &'a Transaction<'a>,
+    store: &'a Store,
+    me: Actor,
+    now: String,
+    time: DateTime<Utc>,
+    events: Vec<Event>,
+    /// Set by redaction, which must also clear the write-ahead log.
+    scrub: bool,
+}
+
+type Handler = fn(&mut Ctx, &Args) -> Res<Value>;
+
+fn handler(op: &str) -> Option<Handler> {
+    Some(match op {
+        "auth.whoami" => accounts::whoami,
+        "auth.sessions" => accounts::sessions,
+        "auth.revoke" => accounts::revoke,
+        "user.list" | "user.search" => accounts::list,
+        "user.online" => accounts::online,
+        "user.view" => accounts::view,
+        "admin.user.suspend" => accounts::suspend,
+        "admin.user.unsuspend" => accounts::unsuspend,
+        "admin.user.revoke-sessions" => accounts::revoke_sessions,
+        "channel.create" => messages::create_channel,
+        "channel.list" => messages::list_channels,
+        "channel.view" => messages::view_channel,
+        "channel.update" => messages::update_channel,
+        "message.send" => messages::send,
+        "message.reply" => messages::reply,
+        "message.list" => messages::list,
+        "message.view" => messages::view,
+        "message.update" => messages::update,
+        "message.delete" => messages::delete,
+        "board.create" => boards::create,
+        "board.list" => boards::list,
+        "board.view" => boards::view,
+        "board.update" => boards::update,
+        "column.create" => boards::create_column,
+        "column.list" => boards::list_columns,
+        "column.update" => boards::update_column,
+        "column.move" => boards::move_column,
+        "ticket.create" => boards::create_ticket,
+        "ticket.list" => boards::list_tickets,
+        "ticket.view" => boards::view_ticket,
+        "ticket.update" => boards::update_ticket,
+        "ticket.move" => boards::move_ticket,
+        "ticket.claim" => boards::claim,
+        "ticket.release" => boards::release,
+        "ticket.assign" => boards::assign,
+        "ticket.comment" => boards::comment,
+        "ticket.comments" => boards::comments,
+        "ticket.history" => boards::history,
+        "admin.release" => boards::force_release,
+        "inbox.list" | "inbox.search" => inbox::list,
+        "inbox.view" => inbox::view,
+        "inbox.count" => inbox::count,
+        "inbox.read" => inbox::read,
+        "inbox.unread" => inbox::unread,
+        "inbox.read-all" => inbox::read_all,
+        "inbox.next" => inbox::next,
+        "search" => search::all,
+        "message.search" => search::in_messages,
+        "ticket.search" => search::in_tickets,
+        "admin.redact" => search::redact,
+        _ => return None,
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Res<Self> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(BUSY)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "secure_delete", true)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => {
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.execute("INSERT INTO meta VALUES ('instance', ?1)", [&secret()[..8]])?;
+            }
+            // Same tables, but redaction used to leave copies behind.
+            1 => search::erase_leftovers(&tx)?,
+            SCHEMA_VERSION => {}
+            newer => return Err(internal(format!("This database has format {newer}, but this build of Lalia only knows {SCHEMA_VERSION}."))),
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
+        tx.commit()?;
+        let store = Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), instance, erasing: AtomicBool::new(true) };
+        // The last run may have ended between a redaction and its clean-up.
+        store.finish_erasing();
+        Ok(store)
+    }
+
+    pub fn db(&self) -> MutexGuard<'_, Connection> {
+        // A panic mid-call rolls its transaction back, so the connection stays usable.
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn live(&self) -> MutexGuard<'_, HashMap<i64, Live>> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn meta(&self, key: &str) -> Option<String> {
+        self.db().query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Res<()> {
+        self.db().execute("INSERT INTO meta VALUES (?1, ?2) ON CONFLICT DO UPDATE SET value = ?2", [key, value])?;
+        Ok(())
+    }
+
+    /// Run one operation for the holder of `token`.
+    pub fn call(&self, op: &str, token: Option<&str>, input: Value) -> Res<Value> {
+        let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
+        let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
+        let request = registry::validate(command, input)?;
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let time = Utc::now();
+        let me = authenticate(&tx, token, time)?;
+        if command.auth == Auth::Admin && !me.admin {
+            return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
+        }
+        self.touch(me.id, me.session);
+        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false };
+
+        if request.dry_run {
+            let preview = run(&mut ctx, &request.args)?;
+            let notice = ctx.notice()?;
+            // Dropping the transaction undoes everything the preview did.
+            return Ok(with_notice(json!({ "dry_run": true, "preview": preview }), notice));
+        }
+
+        let (mut result, replayed) = match &request.idempotency_key {
+            Some(key) => ctx.once(op, key, &request.args, run)?,
+            None => (run(&mut ctx, &request.args)?, false),
+        };
+        if cfg!(debug_assertions) && !replayed {
+            registry::conforms(command.returns, &result).map_err(|e| internal(format!("{op} does not match its schema: {e}")))?;
+        }
+        let notice = ctx.notice()?;
+        let (events, scrub) = (std::mem::take(&mut ctx.events), ctx.scrub);
+        drop(ctx);
+        tx.commit()?;
+        // Still holding the lock, so events leave in commit order.
+        for event in events {
+            let _ = self.events.send(event);
+        }
+        drop(db);
+        if scrub {
+            self.erasing.store(true, Relaxed);
+        }
+        if op == "admin.redact" {
+            result["erased_from_disk"] = self.finish_erasing().into();
+        }
+        Ok(with_notice(result, notice))
+    }
+
+    pub fn authenticate(&self, token: Option<&str>) -> Res<Actor> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let me = authenticate(&tx, token, Utc::now())?;
+        tx.commit()?;
+        self.touch(me.id, me.session);
+        Ok(me)
+    }
+
+    fn touch(&self, user: i64, session: i64) {
+        let mut live = self.live();
+        let entry = live.entry(session).or_default();
+        entry.user = user;
+        entry.seen = Some(Instant::now());
+    }
+
+    pub fn emit(&self, body: Value) {
+        let _ = self.events.send(Event { to: None, body });
+    }
+
+    /// Count a live connection. Returns whether the user just started listening.
+    pub fn connect(&self, me: &Actor) -> bool {
+        let mut live = self.live();
+        let before = live.values().any(|l| l.user == me.id && l.connections > 0);
+        let entry = live.entry(me.session).or_default();
+        entry.user = me.id;
+        entry.connections += 1;
+        !before
+    }
+
+    /// Returns whether the user just stopped listening.
+    pub fn disconnect(&self, me: &Actor) -> bool {
+        let mut live = self.live();
+        if let Some(entry) = live.get_mut(&me.session) {
+            entry.connections = entry.connections.saturating_sub(1);
+            entry.seen = Some(Instant::now());
+        }
+        !live.values().any(|l| l.user == me.id && l.connections > 0)
+    }
+
+    fn presence(&self, user: i64) -> &'static str {
+        let live = self.live();
+        let mine = || live.values().filter(|l| l.user == user);
+        if mine().any(|l| l.connections > 0) {
+            "listening"
+        } else if mine().any(|l| l.seen.is_some_and(|t| t.elapsed() < ACTIVE)) {
+            "active"
+        } else {
+            "offline"
+        }
+    }
+
+    pub fn is_listening(&self, user: i64) -> bool {
+        self.presence(user) == "listening"
+    }
+
+    fn session_listening(&self, session: i64) -> bool {
+        self.live().get(&session).is_some_and(|l| l.connections > 0)
+    }
+
+    fn online_users(&self) -> Vec<i64> {
+        self.live().values().filter(|l| l.connections > 0 || l.seen.is_some_and(|t| t.elapsed() < ACTIVE)).map(|l| l.user).collect()
+    }
+
+    fn forget_sessions(&self, sessions: &[i64]) {
+        self.live().retain(|id, _| !sessions.contains(id));
+    }
+}
+
+fn with_notice(mut result: Value, notice: Value) -> Value {
+    if let Some(map) = result.as_object_mut() {
+        map.insert("inbox".into(), notice);
+    }
+    result
+}
+
+fn authenticate(tx: &Connection, token: Option<&str>, time: DateTime<Utc>) -> Res<Actor> {
+    let token = token.ok_or_else(|| Error::new("AUTH_REQUIRED", "This needs an identity."))?;
+    let row = tx
+        .query_row(
+            "SELECT u.id, u.name, u.kind = 'human', u.is_admin, s.id, u.suspended_at IS NOT NULL, s.revoked_at IS NOT NULL, s.last_used_at
+             FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1",
+            [hash(token)],
+            |r| {
+                let me = Actor { id: r.get(0)?, name: r.get(1)?, human: r.get(2)?, admin: r.get(3)?, session: r.get(4)? };
+                Ok((me, r.get::<_, bool>(5)?, r.get::<_, bool>(6)?, r.get::<_, String>(7)?))
+            },
+        )
+        .optional()?;
+    let (me, suspended, revoked, last_used) = row.ok_or_else(|| Error::new("AUTH_REQUIRED", "This session does not exist. Sign in again."))?;
+    usable(&me, suspended, revoked)?;
+    if last_used < stamp(time - TimeDelta::minutes(1)) {
+        tx.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![stamp(time), me.session])?;
+        tx.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(time), me.id])?;
+    }
+    Ok(me)
+}
+
+fn usable(me: &Actor, suspended: bool, revoked: bool) -> Res<()> {
+    if suspended {
+        return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{} is suspended.", me.name)));
+    }
+    if revoked {
+        return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. Sign in again.", me.name)));
+    }
+    Ok(())
+}
+
+/// Check somebody authenticated earlier once more, inside the transaction that relies on it.
+fn still_valid(tx: &Connection, me: &Actor) -> Res<()> {
+    let sql = "SELECT u.suspended_at IS NOT NULL, s.revoked_at IS NOT NULL FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1";
+    let (suspended, revoked) = tx.query_row(sql, [me.session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    usable(me, suspended, revoked)
+}
+
+/// The text shown in lists: at most `PREVIEW` characters unless `full`.
+fn preview(text: &str, full: bool) -> (String, bool) {
+    match text.char_indices().nth(PREVIEW) {
+        Some((end, _)) if !full => (text[..end].to_string(), true),
+        _ => (text.to_string(), false),
+    }
+}
+
+/// Conditions for a paged query over an ascending integer key.
+#[derive(Default)]
+struct Filter {
+    clauses: Vec<String>,
+    values: Vec<Box<dyn ToSql>>,
+}
+
+impl Filter {
+    /// `clause` marks its one parameter with `?`.
+    fn and(&mut self, clause: &str, value: impl ToSql + 'static) {
+        self.values.push(Box::new(value));
+        self.clauses.push(clause.replace('?', &format!("?{}", self.values.len())));
+    }
+    fn raw(&mut self, clause: impl Into<String>) {
+        self.clauses.push(clause.into());
+    }
+    /// The shared ID and time range options.
+    fn range(&mut self, args: &Args, id: &str, time: &str) {
+        for (name, op) in [("after", ">"), ("before", "<")] {
+            if let Some(v) = args.opt_int(name) {
+                self.and(&format!("{id} {op} ?"), v);
+            }
+        }
+        for (name, op) in [("since", ">="), ("until", "<")] {
+            if let Some(v) = args.opt(name) {
+                self.and(&format!("{time} {op} ?"), v.to_string());
+            }
+        }
+    }
+}
+
+/// Turn free text into an FTS5 query in which every word must appear.
+fn words(query: &str) -> Res<String> {
+    let terms: Vec<_> = query
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        return Err(invalid("The search needs at least one word.").with("argument", "query"));
+    }
+    Ok(terms.join(" "))
+}
+
+impl Ctx<'_> {
+    fn emit(&mut self, body: Value) {
+        self.events.push(Event { to: None, body });
+    }
+
+    /// The reminder added to every authenticated result.
+    fn notice(&self) -> Res<Value> {
+        let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
+        Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
+    }
+
+    /// Run a mutation at most once per key, replaying the first result to later retries.
+    fn once(&mut self, op: &str, key: &str, args: &Args, run: Handler) -> Res<(Value, bool)> {
+        self.tx.execute("DELETE FROM idempotency WHERE created_at < ?1", [stamp(self.time - RETRY_WINDOW)])?;
+        let request = hash(&serde_json::to_string(&args.0).map_err(internal)?);
+        let earlier: Option<(String, String)> = self
+            .tx
+            .query_row("SELECT request_hash, result FROM idempotency WHERE user_id = ?1 AND op = ?2 AND key = ?3", params![self.me.id, op, key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((hash, result)) = earlier {
+            if hash != request {
+                return Err(Error::new("IDEMPOTENCY_CONFLICT", format!("The key `{key}` was already used for a different `{op}` request. Use a new key.")));
+            }
+            return Ok((serde_json::from_str(&result).map_err(internal)?, true));
+        }
+        let result = run(self, args)?;
+        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, result.to_string(), self.now])?;
+        Ok((result, false))
+    }
+
+    /// One page of `select ... FROM ...`, keyed by the column `key`, which must be column 0.
+    fn page(&self, args: &Args, select: &str, key: &str, mut filter: Filter, newest_first: bool, map: impl Fn(&Self, &Row) -> Res<Value>) -> Res<Value> {
+        let desc = args.opt("order").map_or(newest_first, |o| o == "desc");
+        let limit = args.opt_int("limit").unwrap_or(20);
+        let mut scope = args.clone();
+        for name in ["cursor", "limit", "full"] {
+            scope.0.remove(name);
+        }
+        let scope = &hash(&format!("{select}{}", json!(scope.0)))[..12];
+        if let Some(cursor) = args.opt("cursor") {
+            let position = BASE64.decode(cursor).ok().and_then(|b| String::from_utf8(b).ok());
+            let last = position.as_deref().and_then(|p| p.strip_prefix(scope)?.strip_prefix(':')?.parse::<i64>().ok());
+            let last = last.ok_or_else(|| invalid("This cursor belongs to a different query. Keep the other arguments unchanged while paging.").with("argument", "cursor"))?;
+            filter.and(&format!("{key} {} ?", if desc { "<" } else { ">" }), last);
+        }
+        let condition = if filter.clauses.is_empty() { String::new() } else { format!("WHERE {}", filter.clauses.join(" AND ")) };
+        let sql = format!("{select} {condition} ORDER BY {key} {} LIMIT {}", if desc { "DESC" } else { "ASC" }, limit + 1);
+        let mut statement = self.tx.prepare_cached(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(filter.values.iter()))?;
+        let (mut data, mut last, mut more) = (Vec::new(), 0i64, false);
+        while let Some(row) = rows.next()? {
+            if data.len() as i64 == limit {
+                more = true;
+                break;
+            }
+            last = row.get(0)?;
+            data.push(map(self, row)?);
+        }
+        let next = more.then(|| BASE64.encode(format!("{scope}:{last}")));
+        Ok(json!({ "data": data, "next_cursor": next }))
+    }
+
+    /// Resolve "a unique name or ID" to an ID. Names are never all digits.
+    fn container(&self, table: &str, reference: &str) -> Res<i64> {
+        let column = if reference.bytes().all(|b| b.is_ascii_digit()) { "id" } else { "name" };
+        let what = match table {
+            "channels" => "Channel",
+            _ => "Board",
+        };
+        self.tx
+            .query_row(&format!("SELECT id FROM {table} WHERE {column} = ?1"), [reference.trim_start_matches('#')], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| not_found(format!("{what} `{reference}`")))
+    }
+
+    fn user_id(&self, name: &str) -> Res<i64> {
+        self.tx
+            .query_row("SELECT id FROM users WHERE name = ?1", [name.trim_start_matches('@')], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| not_found(format!("User `{name}`")))
+    }
+
+    /// Creators and administrators manage channels and boards.
+    fn manage(&self, table: &str, id: i64) -> Res<()> {
+        let owner: i64 = self.tx.query_row(&format!("SELECT created_by FROM {table} WHERE id = ?1"), [id], |r| r.get(0))?;
+        if owner == self.me.id || self.me.admin {
+            return Ok(());
+        }
+        Err(Error::new("FORBIDDEN", "Only its creator or an administrator can change that."))
+    }
+
+    /// Stop runaway posting by one identity.
+    fn throttle(&self, table: &str) -> Res<()> {
+        self.window(
+            &format!("SELECT created_at FROM {table} WHERE author_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2"),
+            &[&self.me.id, &(self.store.limits.posts_per_minute - 1)],
+            1,
+            || format!("You are posting more than {} items a minute. Wait before posting again.", self.store.limits.posts_per_minute),
+        )
+    }
+
+    /// Stop two agents answering each other for ever.
+    fn break_loop(&self, user: i64, name: &str) -> Res<()> {
+        if self.me.human {
+            return Ok(());
+        }
+        for (count, minutes) in self.store.limits.pair {
+            self.window(
+                "SELECT created_at FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_kind IN ('message', 'comment') ORDER BY id DESC LIMIT 1 OFFSET ?3",
+                &[&user, &self.me.id, &(count - 1)],
+                minutes,
+                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fail if the time returned by `sql` is less than `minutes` ago.
+    fn window(&self, sql: &str, values: &[&dyn ToSql], minutes: i64, message: impl Fn() -> String) -> Res<()> {
+        let earliest: Option<String> = self.tx.prepare_cached(sql)?.query_row(values, |r| r.get(0)).optional()?;
+        let Some(free_at) = earliest.and_then(|t| DateTime::parse_from_rfc3339(&t).ok()).map(|t| t.to_utc() + TimeDelta::minutes(minutes)) else {
+            return Ok(());
+        };
+        if free_at <= self.time {
+            return Ok(());
+        }
+        let seconds = (free_at - self.time).num_seconds() + 1;
+        Err(Error::new("RATE_LIMITED", message()).with("retry_after_seconds", seconds))
+    }
+
+    /// Record who `text` mentions. Returns users mentioned here for the first time, and
+    /// handles that match nobody.
+    fn mentions(&self, kind: &str, item: i64, text: &str) -> Res<(Vec<i64>, Vec<String>)> {
+        let (mut fresh, mut unresolved) = (Vec::new(), Vec::new());
+        let handles = crate::mentions::parse(text);
+        if handles.len() > 50 {
+            return Err(invalid("One item can mention at most 50 users."));
+        }
+        for handle in handles {
+            match self.tx.query_row("SELECT id FROM users WHERE name = ?1", [&handle], |r| r.get::<_, i64>(0)).optional()? {
+                Some(user) => {
+                    if self.tx.execute("INSERT OR IGNORE INTO mentions VALUES (?1, ?2, ?3)", params![kind, item, user])? == 1 {
+                        fresh.push(user);
+                    }
+                }
+                None => unresolved.push(handle),
+            }
+        }
+        Ok((fresh, unresolved))
+    }
+
+    /// Store one permanent notification per recipient, merging their reasons, and add
+    /// `notified` and `unresolved_mentions` to `result`.
+    fn deliver(&mut self, mut result: Value, source: Value, content: &str, mut recipients: Vec<(i64, &'static str)>, unresolved: Vec<String>) -> Res<Value> {
+        recipients.retain(|r| r.0 != self.me.id);
+        let mut merged: Vec<(i64, Vec<&str>)> = Vec::new();
+        for (user, reason) in recipients {
+            match merged.iter_mut().find(|m| m.0 == user) {
+                Some((_, reasons)) if reasons.contains(&reason) => {}
+                Some((_, reasons)) => reasons.push(reason),
+                None => merged.push((user, vec![reason])),
+            }
+        }
+        let mut notified = Vec::new();
+        for (user, reasons) in merged {
+            let name: String = self.tx.query_row("SELECT name FROM users WHERE id = ?1", [user], |r| r.get(0))?;
+            if source["kind"] != "ticket" {
+                self.break_loop(user, &name)?;
+            }
+            self.tx.execute(
+                "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), source.to_string(), content, self.now],
+            )?;
+            let id = self.tx.last_insert_rowid();
+            self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;
+            self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
+            notified.push(name);
+        }
+        let map: &mut Map<_, _> = result.as_object_mut().ok_or_else(|| internal("expected an object"))?;
+        map.insert("notified".into(), json!(notified));
+        map.insert("unresolved_mentions".into(), json!(unresolved));
+        Ok(result)
+    }
+
+    /// Put an item in the search index, or replace what is there. Empty text removes it.
+    fn index(&self, kind: &str, item: i64, author: i64, created_at: &str, text: &str) -> Res<()> {
+        self.tx.execute("INSERT OR IGNORE INTO documents (kind, item_id, author_id, created_at) VALUES (?1, ?2, ?3, ?4)", params![kind, item, author, created_at])?;
+        let id: i64 = self.tx.query_row("SELECT id FROM documents WHERE kind = ?1 AND item_id = ?2", params![kind, item], |r| r.get(0))?;
+        self.tx.execute("DELETE FROM documents_fts WHERE rowid = ?1", [id])?;
+        if !text.is_empty() {
+            self.tx.execute("INSERT INTO documents_fts (rowid, content) VALUES (?1, ?2)", params![id, text])?;
+        }
+        Ok(())
+    }
+}
+
+/// Channel, board and column names: unique, and never mistakable for an ID.
+fn check_container_name(name: &str, slug: bool) -> Res<()> {
+    let ok = !name.bytes().all(|b| b.is_ascii_digit())
+        && (!slug || ((2..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')));
+    if ok {
+        return Ok(());
+    }
+    let rule = if slug { "2-32 lower-case letters, digits, '-' or '_', and not only digits" } else { "more than just digits" };
+    Err(invalid(format!("`{name}` cannot be used: a name must be {rule}.")).with("argument", "name"))
+}
+
+fn taken(what: &str, name: &str) -> impl FnOnce(rusqlite::Error) -> Error {
+    let message = format!("{what} `{name}` already exists.");
+    move |e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation) => Error::new("NAME_TAKEN", message),
+        _ => e.into(),
+    }
+}
+
+/// Every operation the daemon must be able to run, for the drift test.
+pub fn unhandled() -> Vec<String> {
+    let remote = |c: &&Command| c.effect != Effect::Local;
+    registry::COMMANDS.iter().filter(remote).map(Command::op).filter(|op| handler(op).is_none()).collect()
+}
+
+impl Store {
+    /// Write a consistent copy of the database to a new, private file.
+    pub fn backup(&self, me: &Actor, path: &str) -> Res<Value> {
+        if !me.admin {
+            return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
+        }
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return Err(invalid("The path must be absolute.").with("argument", "path"));
+        }
+        crate::files::create_new(path).map_err(|e| invalid(format!("Cannot create {}: {e}", path.display())).with("argument", "path"))?;
+        // SQLite accepts an existing file as long as it is empty.
+        let copied = self.db().execute("VACUUM INTO ?1", [path.to_string_lossy()]);
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(path);
+            return Err(e.into());
+        }
+        Ok(json!({ "path": path.to_string_lossy(), "bytes": std::fs::metadata(path)?.len() }))
+    }
+}
+
+impl Store {
+    /// Empty the write-ahead log, where text erased by a redaction lives on until then.
+    /// Another process reading the database can prevent it; the daemon then tries again
+    /// every few seconds, and every start does it first. Returns whether nothing is left.
+    pub fn finish_erasing(&self) -> bool {
+        if !self.erasing.load(Relaxed) {
+            return true;
+        }
+        let db = self.db();
+        let _ = db.busy_timeout(Duration::from_millis(250));
+        let blocked = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+        let _ = db.busy_timeout(BUSY);
+        let done = matches!(blocked, Ok(0));
+        self.erasing.store(!done, Relaxed);
+        done
+    }
+}

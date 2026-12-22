@@ -1,0 +1,119 @@
+//! Everything Lalia keeps on disk: LALIA_HOME, private files and local profiles.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::error::{Res, internal};
+
+pub struct Home(pub PathBuf);
+
+impl Home {
+    pub fn from_env() -> Res<Self> {
+        let path = match std::env::var_os("LALIA_HOME").filter(|v| !v.is_empty()) {
+            Some(path) => std::path::absolute(path)?,
+            None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| internal("Set HOME or LALIA_HOME."))?).join(".lalia"),
+        };
+        Ok(Self(path))
+    }
+
+    pub fn create(&self) -> Res<()> {
+        private_dir(&self.0)?;
+        // An existing directory may have been made with looser permissions.
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    pub fn database(&self) -> PathBuf {
+        self.0.join("lalia.db")
+    }
+    pub fn daemon(&self) -> PathBuf {
+        self.0.join("daemon.json")
+    }
+    pub fn lock(&self) -> PathBuf {
+        self.0.join("daemon.lock")
+    }
+    pub fn log(&self) -> PathBuf {
+        self.0.join("daemon.log")
+    }
+    /// Proves to the daemon that the caller can read LALIA_HOME.
+    pub fn control(&self) -> PathBuf {
+        self.0.join("control.token")
+    }
+    pub fn profile(&self, name: &str) -> PathBuf {
+        self.0.join("profiles").join(format!("{}.json", name.trim_start_matches('@').to_ascii_lowercase()))
+    }
+
+    pub fn load_profile(&self, name: &str) -> Option<Value> {
+        // The name becomes a file name, so it must not be able to leave the directory.
+        if name.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(self.profile(name)).ok()?).ok()
+    }
+
+    pub fn save_profile(&self, name: &str, profile: &Value) -> Res<PathBuf> {
+        let path = self.profile(name);
+        private_dir(&self.0.join("profiles"))?;
+        write_private(&path, format!("{profile:#}\n").as_bytes())?;
+        Ok(path)
+    }
+
+    /// Saved identities without their secrets.
+    pub fn profiles(&self) -> Vec<Value> {
+        let here = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
+        let mut found: Vec<Value> = fs::read_dir(self.0.join("profiles"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?.strip_suffix(".json")?.to_string();
+                let p = self.load_profile(&name)?;
+                Some(json!({
+                    "name": name, "signed_in": p["token"].is_string(), "kind": p["kind"], "note": p["note"], "directory": p["directory"],
+                    "here": here.is_some() && p["directory"].as_str() == here.as_deref(), "created_at": p["created_at"], "file": path.to_string_lossy(),
+                }))
+            })
+            .collect();
+        found.sort_by_key(|p| (!p["here"].as_bool().unwrap_or(false), p["name"].as_str().unwrap_or_default().to_string()));
+        found
+    }
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Create an empty file only its owner can read, failing if it exists.
+pub fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Open or create a file only its owner can read.
+pub fn open_private(path: &Path, append: bool) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(true).append(append).create(true).truncate(false).mode(0o600).open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Replace a private file in one step, so a reader never sees half of it.
+pub fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    let _ = fs::remove_file(&temporary);
+    let result = (|| {
+        let mut file = create_new(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}

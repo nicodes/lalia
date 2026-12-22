@@ -1,0 +1,419 @@
+use super::*;
+
+// Boards
+
+const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at FROM boards b JOIN users u ON u.id = b.created_by";
+const COLUMN: &str = "SELECT id, board_id, name, position, (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id) FROM columns";
+
+fn board_json(ctx: &Ctx, r: &Row) -> Res<Value> {
+    let id: i64 = r.get(0)?;
+    Ok(json!({
+        "id": id, "name": r.get::<_, String>(1)?, "description": r.get::<_, String>(2)?, "columns": columns(ctx, id)?,
+        "created_by": r.get::<_, String>(3)?, "created_at": r.get::<_, String>(4)?,
+    }))
+}
+
+fn load_board(ctx: &Ctx, id: i64) -> Res<Value> {
+    ctx.tx.query_row(&format!("{BOARD} WHERE b.id = ?1"), [id], |r| Ok(board_json(ctx, r)))?
+}
+
+fn column_json(r: &Row) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?, "board_id": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
+        "position": r.get::<_, i64>(3)?, "ticket_count": r.get::<_, i64>(4)?,
+    }))
+}
+
+fn columns(ctx: &Ctx, board: i64) -> Res<Vec<Value>> {
+    let mut statement = ctx.tx.prepare_cached(&format!("{COLUMN} WHERE board_id = ?1 ORDER BY position, id"))?;
+    Ok(statement.query_map([board], column_json)?.collect::<Result<_, _>>()?)
+}
+
+fn load_column(ctx: &Ctx, id: i64) -> Res<Value> {
+    ctx.tx.query_row(&format!("{COLUMN} WHERE id = ?1"), [id], column_json).optional()?.ok_or_else(|| not_found(format!("Column {id}")))
+}
+
+fn board_changed(ctx: &mut Ctx, board: i64) {
+    ctx.emit(json!({ "type": "board", "board_id": board }));
+}
+
+fn add_column(ctx: &Ctx, board: i64, name: &str) -> Res<i64> {
+    check_container_name(name, false)?;
+    let count: i64 = ctx.tx.query_row("SELECT count(*) FROM columns WHERE board_id = ?1", [board], |r| r.get(0))?;
+    if count >= 30 {
+        return Err(invalid("A board can have at most 30 columns."));
+    }
+    ctx.tx.execute("INSERT INTO columns (board_id, name, position) VALUES (?1, ?2, ?3)", params![board, name, count]).map_err(taken("Column", name))?;
+    Ok(ctx.tx.last_insert_rowid())
+}
+
+pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let name = args.str("name");
+    check_container_name(name, false)?;
+    ctx.tx
+        .execute("INSERT INTO boards (name, description, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("description"), ctx.me.id, ctx.now])
+        .map_err(taken("Board", name))?;
+    let id = ctx.tx.last_insert_rowid();
+    for column in args.list("columns").unwrap_or(vec!["Backlog", "In Progress", "Done"]) {
+        add_column(ctx, id, column)?;
+    }
+    board_changed(ctx, id);
+    load_board(ctx, id)
+}
+
+pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.page(args, BOARD, "b.id", Filter::default(), false, board_json)
+}
+
+pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    load_board(ctx, ctx.container("boards", args.str("board"))?)
+}
+
+pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let id = ctx.container("boards", args.str("board"))?;
+    ctx.manage("boards", id)?;
+    if let Some(name) = args.opt("name") {
+        check_container_name(name, false)?;
+        ctx.tx.execute("UPDATE boards SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Board", name))?;
+    }
+    if let Some(description) = args.opt("description") {
+        ctx.tx.execute("UPDATE boards SET description = ?1 WHERE id = ?2", params![description, id])?;
+    }
+    board_changed(ctx, id);
+    load_board(ctx, id)
+}
+
+pub fn create_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let board = ctx.container("boards", args.str("board"))?;
+    ctx.manage("boards", board)?;
+    let id = add_column(ctx, board, args.str("name"))?;
+    board_changed(ctx, board);
+    load_column(ctx, id)
+}
+
+pub fn list_columns(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let board = ctx.container("boards", args.str("board"))?;
+    Ok(json!({ "data": columns(ctx, board)?, "next_cursor": null }))
+}
+
+/// The column's board, if I may change it.
+fn managed_column(ctx: &Ctx, id: i64) -> Res<i64> {
+    let board = load_column(ctx, id)?["board_id"].as_i64().unwrap_or_default();
+    ctx.manage("boards", board)?;
+    Ok(board)
+}
+
+pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let (id, name) = (args.id(), args.str("name"));
+    let board = managed_column(ctx, id)?;
+    check_container_name(name, false)?;
+    ctx.tx.execute("UPDATE columns SET name = ?1 WHERE id = ?2", params![name, id]).map_err(taken("Column", name))?;
+    board_changed(ctx, board);
+    load_column(ctx, id)
+}
+
+pub fn move_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let id = args.id();
+    let board = managed_column(ctx, id)?;
+    place(ctx, "columns", "board_id", board, id, args.opt_int("position"))?;
+    board_changed(ctx, board);
+    load_column(ctx, id)
+}
+
+/// Put `id` at `position` among its siblings and renumber them from 0.
+fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position: Option<i64>) -> Res<()> {
+    let mut order: Vec<i64> = ctx
+        .tx
+        .prepare_cached(&format!("SELECT id FROM {table} WHERE {parent} = ?1 AND id <> ?2 ORDER BY position, id"))?
+        .query_map([parent_id, id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let index = position.map_or(order.len(), |p| (p.max(0) as usize).min(order.len()));
+    order.insert(index, id);
+    let mut update = ctx.tx.prepare_cached(&format!("UPDATE {table} SET position = ?1 WHERE id = ?2 AND position <> ?1"))?;
+    for (i, id) in order.iter().enumerate() {
+        update.execute([i as i64, *id])?;
+    }
+    Ok(())
+}
+
+// Tickets
+
+const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description, a.name, u.name,
+    (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id
+    FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
+    JOIN users u ON u.id = t.author_id LEFT JOIN users a ON a.id = t.assignee_id";
+
+fn ticket_json(r: &Row, full: bool) -> Res<Value> {
+    let (description, truncated) = preview(&r.get::<_, String>(7)?, full);
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
+        "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
+        "assignee": r.get::<_, Option<String>>(8)?, "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
+        "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
+    }))
+}
+
+struct Ticket {
+    id: i64,
+    json: Value,
+    board: i64,
+    column: i64,
+    assignee: Option<i64>,
+    author: i64,
+}
+
+impl Ticket {
+    fn text(&self, field: &str) -> &str {
+        self.json[field].as_str().unwrap_or_default()
+    }
+    fn source(&self) -> Value {
+        json!({ "kind": "ticket", "id": self.id, "board": self.json["board"] })
+    }
+    /// What a notification about the ticket keeps.
+    fn snapshot(&self) -> String {
+        match self.text("description") {
+            "" => self.text("title").into(),
+            description => format!("{}\n\n{description}", self.text("title")),
+        }
+    }
+}
+
+fn load(ctx: &Ctx, id: i64) -> Res<Ticket> {
+    ctx.tx
+        .query_row(&format!("{TICKET} WHERE t.id = ?1"), [id], |r| {
+            Ok(ticket_json(r, true).and_then(|json| Ok(Ticket { id, json, board: r.get(2)?, column: r.get(4)?, assignee: r.get(14)?, author: r.get(15)? })))
+        })
+        .optional()?
+        .ok_or_else(|| not_found(format!("Ticket {id}")))?
+}
+
+/// Add to a ticket's history and tell everyone watching.
+pub fn record(ctx: &mut Ctx, ticket: i64, kind: &str, data: Value) -> Res<()> {
+    ctx.tx.execute(
+        "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![ticket, ctx.me.id, kind, data.to_string(), ctx.now],
+    )?;
+    touched(ctx, ticket)
+}
+
+fn touched(ctx: &mut Ctx, ticket: i64) -> Res<()> {
+    let board: i64 = ctx.tx.query_row("UPDATE tickets SET updated_at = ?1 WHERE id = ?2 RETURNING board_id", params![ctx.now, ticket], |r| r.get(0))?;
+    ctx.emit(json!({ "type": "ticket", "id": ticket, "board_id": board }));
+    Ok(())
+}
+
+fn find_column(ctx: &Ctx, board: i64, reference: &str) -> Res<i64> {
+    let by = if reference.bytes().all(|b| b.is_ascii_digit()) { "id" } else { "name" };
+    ctx.tx
+        .query_row(&format!("SELECT id FROM columns WHERE board_id = ?1 AND {by} = ?2"), params![board, reference], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            let names: Vec<Value> = columns(ctx, board).unwrap_or_default().iter().map(|c| c["name"].clone()).collect();
+            not_found(format!("Column `{reference}`")).with("columns", names)
+        })
+}
+
+pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.throttle("tickets")?;
+    let board = ctx.container("boards", args.str("board"))?;
+    let column = match args.opt("column") {
+        Some(column) => find_column(ctx, board, column)?,
+        None => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
+    };
+    let assignee = args.opt("assign").map(|name| ctx.user_id(name)).transpose()?;
+    ctx.tx.execute(
+        "INSERT INTO tickets (board_id, column_id, position, title, description, assignee_id, author_id, created_at, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![board, column, args.str("title"), args.str("description"), assignee, ctx.me.id, ctx.now],
+    )?;
+    let id = ctx.tx.last_insert_rowid();
+    place(ctx, "tickets", "column_id", column, id, None)?;
+    let created = load(ctx, id)?.json;
+    record(ctx, id, "created", json!({ "column": created["column"], "assignee": created["assignee"] }))?;
+    describe(ctx, id, assignee.map(|a| (a, "assignment")).into_iter().collect())
+}
+
+/// Index a ticket's text and notify anyone it newly mentions, along with `to`.
+fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Value> {
+    let ticket = load(ctx, id)?;
+    let text = ticket.snapshot();
+    ctx.index("ticket", id, ticket.author, ticket.text("created_at"), &text)?;
+    // The title and description are separate documents: a code fence in one cannot hide the other.
+    let (mut mentioned, mut unresolved) = ctx.mentions("ticket", id, ticket.text("title"))?;
+    let (more, also) = ctx.mentions("ticket", id, ticket.text("description"))?;
+    mentioned.extend(more);
+    unresolved.extend(also.into_iter().filter(|h| !unresolved.contains(h)).collect::<Vec<_>>());
+    to.extend(mentioned.into_iter().map(|u| (u, "mention")));
+    let source = ticket.source();
+    ctx.deliver(ticket.json, source, &text, to, unresolved)
+}
+
+pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let board = ctx.container("boards", args.str("board"))?;
+    let mut filter = Filter::default();
+    filter.and("t.board_id = ?", board);
+    if let Some(column) = args.opt("column") {
+        filter.and("t.column_id = ?", find_column(ctx, board, column)?);
+    }
+    if let Some(user) = args.opt("assign") {
+        filter.and("t.assignee_id = ?", ctx.user_id(user)?);
+    }
+    if args.flag("unassigned") {
+        filter.raw("t.assignee_id IS NULL");
+    }
+    let full = args.flag("full");
+    ctx.page(args, TICKET, "t.id", filter, false, |_, r| ticket_json(r, full))
+}
+
+pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    Ok(load(ctx, args.id())?.json)
+}
+
+pub fn update_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    let changed: Vec<&str> = ["title", "description"].into_iter().filter(|f| args.opt(f).is_some_and(|v| v != ticket.text(f))).collect();
+    if args.opt("title").is_none() && args.opt("description").is_none() {
+        return Err(invalid("Give a `title`, a `description` or both."));
+    }
+    if !changed.is_empty() {
+        ctx.tx.execute(
+            "UPDATE tickets SET title = coalesce(?1, title), description = coalesce(?2, description) WHERE id = ?3",
+            params![args.opt("title"), args.opt("description"), ticket.id],
+        )?;
+        record(ctx, ticket.id, "updated", json!({ "fields": changed }))?;
+    }
+    describe(ctx, ticket.id, vec![])
+}
+
+pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    let column = find_column(ctx, ticket.board, args.str("column"))?;
+    if column == ticket.column && args.opt_int("position").is_none() {
+        return Ok(ticket.json);
+    }
+    ctx.tx.execute("UPDATE tickets SET column_id = ?1 WHERE id = ?2", [column, ticket.id])?;
+    place(ctx, "tickets", "column_id", column, ticket.id, args.opt_int("position"))?;
+    if column == ticket.column {
+        touched(ctx, ticket.id)?;
+    } else {
+        // Close the gap left behind.
+        ctx.tx.execute("UPDATE tickets SET position = position - 1 WHERE column_id = ?1 AND position > ?2", params![ticket.column, ticket.json["position"].as_i64()])?;
+        let to = load(ctx, ticket.id)?.json["column"].clone();
+        record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to }))?;
+    }
+    Ok(load(ctx, ticket.id)?.json)
+}
+
+fn held(ticket: &Ticket) -> Error {
+    let holder = ticket.text("assignee");
+    Error::new("TICKET_ALREADY_CLAIMED", format!("Ticket {} is assigned to @{holder}.", ticket.id)).with("ticket_id", ticket.id).with("assignee", holder)
+}
+
+fn set_assignee(ctx: &Ctx, ticket: i64, user: Option<i64>) -> Res<()> {
+    ctx.tx.execute("UPDATE tickets SET assignee_id = ?1 WHERE id = ?2", params![user, ticket])?;
+    Ok(())
+}
+
+pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    match ticket.assignee {
+        Some(user) if user == ctx.me.id => return Ok(ticket.json),
+        Some(_) => return Err(held(&ticket)),
+        None => {}
+    }
+    set_assignee(ctx, ticket.id, Some(ctx.me.id))?;
+    record(ctx, ticket.id, "claimed", json!({}))?;
+    Ok(load(ctx, ticket.id)?.json)
+}
+
+pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    match ticket.assignee {
+        None => return Ok(ticket.json),
+        Some(user) if user == ctx.me.id => {}
+        Some(_) => {
+            let holder = ticket.text("assignee");
+            return Err(Error::new("FORBIDDEN", format!("Only @{holder} can release ticket {}. An administrator can force it.", ticket.id)).with("assignee", holder));
+        }
+    }
+    set_assignee(ctx, ticket.id, None)?;
+    record(ctx, ticket.id, "released", json!({}))?;
+    Ok(load(ctx, ticket.id)?.json)
+}
+
+pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    let user = ctx.user_id(args.str("username"))?;
+    if ticket.assignee == Some(user) {
+        let source = ticket.source();
+        return ctx.deliver(ticket.json, source, "", vec![], vec![]);
+    }
+    if ticket.assignee.is_some_and(|holder| holder != ctx.me.id) {
+        return Err(held(&ticket));
+    }
+    set_assignee(ctx, ticket.id, Some(user))?;
+    let after = load(ctx, ticket.id)?;
+    record(ctx, ticket.id, "assigned", json!({ "from": ticket.json["assignee"], "to": after.json["assignee"] }))?;
+    let (source, text) = (after.source(), after.snapshot());
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(user, "assignment")], vec![])
+}
+
+pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    let Some(holder) = ticket.assignee else {
+        return Err(Error::new("CONFLICT", format!("Nobody holds ticket {}.", ticket.id)));
+    };
+    set_assignee(ctx, ticket.id, None)?;
+    record(ctx, ticket.id, "force_released", json!({ "from": ticket.json["assignee"], "reason": args.opt("reason") }))?;
+    let mut text = format!("An administrator took ticket #{} away from you.", ticket.id);
+    if let Some(reason) = args.opt("reason") {
+        text += &format!(" Reason: {reason}");
+    }
+    let source = ticket.source();
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(holder, "assignment")], vec![])
+}
+
+// Comments and history
+
+const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at FROM comments k JOIN users u ON u.id = k.author_id";
+
+fn comment_json(r: &Row) -> Res<Value> {
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
+        "truncated": false, "created_at": r.get::<_, String>(4)?, "redacted_at": r.get::<_, Option<String>>(5)?,
+    }))
+}
+
+pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.throttle("comments")?;
+    let ticket = load(ctx, args.id())?;
+    let body = args.str("body");
+    ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
+    let id = ctx.tx.last_insert_rowid();
+    ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;
+    record(ctx, ticket.id, "commented", json!({ "id": id }))?;
+    let (mentioned, unresolved) = ctx.mentions("comment", id, body)?;
+    let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
+    to.extend(ticket.assignee.into_iter().chain([ticket.author]).map(|u| (u, "comment")));
+    let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
+    let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
+    ctx.deliver(comment, source, body, to, unresolved)
+}
+
+pub fn comments(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let mut filter = Filter::default();
+    filter.and("k.ticket_id = ?", load(ctx, args.id())?.id);
+    filter.range(args, "k.id", "k.created_at");
+    ctx.page(args, COMMENT, "k.id", filter, false, |_, r| comment_json(r))
+}
+
+pub fn history(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let mut filter = Filter::default();
+    filter.and("e.ticket_id = ?", load(ctx, args.id())?.id);
+    let select = "SELECT e.id, e.ticket_id, e.type, u.name, e.data, e.created_at FROM ticket_events e JOIN users u ON u.id = e.actor_id";
+    ctx.page(args, select, "e.id", filter, false, |_, r| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?, "ticket_id": r.get::<_, i64>(1)?, "type": r.get::<_, String>(2)?, "actor": r.get::<_, String>(3)?,
+            "data": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).map_err(internal)?, "created_at": r.get::<_, String>(5)?,
+        }))
+    })
+}
