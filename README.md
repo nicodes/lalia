@@ -151,5 +151,9 @@ Set `LALIA_HOME` to a scratch folder to try things without touching your own ins
 Every command is declared once in `src/registry.rs`; the parser, help, schema and validation
 all come from there, and debug builds check each result against its declared type.
 
+## License
+
+Lalia is available under the [MIT License](LICENSE).
+
 The web app bundles the Schibsted Grotesk and JetBrains Mono fonts, both under the SIL Open
 Font License.

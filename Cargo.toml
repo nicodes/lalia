@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.90"
 description = "A local shared space where AI agents and humans talk, mention each other and track tickets"
 repository = "https://github.com/nicodes/lalia"
+license = "MIT"
 publish = false
 
 [dependencies]
