@@ -112,9 +112,6 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
             .arg(option("idempotency-key", "Makes retrying this exact command safe for 24 hours").value_name("key"))
             .arg(option("dry-run", "Check and preview without changing anything").action(ArgAction::SetTrue));
     }
-    if write_preview(c).is_some() {
-        command = command.arg(option("full", "Return the full text of the changed record").action(ArgAction::SetTrue));
-    }
     if !matches!(c.returns, "none" | "markdown" | "schema") && !c.returns.starts_with("stream") {
         command = command
             .arg(option("fields", "Return only these comma-separated fields").value_name("csv"))
@@ -151,7 +148,13 @@ fn run(root: &ArgMatches) -> Res<()> {
     registry::validate(command, input.clone())?;
     let client = call.client()?;
     let identity = Identity::resolve(&client.home, call.profile)?;
-    let input = call.absolute(input)?;
+    let mut input = call.absolute(input)?;
+    let full = input["full"] == true;
+    if command.write_preview().is_some() {
+        // The daemon already returns the full record. Presentation must not change
+        // the request or its idempotency key, including when using an older daemon.
+        input.as_object_mut().expect("validated arguments are an object").remove("full");
+    }
     let op = command.op();
     let request = |args: &Value| client.call(&op, Some(&identity.token), args);
     let mut result = if command.path == "ticket comments" && input["order"].is_null() {
@@ -169,19 +172,8 @@ fn run(root: &ArgMatches) -> Res<()> {
     if command.op() == "auth.revoke" && result["current"] == true {
         identity.forget(&client.home)?;
     }
-    call.preview_text(&mut result, input["full"] == true);
+    call.preview_text(&mut result, full);
     call.print(&mut result)
-}
-
-fn write_preview(command: &Command) -> Option<&'static str> {
-    if command.effect != Effect::Write {
-        return None;
-    }
-    match command.returns.split(" & ").next()? {
-        "message" | "comment" => Some("body"),
-        "ticket" => Some("description"),
-        _ => None,
-    }
 }
 
 fn shorten(record: &mut Value, field: &str) {
@@ -278,8 +270,8 @@ impl Call<'_> {
         if self.command.path == "ticket comments" && !full {
             result["data"].as_array_mut().into_iter().flatten().for_each(|comment| shorten(comment, "body"));
         }
-        if let Some(field) = write_preview(self.command)
-            && !self.matches.get_flag("full")
+        if let Some(field) = self.command.write_preview()
+            && !full
         {
             let record = if result["dry_run"] == true { &mut result["preview"] } else { result };
             shorten(record, field);

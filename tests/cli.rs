@@ -424,6 +424,12 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(send["id"], 1);
     assert_eq!(send["body"], "é".repeat(200));
     assert_eq!(send["truncated"], true);
+    let schema = w.ok(&["schema", "message", "send"]);
+    assert!(schema.to_string().contains("\"name\":\"full\""));
+    let args = json!({ "channel": "general", "body": long, "full": true }).to_string();
+    let full_send = w.ok(&["--as", "atlas", "message", "send", "--json", &args]);
+    assert_eq!(full_send["body"], long);
+    assert_eq!(full_send["truncated"], false);
     let create = w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
     assert_eq!(create["id"], 1);
     assert_eq!(create["description"], "é".repeat(200));

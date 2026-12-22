@@ -75,6 +75,16 @@ impl Command {
     pub fn text_param(&self) -> Option<&Param> {
         self.params.iter().find(|p| p.kind == Kind::Text)
     }
+    pub fn write_preview(&self) -> Option<&'static str> {
+        if self.effect != Effect::Write {
+            return None;
+        }
+        match self.returns.split(" & ").next()? {
+            "message" | "comment" => Some("body"),
+            "ticket" => Some("description"),
+            _ => None,
+        }
+    }
     fn hide(mut self) -> Self {
         self.hidden = true;
         self
@@ -109,7 +119,11 @@ fn name(what: &'static str, help: &'static str) -> Param {
 }
 
 fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, returns: &'static str, about: &'static str) -> Command {
-    Command { path, about, auth, effect, params, returns, hidden: false }
+    let mut command = Command { path, about, auth, effect, params, returns, hidden: false };
+    if command.write_preview().is_some() {
+        command.params.push(opt("full", Kind::Flag, "CLI output: show the full text of the changed record"));
+    }
+    command
 }
 
 fn paged(mut own: Vec<Param>) -> Vec<Param> {

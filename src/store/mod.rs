@@ -276,7 +276,10 @@ impl Store {
     pub fn call(&self, op: &str, token: Option<&str>, input: Value) -> Res<Value> {
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
-        let request = registry::validate(command, input)?;
+        let mut request = registry::validate(command, input)?;
+        if command.write_preview().is_some() {
+            request.args.0.remove("full");
+        }
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let time = Utc::now();
