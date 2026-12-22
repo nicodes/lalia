@@ -456,6 +456,100 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(comments(&["--order", "asc"])["data"][0]["id"], first["id"]);
 }
 
+#[test]
+fn linked_transcripts_are_private_and_paginate_live() {
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::symlink;
+
+    let w = World::new("transcript");
+    let home = w.0.join("home");
+    let project = home.join(".claude/projects/work");
+    fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| finish(w.command(args).env("HOME", &home).spawn().unwrap());
+    assert_eq!(run(&["init", "owner"]).code, 0);
+    assert_eq!(run(&["auth", "register", "atlas"]).code, 0);
+    assert_eq!(run(&["auth", "register", "reader", "--human"]).code, 0);
+    let call = |args: &[&str]| {
+        let out = run(args);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.err);
+        out.out
+    };
+    let view = || call(&["--as", "owner", "session", "view", "atlas"]);
+    assert!(view()["link"].is_null());
+    for actor in ["atlas", "reader"] {
+        assert_eq!(run(&["--as", actor, "session", "view", "atlas"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "read", "atlas", "--link-id", "unknown"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "entry", "atlas", "--link-id", "unknown", "--id", "0:0"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "unlink", "atlas", "--link-id", "unknown"]).code, 4);
+    }
+    let code = call(&["--as", "atlas", "session", "link"]);
+    let line = |role: &str, content: Value| json!({
+        "type": role, "timestamp": lalia::store::stamp(chrono::Utc::now()),
+        "message": { "role": role, "content": content },
+    });
+    let result = |text: String| line("user", json!([{ "type": "tool_result", "tool_use_id": "shell-1", "content": text }]));
+    // A prompt with the same text does not count. Nor does a symlink that resolves
+    // to a real tool result outside the Claude transcript root.
+    fs::write(project.join("prompt.jsonl"), format!("{}\n", line("user", json!(code.to_string())))).unwrap();
+    let outside = home.join("outside.jsonl");
+    fs::write(&outside, format!("{}\n", result(code.to_string()))).unwrap();
+    symlink(&outside, project.join("outside.jsonl")).unwrap();
+
+    let log = project.join("session-1.jsonl");
+    let first = line("assistant", json!([
+        { "type": "thinking", "thinking": "" },
+        { "type": "text", "text": "starting" },
+        { "type": "tool_use", "id": "shell-1", "name": "Bash", "input": { "command": "lalia --as atlas session link" } },
+    ]));
+    fs::write(&log, format!("{first}\n{}\n", result(code.to_string()))).unwrap();
+    w.until("the fresh tool result links exactly one transcript", || view()["state"] == "ok");
+    let link = view()["link"].clone();
+    assert_eq!(link["session"], "session-1");
+    let link_id = link["id"].as_str().unwrap();
+    let read = |args: &[&str]| call(&[&["--as", "owner", "session", "read", "atlas", "--link-id", link_id][..], args].concat());
+    let tail = read(&["--limit", "1"]);
+    assert_eq!(tail["data"][0]["kind"], "result");
+    let older = read(&["--before", tail["older"].as_str().unwrap()]);
+    assert_eq!(older["data"].as_array().unwrap().len(), 2);
+    assert_eq!(older["data"][0]["text"], "starting");
+    assert_eq!(older["data"][1]["tool_id"], "shell-1");
+    assert_eq!(older["data"][1]["kind"], "call");
+
+    let long = "â".repeat(3000);
+    let record = line("assistant", json!([{ "type": "text", "text": long }]));
+    let mut append = OpenOptions::new().append(true).open(&log).unwrap();
+    write!(append, "{record}").unwrap();
+    let cursor = tail["newer"].as_str().unwrap();
+    assert_eq!(read(&["--after", cursor])["data"], json!([]));
+    writeln!(append).unwrap();
+    let fresh = read(&["--after", cursor]);
+    let entry = &fresh["data"][0];
+    assert_eq!(entry["size"], 6000);
+    assert_eq!(entry["truncated"], true);
+    let full = call(&["--as", "owner", "session", "entry", "atlas", "--link-id", link_id, "--id", entry["id"].as_str().unwrap()]);
+    assert_eq!(full["text"], long);
+    for file in ["lalia.db", "lalia.db-wal"] {
+        assert!(!fs::read(w.0.join(file)).unwrap().windows(100).any(|bytes| bytes == &long.as_bytes()[..100]));
+    }
+
+    // Replacing a linked file does not authorize reading the replacement.
+    fs::rename(&log, project.join("old.jsonl")).unwrap();
+    symlink(&outside, &log).unwrap();
+    assert_eq!(view()["state"], "missing");
+    assert_eq!(run(&["--as", "owner", "session", "read", "atlas", "--link-id", link_id]).code, 5);
+    assert_eq!(call(&["--as", "owner", "session", "unlink", "atlas", "--link-id", link_id])["unlinked"], true);
+    assert_eq!(run(&["--as", "owner", "session", "read", "atlas", "--link-id", link_id]).code, 6);
+}
+
+#[test]
+fn agent_administrators_cannot_read_transcripts() {
+    let w = World::new("agent-admin");
+    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["init", "atlas"]);
+    assert_eq!(w.ok(&["--as", "atlas", "auth", "whoami"])["user"]["admin"], true);
+    assert_eq!(w.run(&["--as", "atlas", "session", "view", "atlas"]).code, 4);
+}
+
 /// A13
 #[test]
 fn text_round_trips_and_bad_input_writes_nothing() {

@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid, not_found};
@@ -185,14 +186,14 @@ fn tool_results(line: &Value) -> impl Iterator<Item = &Value> {
 
 /// Search a file's recent append-only records for exact code objects in successful
 /// tool results. Normal prompts, assistant text and quoted JSON do not count.
-pub(crate) fn codes(file: &mut File, since: &str) -> io::Result<Vec<(String, String)>> {
+pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateTime<Utc>)>> {
     let mut end = complete_end(file)?;
     let mut found = Vec::new();
     while end > 0 {
         let start = previous_line(file, end)?;
         let (_, line) = line_at(file, start, end)?;
         end = start;
-        let Some(at) = line["timestamp"].as_str() else { continue };
+        let Some(at) = line["timestamp"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.to_utc()) else { continue };
         if at < since {
             break;
         }
@@ -201,7 +202,7 @@ pub(crate) fn codes(file: &mut File, since: &str) -> io::Result<Vec<(String, Str
             for output in content.lines() {
                 let Ok(Value::Object(value)) = serde_json::from_str::<Value>(output.trim()) else { continue };
                 if value.len() == 1 && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35) {
-                    found.push((code.into(), at.into()));
+                    found.push((code.into(), at));
                 }
             }
         }
@@ -247,7 +248,10 @@ fn entries(line: &Value) -> Vec<(usize, Entry)> {
                 entry.kind = "call";
                 entry.tool = block["name"].as_str().map(str::to_owned);
                 entry.tool_id = block["id"].as_str().map(str::to_owned);
-                entry.text = block["input"]["command"].as_str().map_or_else(|| block["input"].to_string(), str::to_owned);
+                entry.text = match entry.tool.as_deref() {
+                    Some("Bash" | "bash" | "shell") if block["input"]["command"].is_string() => text(&block["input"]["command"]),
+                    _ => block["input"].to_string(),
+                };
             }
             Some("tool_result") if prompt => {
                 entry.kind = "result";

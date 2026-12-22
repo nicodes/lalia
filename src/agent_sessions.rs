@@ -120,12 +120,15 @@ impl Sessions {
         let mut ambiguous = HashSet::new();
         let mut incomplete = false;
         transcripts::candidates(home, SystemTime::from(first), |location, mut file| {
-            let Ok(codes) = transcripts::codes(&mut file, &stamp(first)) else {
+            // Harnesses generally write millisecond timestamps, while issuance has
+            // sub-millisecond precision.
+            let first_record = DateTime::from_timestamp_millis(first.timestamp_millis()).expect("valid issuance time");
+            let Ok(codes) = transcripts::codes(&mut file, first_record) else {
                 incomplete = true;
                 return;
             };
             for (code, at) in codes {
-                if let Some((user, p)) = active.get(&code) && at >= stamp(p.issued) {
+                if let Some((user, p)) = active.get(&code) && at.timestamp_millis() >= p.issued.timestamp_millis() {
                     if let Some(previous) = matches.insert(*user, location.clone()) && previous != location {
                         ambiguous.insert(*user);
                     }
