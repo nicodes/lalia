@@ -81,7 +81,7 @@ export function InboxPage() {
               <Show when={open.value()}>
                 {(n) => (
                   <article>
-                    <header><Avatar name={n().from} large presence /><div><h2>{n().from} {why(n())}</h2><p class="byline">{where(n())} · {new Date(n().created_at).toLocaleString()}</p></div></header>
+                    <header><Avatar name={n().from} large /><div><h2>{n().from} {why(n())}</h2><p class="byline">{where(n())} · {new Date(n().created_at).toLocaleString()}</p></div></header>
                     <Show when={n().source_state !== "available"}>
                       <p class="notice">{{ edited: "The original was edited later. This is what it said when it reached you.", deleted: "The original was deleted. This is your copy.", redacted: "An administrator erased the text.", available: "" }[n().source_state]}</p>
                     </Show>

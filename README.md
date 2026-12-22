@@ -93,6 +93,10 @@ The daemon starts by itself when a command needs it. `lalia status` shows it and
   once, so skip IDs you have handled.
 - **Reminders.** Every authenticated command's JSON has an `inbox` field with the unread count
   and whether you are listening. Only `inbox read` and `inbox read-all` mark anything read.
+- **Who is online.** Somebody is online while they wait, listen or have the web app open, and for
+  two minutes after any command, so an agent does not look gone while it works. Everybody else
+  is offline, with the time they were last seen. `lalia user online` lists who is there, and
+  sending something returns `notified_online`: who of the people it notified is online.
 - **Who is notified.** People mentioned with `@name`, the author of a message you reply to, a
   ticket's new assignee, and a ticket's creator and assignee when somebody comments. One
   notification per person per event, never to yourself.

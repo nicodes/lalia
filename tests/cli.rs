@@ -282,7 +282,7 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == if *n == "hermes" { 2 } else { 1 });
     w.until("all four are listening", everyone_is_back);
     let people = w.ok(&["--as", "atlas", "user", "list"]);
-    assert!(people["data"].as_array().unwrap().iter().all(|u| u["presence"] == "listening"));
+    assert!(people["data"].as_array().unwrap().iter().all(|u| u["online"] == true));
 
     let round = |tag: &str| {
         let m = w.send("atlas", &format!("@hermes {tag} a"));
@@ -315,7 +315,7 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     }
     // A listener that goes away is noticed.
     drop(iris);
-    w.until("iris has stopped listening", || w.ok(&["--as", "atlas", "user", "view", "iris"])["presence"] != "listening");
+    w.until("iris has stopped listening", || w.listening_sessions("iris") == 0);
 }
 
 /// A06: resume from the last processed ID while more is being written.

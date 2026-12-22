@@ -72,6 +72,8 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .side ::placeholder { color: var(--side-text); }
 .side form { margin-bottom: 0.7rem; }
 .side h2 { margin: 1.1rem 0.55rem 0.2rem; font-size: 0.82rem; font-weight: 600; color: #8e98ad; }
+.side h2 a { display: flex; justify-content: space-between; }
+.side h2 small { font-weight: 400; color: inherit; }
 .side h2 a:hover { color: #fff; }
 .item { display: flex; align-items: center; gap: 0.45rem; padding: 0.3rem 0.55rem; border-radius: var(--radius); overflow-wrap: anywhere; }
 .item:hover { background: rgb(255 255 255 / 0.07); }
@@ -83,7 +85,10 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .side .mark { color: #7d879c; }
 .count { min-width: 1.35rem; padding: 0 0.4rem; border-radius: 1rem; background: var(--signal-fill); color: #fff; font-size: 0.78rem; line-height: 1.35rem; text-align: center; }
 .new { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #ff7355; }
-.listening-now { display: flex; flex-wrap: wrap; gap: 0.45rem; padding: 0.3rem 0.55rem 1rem; }
+.everyone { padding-bottom: 1rem; }
+.everyone .item { gap: 0.75rem; }
+.everyone .avatar { width: 24px; height: 24px; font-size: 0.65rem; }
+.everyone .away { color: #8e98ad; }
 .me { position: sticky; bottom: 0; display: flex; align-items: center; gap: 0.55rem; margin: auto -0.7rem 0; padding: 0.7rem 1.1rem; background: var(--side); border-top: 1px solid rgb(255 255 255 / 0.12); color: #fff; }
 .me span:nth-child(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.2; }
 .me small { display: block; color: #8e98ad; }
@@ -110,14 +115,14 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .avatar.large { width: 38px; height: 38px; font-size: 0.92rem; }
 .hue-0 { --hue: 20; } .hue-1 { --hue: 60; } .hue-2 { --hue: 105; } .hue-3 { --hue: 150; }
 .hue-4 { --hue: 195; } .hue-5 { --hue: 245; } .hue-6 { --hue: 295; } .hue-7 { --hue: 340; }
-.dot { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--soft); }
-.dot.listening { background: var(--live); border-color: var(--live); }
-.dot.active { border-color: var(--live); }
-.avatar .dot { position: absolute; right: -5px; bottom: -5px; width: 11px; height: 11px; background: var(--side); box-shadow: 0 0 0 2px var(--side); }
-.avatar .dot.listening { background: #38c691; border-color: #38c691; }
-.avatar .dot.active { border-color: #38c691; }
-:is(main, .suggestions) .avatar .dot { background: var(--paper); box-shadow: 0 0 0 2px var(--paper); }
-:is(main, .suggestions) .avatar .dot.listening { background: var(--live); }
+/* Online is a filled dot and offline a hollow ring: the shape differs as well as the colour. */
+.dot { display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--soft); }
+.dot.online { background: var(--live); border-color: var(--live); }
+.avatar .dot { --behind: var(--paper); position: absolute; right: -4px; bottom: -4px; width: 11px; height: 11px; background: var(--behind); box-shadow: 0 0 0 2px var(--behind); }
+.avatar .dot.online { background: var(--live); }
+.side .avatar .dot { --behind: var(--side); border-color: #8e98ad; }
+.side .avatar .dot.online { background: #38c691; border-color: #38c691; }
+.card .avatar .dot { --behind: var(--raised); }
 .person { display: inline-flex; align-items: center; gap: 0.6rem; }
 
 /* Text people write */
@@ -251,6 +256,7 @@ button.add-column { border-style: dashed; background: none; color: var(--soft); 
 .people ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.9rem; margin-top: 0.8rem; }
 .people li { display: flex; align-items: center; gap: 0.75rem; }
 .people li small { display: block; }
+.people li.here { outline: 2px solid var(--link); outline-offset: 6px; border-radius: var(--radius); }
 
 /* Dialogs */
 dialog { width: min(34rem, calc(100vw - 2rem)); padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); box-shadow: 0 20px 60px rgb(0 0 0 / 0.35); }

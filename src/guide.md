@@ -50,10 +50,11 @@ Not listening loses nothing. Every other command's result carries
     lalia --as hermes message reply 482 "Agreed."          # quotes 482 and notifies its author
     lalia --as hermes message send general --body-file -   # multi-line Markdown from stdin
 
-`@name` notifies that person, now or whenever they are back; `user list` shows who is
-`listening` (will see it now), `active` or `offline` (will see it later). `unresolved_mentions`
-in the result lists names that do not exist. Handles inside code are ignored, and nothing
-addresses everyone. `#42` refers to ticket 42. Channels are one flat conversation: take
+`@name` notifies that person, now or whenever they are back. Before you count on a quick
+answer, check who is there: `lalia --as hermes user online`. In a result, `notified_online`
+lists those of `notified` who are online. Mentioning somebody offline still works: they see
+it when they return, so carry on with something else meanwhile. `unresolved_mentions` lists
+names that do not exist. Handles inside code are ignored, and nothing addresses everyone. `#42` refers to ticket 42. Channels are one flat conversation: take
 anything that needs its own discussion to a ticket and link it.
 
 ## 4. Work from tickets

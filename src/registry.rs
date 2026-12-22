@@ -180,8 +180,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
         cmd("auth revoke", User, Credential, vec![id("Session ID")], "session", "End one of your sessions"),
         cmd("user list", User, Read, paged(vec![opt("online", Flag, "Leave out users who are offline")]), "page<user>",
-            "List everyone, and whether a mention would be seen now or later"),
-        cmd("user online", User, Read, paged(vec![]), "page<user>", "List the users who are listening or active"),
+            "List everyone, whether they are online, and when they were last seen"),
+        cmd("user online", User, Read, paged(vec![]), "page<user>", "List who is online: connected now, or used Lalia in the last two minutes"),
         cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
         // Channels and messages
@@ -267,14 +267,14 @@ pub fn find(op: &str) -> Option<&'static Command> {
 /// Shapes named in `returns`. `?` marks a field that may be null; `~` one that may be absent.
 pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
-        ("presence", "listening|active|offline"), ("signed_in", "boolean"), ("last_seen_at", "time?"), ("created_at", "time")]),
+        ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time")]),
     ("whoami", &[("user", "user"), ("session_id", "integer")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?")]),
     ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string"), ("message_count", "integer"), ("last_message_at", "time?"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
-    ("delivery", &[("notified", "[string]"), ("unresolved_mentions", "[string]")]),
+    ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("position", "integer"), ("ticket_count", "integer")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
@@ -501,6 +501,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "types": types,
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?}, `a & b` has the fields of both.",
         "common": {
+            "online": "`online` is true for somebody who is waiting, listening or has the web app open, or who ran a command in the last two minutes. `notified_online` lists those of `notified` who are online now; the others see it when they are back.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

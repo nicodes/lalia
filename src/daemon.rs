@@ -23,7 +23,7 @@ use crate::files::{self, Home};
 use crate::store::{Actor, Event, Registration, Store, hash, secret};
 
 const DEFAULT_PORT: u16 = 7420;
-/// Keeps an identity "listening" across the moment between two long polls.
+/// Keeps somebody connected across the moment between two long polls, or a page reload.
 const GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(rust_embed::RustEmbed)]
@@ -74,6 +74,13 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let store = store.clone();
                 let _ = tokio::task::spawn_blocking(move || store.finish_erasing()).await;
+            }
+        });
+        let store = app.store.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                store.check_online();
             }
         });
         // Announced only now that requests will be answered.
@@ -211,10 +218,8 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
 struct Listening(App, Actor, Duration);
 
 impl Listening {
-    fn start(app: &App, me: Actor) -> Self {
-        if app.store.connect(&me) {
-            app.store.emit(json!({ "type": "people" }));
-        }
+    fn start(app: &App, me: Actor, web: bool) -> Self {
+        app.store.connect(&me, web);
         Self(app.clone(), me, GRACE)
     }
 }
@@ -222,17 +227,13 @@ impl Listening {
 impl Drop for Listening {
     fn drop(&mut self) {
         let (app, me, grace) = (self.0.clone(), self.1.clone(), self.2);
-        let end = move || {
-            if app.store.disconnect(&me) {
-                app.store.emit(json!({ "type": "people" }));
-            }
-        };
         if grace.is_zero() {
-            return end();
+            return app.store.disconnect(&me);
         }
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            end();
+            app.store.disconnect(&me);
+            let _ = tokio::task::spawn_blocking(move || app.store.save_last_seen(&me)).await;
         });
     }
 }
@@ -265,7 +266,7 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             return Ok(batch);
         }
         let id = me.id;
-        listening.get_or_insert_with(|| Listening::start(&app, me));
+        listening.get_or_insert_with(|| Listening::start(&app, me, false));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -289,7 +290,7 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
     let (store, t) = (app.store.clone(), token.clone());
     let me = blocking(move || store.authenticate(t.as_deref())).await?;
     let id = me.id;
-    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me), true);
+    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true), true);
     let stream = futures_util::stream::unfold(state, move |(mut receiver, mut closing, live, first)| {
         let token = token.clone();
         async move {
@@ -371,24 +372,116 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
 
+    struct World(App, std::path::PathBuf);
+
+    impl World {
+        /// `online_for` stands in for the two minutes after a command.
+        fn new(name: &str, online_for: Duration) -> Self {
+            let dir = std::env::temp_dir().join(format!("lalia-daemon-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut store = Store::open(&dir.join("lalia.db")).unwrap();
+            store.online_for = online_for;
+            Self(App { store: Arc::new(store), port: 1, control: "x".into(), closing: watch::channel(false).0 }, dir)
+        }
+        fn join(&self, name: &str) -> String {
+            self.0.store.register(name, false).unwrap().token
+        }
+        fn call(&self, op: &str, token: &str, args: Value) -> Value {
+            self.0.store.call(op, Some(token), args).unwrap()
+        }
+        fn online(&self, asker: &str, name: &str) -> bool {
+            self.call("user.view", asker, json!({ "username": name }))["online"] == true
+        }
+        async fn until(&self, asker: &str, name: &str, online: bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.online(asker, name) != online {
+                assert!(Instant::now() < deadline, "{name} is still {}", if online { "offline" } else { "online" });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        /// What `wait` sends.
+        fn wait(&self, token: &str) -> tokio::task::JoinHandle<Res<Value>> {
+            tokio::spawn(next(self.0.clone(), Some(token.into()), json!({ "after": 0, "hold": 25, "once": true, "limit": 1 })))
+        }
+        async fn open_web_app(&self, token: &str) -> axum::body::BodyDataStream {
+            let headers = HeaderMap::from_iter([(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())]);
+            let mut stream = events(State(self.0.clone()), headers).await.unwrap().into_body().into_data_stream();
+            stream.next().await.unwrap().unwrap();
+            stream
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    const BRIEFLY: Duration = Duration::from_millis(100);
+
     /// A slow reader can lag behind by more events than are kept, including the one that
     /// says its session has ended.
     #[tokio::test]
     async fn a_lagging_event_stream_still_ends_with_its_session() {
-        let dir = std::env::temp_dir().join(format!("lalia-daemon-lag-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(Store::open(&dir.join("lalia.db")).unwrap());
-        let token = store.register("atlas", false).unwrap().token;
-        let app = App { store: store.clone(), port: 1, control: "x".into(), closing: watch::channel(false).0 };
-        let headers = HeaderMap::from_iter([(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())]);
-        let mut stream = events(State(app), headers).await.unwrap().into_body().into_data_stream();
-        stream.next().await.unwrap().unwrap();
+        let w = World::new("lag", BRIEFLY);
+        let token = w.join("atlas");
+        let mut stream = w.open_web_app(&token).await;
+        let store = &w.0.store;
         store.logout(&store.authenticate(Some(&token)).unwrap()).unwrap();
         for _ in 0..2000 {
             store.emit(json!({ "type": "message" }));
         }
         let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("an answer");
         assert!(next.is_none(), "{next:?}");
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_is_online_and_a_crash_ends_it() {
+        let w = World::new("crash", BRIEFLY);
+        let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
+        w.until(&atlas, "hermes", false).await;
+        let waiting = w.wait(&hermes);
+        w.until(&atlas, "hermes", true).await;
+        tokio::time::sleep(BRIEFLY * 3).await;
+        assert!(w.online(&atlas, "hermes"), "for as long as it waits");
+        // The daemon drops the request when the other end of the connection goes away.
+        waiting.abort();
+        w.until(&atlas, "hermes", false).await;
+    }
+
+    /// Handling a notification takes a while, and the agent is not listening meanwhile.
+    #[tokio::test]
+    async fn an_agent_stays_online_while_it_handles_a_notification() {
+        let w = World::new("handling", Duration::from_millis(1500));
+        let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
+        w.call("channel.create", &atlas, json!({ "name": "general" }));
+        w.until(&atlas, "hermes", false).await;
+        let waiting = w.wait(&hermes);
+        w.until(&atlas, "hermes", true).await;
+        let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
+        assert_eq!(sent["notified_online"], json!(["hermes"]));
+        let got = waiting.await.unwrap().unwrap();
+        assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));
+        assert!(w.online(&atlas, "hermes"));
+        w.until(&atlas, "hermes", false).await;
+    }
+
+    /// The page asks for things by itself, so those requests must not outlast it.
+    #[tokio::test]
+    async fn the_web_app_is_online_exactly_while_it_is_open() {
+        let w = World::new("web", Duration::from_secs(600));
+        let (atlas, ada) = (w.join("atlas"), w.join("ada"));
+        let mut watching = w.0.store.events.subscribe();
+        let (one, two) = (w.open_web_app(&ada).await, w.open_web_app(&ada).await);
+        w.call("inbox.count", &ada, json!({}));
+        assert!(w.online(&atlas, "ada"));
+        drop(one);
+        tokio::time::sleep(GRACE + BRIEFLY).await;
+        assert!(w.online(&atlas, "ada"), "another tab is open");
+        while watching.try_recv().is_ok() {}
+        drop(two);
+        w.until(&atlas, "ada", false).await;
+        assert_eq!(watching.try_recv().unwrap().body["type"], "online", "open pages are told");
     }
 }

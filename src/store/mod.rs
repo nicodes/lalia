@@ -7,7 +7,7 @@ mod inbox;
 mod messages;
 mod search;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -30,8 +30,9 @@ const SCHEMA_VERSION: i64 = 2;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
-/// How long after its last request an identity still counts as active.
-const ACTIVE: Duration = Duration::from_secs(120);
+/// How long after their last command somebody is still online, so that an agent does not
+/// blink offline while it handles a notification.
+const ONLINE_FOR: Duration = Duration::from_secs(120);
 
 pub fn stamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -88,18 +89,29 @@ pub struct Actor {
     pub session: i64,
 }
 
+/// What a session is doing now. Lost on restart, except for what the database says.
 #[derive(Default)]
 struct Live {
     user: i64,
-    connections: u32,
-    seen: Option<Instant>,
+    /// Held long polls and event streams.
+    connections: usize,
+    web: bool,
+    command: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Presence {
+    sessions: HashMap<i64, Live>,
+    /// Who was online when everyone was last told.
+    announced: HashSet<i64>,
 }
 
 pub struct Store {
     db: Mutex<Connection>,
-    live: Mutex<HashMap<i64, Live>>,
+    live: Mutex<Presence>,
     pub events: broadcast::Sender<Event>,
     pub limits: Limits,
+    pub online_for: Duration,
     pub instance: String,
     /// Redacted text may still be in the write-ahead log.
     erasing: AtomicBool,
@@ -198,10 +210,27 @@ impl Store {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
-        let store = Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), instance, erasing: AtomicBool::new(true) };
+        let store = Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), online_for: ONLINE_FOR, instance, erasing: AtomicBool::new(true) };
         // The last run may have ended between a redaction and its clean-up.
         store.finish_erasing();
+        store.recall_online()?;
         Ok(store)
+    }
+
+    /// A restart should not make everybody who was just here look offline.
+    fn recall_online(&self) -> Res<()> {
+        let now = Utc::now();
+        let db = self.db();
+        let mut recent = db.prepare("SELECT s.id, s.user_id, s.last_used_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.revoked_at IS NULL AND u.suspended_at IS NULL AND s.last_used_at > ?1")?;
+        let mut rows = recent.query([stamp(now - TimeDelta::minutes(2))])?;
+        let mut live = self.live();
+        while let Some(r) = rows.next()? {
+            let at = DateTime::parse_from_rfc3339(&r.get::<_, String>(2)?).map_err(internal)?;
+            let command = (now - at.to_utc()).to_std().ok().and_then(|ago| Instant::now().checked_sub(ago));
+            live.sessions.insert(r.get(0)?, Live { user: r.get(1)?, command, ..Live::default() });
+        }
+        self.announce(&mut live);
+        Ok(())
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
@@ -209,7 +238,7 @@ impl Store {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn live(&self) -> MutexGuard<'_, HashMap<i64, Live>> {
+    fn live(&self) -> MutexGuard<'_, Presence> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -234,11 +263,16 @@ impl Store {
         if command.auth == Auth::Admin && !me.admin {
             return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
         }
-        self.touch(me.id, me.session);
+        // Holding a line open is not a command; the connection counts while it lasts.
+        let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
+        if !polling {
+            self.touch(me.id, me.session);
+        }
         let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false };
 
         if request.dry_run {
-            let preview = run(&mut ctx, &request.args)?;
+            let mut preview = run(&mut ctx, &request.args)?;
+            self.add_online(&tx, &mut preview)?;
             let notice = ctx.notice()?;
             // Dropping the transaction undoes everything the preview did.
             return Ok(with_notice(json!({ "dry_run": true, "preview": preview }), notice));
@@ -248,6 +282,11 @@ impl Store {
             Some(key) => ctx.once(op, key, &request.args, run)?,
             None => (run(&mut ctx, &request.args)?, false),
         };
+        self.add_online(&tx, &mut result)?;
+        if polling && request.args.flag("once") && result["data"].as_array().is_some_and(|d| !d.is_empty()) {
+            // `wait` ends here, and its user has something to do.
+            self.touch(ctx.me.id, ctx.me.session);
+        }
         if cfg!(debug_assertions) && !replayed {
             registry::conforms(command.returns, &result).map_err(|e| internal(format!("{op} does not match its schema: {e}")))?;
         }
@@ -274,67 +313,104 @@ impl Store {
         let tx = db.transaction()?;
         let me = authenticate(&tx, token, Utc::now())?;
         tx.commit()?;
-        self.touch(me.id, me.session);
         Ok(me)
     }
 
+    /// Note a command, which keeps its user online for a while.
     fn touch(&self, user: i64, session: i64) {
         let mut live = self.live();
-        let entry = live.entry(session).or_default();
+        let entry = live.sessions.entry(session).or_default();
         entry.user = user;
-        entry.seen = Some(Instant::now());
+        entry.command = Some(Instant::now());
+        self.announce(&mut live);
     }
 
     pub fn emit(&self, body: Value) {
         let _ = self.events.send(Event { to: None, body });
     }
 
-    /// Count a live connection. Returns whether the user just started listening.
-    pub fn connect(&self, me: &Actor) -> bool {
+    /// Count a live connection. `web` marks the session as the web app's: its requests go on
+    /// by themselves, so only the connection says whether anybody is there.
+    pub fn connect(&self, me: &Actor, web: bool) {
         let mut live = self.live();
-        let before = live.values().any(|l| l.user == me.id && l.connections > 0);
-        let entry = live.entry(me.session).or_default();
+        let entry = live.sessions.entry(me.session).or_default();
         entry.user = me.id;
+        entry.web |= web;
         entry.connections += 1;
-        !before
+        self.announce(&mut live);
     }
 
-    /// Returns whether the user just stopped listening.
-    pub fn disconnect(&self, me: &Actor) -> bool {
+    pub fn disconnect(&self, me: &Actor) {
         let mut live = self.live();
-        if let Some(entry) = live.get_mut(&me.session) {
+        if let Some(entry) = live.sessions.get_mut(&me.session) {
             entry.connections = entry.connections.saturating_sub(1);
-            entry.seen = Some(Instant::now());
         }
-        !live.values().any(|l| l.user == me.id && l.connections > 0)
+        self.announce(&mut live);
     }
 
-    fn presence(&self, user: i64) -> &'static str {
-        let live = self.live();
-        let mine = || live.values().filter(|l| l.user == user);
-        if mine().any(|l| l.connections > 0) {
-            "listening"
-        } else if mine().any(|l| l.seen.is_some_and(|t| t.elapsed() < ACTIVE)) {
-            "active"
-        } else {
-            "offline"
+    /// Remember when somebody was last here, for when they are not.
+    pub fn save_last_seen(&self, me: &Actor) {
+        let _ = self.db().execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(Utc::now()), me.id]);
+    }
+
+    /// Tell everyone if somebody came online or went offline. People also go offline by
+    /// doing nothing, so the daemon calls this regularly.
+    pub fn check_online(&self) {
+        self.announce(&mut self.live());
+    }
+
+    fn announce(&self, live: &mut Presence) {
+        let online = live.sessions.values().filter(|l| self.is_online(l)).map(|l| l.user).collect();
+        if live.announced != online {
+            live.announced = online;
+            self.emit(json!({ "type": "online" }));
         }
+    }
+
+    fn is_online(&self, session: &Live) -> bool {
+        session.connections > 0 || (!session.web && session.command.is_some_and(|t| t.elapsed() < self.online_for))
+    }
+
+    /// Whether any session of `user` is online, and when they last did something if that is
+    /// known better than the database does.
+    fn online(&self, user: i64) -> (bool, Option<DateTime<Utc>>) {
+        let live = self.live();
+        let mine = || live.sessions.values().filter(|l| l.user == user);
+        let idle = if mine().any(|l| l.connections > 0) { Some(Duration::ZERO) } else { mine().filter_map(|l| l.command).map(|t| t.elapsed()).min() };
+        (mine().any(|l| self.is_online(l)), idle.and_then(|d| TimeDelta::from_std(d).ok()).map(|d| Utc::now() - d))
     }
 
     pub fn is_listening(&self, user: i64) -> bool {
-        self.presence(user) == "listening"
+        self.live().sessions.values().any(|l| l.user == user && l.connections > 0)
     }
 
     fn session_listening(&self, session: i64) -> bool {
-        self.live().get(&session).is_some_and(|l| l.connections > 0)
+        self.live().sessions.get(&session).is_some_and(|l| l.connections > 0)
     }
 
     fn online_users(&self) -> Vec<i64> {
-        self.live().values().filter(|l| l.connections > 0 || l.seen.is_some_and(|t| t.elapsed() < ACTIVE)).map(|l| l.user).collect()
+        self.live().sessions.values().filter(|l| self.is_online(l)).map(|l| l.user).collect()
     }
 
     fn forget_sessions(&self, sessions: &[i64]) {
-        self.live().retain(|id, _| !sessions.contains(id));
+        let mut live = self.live();
+        live.sessions.retain(|id, _| !sessions.contains(id));
+        self.announce(&mut live);
+    }
+
+    /// Say which of the people a result says were notified are online. Worked out for every
+    /// answer, so a replayed one is right too.
+    fn add_online(&self, tx: &Connection, result: &mut Value) -> Res<()> {
+        let Some(names) = result["notified"].as_array() else { return Ok(()) };
+        let mut online = Vec::new();
+        for name in names {
+            let id = tx.query_row("SELECT id FROM users WHERE name = ?1", [name.as_str()], |r| r.get(0))?;
+            if self.online(id).0 {
+                online.push(name.clone());
+            }
+        }
+        result["notified_online"] = online.into();
+        Ok(())
     }
 }
 
