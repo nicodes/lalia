@@ -103,6 +103,8 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .bar h1 { white-space: nowrap; }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 1rem 1.4rem; }
 .disconnected { padding: 0.5rem 1.4rem; background: var(--signal-fill); color: #fff; font-size: 0.9rem; }
+.upgraded { display: flex; align-items: center; gap: 0.9rem; padding: 0.45rem 1.4rem; border-bottom: 1px solid var(--line); background: var(--wash); font-size: 0.9rem; }
+.upgraded p { flex: 1; min-width: 0; }
 .starting { display: grid; place-content: center; justify-items: center; height: 100dvh; color: var(--soft); }
 .empty { padding: 2.5rem 1.4rem; color: var(--soft); max-width: 46ch; }
 .empty h2 { color: var(--ink); margin-bottom: 0.25rem; }
@@ -348,7 +350,7 @@ legend { padding: 0; font-size: 0.85rem; font-weight: 600; }
   .bar :is(button, .button) { padding-inline: 0.55rem; font-size: 0.9rem; }
   .bar:has(.switch, .primary) p { display: none; }
   .bar:has(.primary) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-  .scroll, .composer, .board, .filter-bar { padding-inline: 1rem; }
+  .scroll, .composer, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }
   .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }

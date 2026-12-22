@@ -1,5 +1,5 @@
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { call, type Channel, type Delivery, type Message, type Page } from "./api";
 import { NewTicket } from "./board";
 import { live, onChange } from "./live";
@@ -31,6 +31,9 @@ export function ChannelPage() {
   });
   const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const toEnd = () => queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight));
+  // A notice above or a growing draft below takes room; keep the newest message in sight.
+  const room = new ResizeObserver(() => atEnd() && toEnd());
+  onCleanup(() => room.disconnect());
   const list = (args: object) => call<Page<Message>>("message.list", { channel: String(id()), limit: PAGE, full: true, ...args });
 
   // Counts redactions, so that text fetched before one is never shown after it.
@@ -158,7 +161,7 @@ export function ChannelPage() {
           <Menu label="More actions"><button onClick={() => put("archive")}>Archive channel</button></Menu>
         </Show>
       </header>
-      <div class="scroll" ref={scroller}>
+      <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
         <Show when={earlier()}><button class="link more" onClick={loadEarlier}>Show earlier messages</button></Show>
         <Show when={messages()}>
           {(all) => (

@@ -13,6 +13,7 @@ import { BoardsPage, ChannelsPage, PeoplePage, SearchPage, TicketsPage } from ".
 import { SessionContext, Toast, attempt, Avatar, byPresence } from "./shared";
 import { SignIn } from "./signin";
 import { TicketPage } from "./ticket";
+import { UpgradeNotice } from "./upgrade";
 
 function Shell(props: RouteSectionProps) {
   const session = () => token() ?? undefined;
@@ -74,6 +75,7 @@ function Shell(props: RouteSectionProps) {
               <Show when={!connected()}>
                 <p class="disconnected" role="alert"><strong>Not connected.</strong> What you see may be old. Nothing is lost: Lalia catches up as soon as the daemon answers.</p>
               </Show>
+              <UpgradeNotice />
               {props.children}
             </main>
             <nav class="tabs" aria-label="Main">
