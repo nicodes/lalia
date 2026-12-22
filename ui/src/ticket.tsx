@@ -58,9 +58,10 @@ export function TicketPage() {
                 const done = await act("ticket.update", { title: form.get("title"), description: form.get("description") });
                 if (done) { sayDelivery(done as Delivery); setEditing(false); }
               }}>
-                {/* Read-only while archived, but the draft stays. */}
+                {/* Read-only while archived, but the draft stays. The title is a default, so that
+                    somebody else's change becomes the starting value and never replaces what was typed. */}
                 <fieldset class="stack" disabled={fixed()}>
-                  <label>Title<input name="title" required maxLength={200} value={t().title} /></label>
+                  <label>Title<input name="title" required maxLength={200} ref={(e) => createEffect(() => (e.defaultValue = t().title))} /></label>
                   <label>Description<textarea name="description" rows="10">{t().description}</textarea></label>
                 </fieldset>
                 <div class="row"><button class="primary" disabled={fixed()}>Save</button><button type="button" onClick={() => setEditing(false)}>Cancel</button></div>
