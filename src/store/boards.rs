@@ -184,7 +184,8 @@ fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position
 // Tickets
 
 const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description, a.name, u.name,
-    (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id
+    (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id,
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id)
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
     JOIN users u ON u.id = t.author_id LEFT JOIN users a ON a.id = t.assignee_id";
 
@@ -195,6 +196,7 @@ fn ticket_json(r: &Row, full: bool) -> Res<Value> {
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
         "assignee": r.get::<_, Option<String>>(8)?, "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
+        "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
     }))
 }
 
@@ -274,6 +276,7 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     place(ctx, "tickets", "column_id", column, id, None)?;
     let created = load(ctx, id)?.json;
     record(ctx, id, "created", json!({ "column": created["column"], "assignee": created["assignee"] }))?;
+    tags::change(ctx, id, &[], args.list("tags").unwrap_or_default(), vec![])?;
     describe(ctx, id, assignee.map(|a| (a, "assignment")).into_iter().collect())
 }
 
@@ -293,10 +296,13 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
 }
 
 pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    let board = ctx.container("boards", args.str("board"))?;
+    let board = args.opt("board").map(|board| ctx.container("boards", board)).transpose()?;
     let mut filter = Filter::default();
-    filter.and("t.board_id = ?", board);
+    if let Some(board) = board {
+        filter.and("t.board_id = ?", board);
+    }
     if let Some(column) = args.opt("column") {
+        let board = board.ok_or_else(|| invalid("Give a board when filtering by column.").with("argument", "board"))?;
         filter.and("t.column_id = ?", find_column(ctx, board, column)?);
     }
     if let Some(user) = args.opt("assign") {
@@ -305,8 +311,26 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if args.flag("unassigned") {
         filter.raw("t.assignee_id IS NULL");
     }
+    for tag in args.list("tags").unwrap_or_default() {
+        filter.and("EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?)", tag.to_owned());
+    }
     let full = args.flag("full");
     ctx.page(args, TICKET, "t.id", filter, false, |_, r| ticket_json(r, full))
+}
+
+pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    if !ticket.json["redacted_at"].is_null() {
+        return Err(Error::new("CONFLICT", "A redacted ticket cannot be tagged."));
+    }
+    let add = args.list("add").unwrap_or_default();
+    let remove = args.list("remove").unwrap_or_default();
+    if add.is_empty() && remove.is_empty() {
+        return Err(invalid("Give tags to `add`, `remove` or both."));
+    }
+    let current = ticket.json["tags"].as_array().map_or(&[][..], Vec::as_slice);
+    tags::change(ctx, ticket.id, current, add, remove)?;
+    Ok(load(ctx, ticket.id)?.json)
 }
 
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {

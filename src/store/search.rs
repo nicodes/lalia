@@ -50,6 +50,9 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
         return Err(not_found(format!("The {kind} {id}")));
     }
+    if kind == "ticket" {
+        ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
+    }
     ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
 
     let copies: Vec<i64> = ctx
@@ -91,11 +94,15 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
         }
     }
     if kind == "ticket" {
-        // Everything else in the history is names and IDs.
         tx.execute(
             "UPDATE ticket_events SET data = json_set(data, '$.reason', ?1)
              WHERE ticket_id = ?2 AND type = 'force_released' AND json_extract(data, '$.reason') IS NOT NULL AND created_at <= ?3",
             params![ERASED, id, until],
+        )?;
+        tx.execute(
+            "UPDATE ticket_events SET data = '{\"added\":[],\"removed\":[]}'
+             WHERE ticket_id = ?1 AND type = 'tagged' AND created_at <= ?2",
+            params![id, until],
         )?;
     }
     Ok(())
@@ -121,7 +128,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
     }
     if result["id"] == id {
         let Some(fields) = result.as_object_mut() else { return false };
-        for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([]))] {
+        for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])), ("tags", json!([]))] {
             if let Some(value) = fields.get_mut(name) {
                 *value = erased;
             }

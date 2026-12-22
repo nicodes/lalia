@@ -21,6 +21,7 @@ pub enum Kind {
     Int(i64, i64),
     Flag,
     Csv,
+    Tags,
     Choices(&'static [&'static str]),
     Choice(&'static [&'static str]),
     Time,
@@ -211,8 +212,13 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket create", User, Write, vec![
             board(), need("title", Line(200), "Short summary"), opt("description", Text, "Markdown"),
             opt("assign", Line(33), "Assign to this user"), opt("column", Line(80), "Column name or ID (default: the first)"),
+            opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
         ], "ticket & delivery", "Create a ticket"),
-        cmd("ticket list", User, Read, paged(vec![board(), opt("column", Line(80), "Column name or ID"), opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets nobody holds")]), "page<ticket>", "List a board's tickets"),
+        cmd("ticket list", User, Read, paged(vec![
+            Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
+            opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets nobody holds"),
+            opt("tags", Tags, "Only tickets with all of these tags"),
+        ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket in full"),
         cmd("ticket update", User, Write, vec![id("Ticket ID"), opt("title", Line(200), "New title"), opt("description", Text, "New Markdown")], "ticket & delivery", "Edit a ticket"),
         cmd("ticket move", User, Write, vec![id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)")], "ticket", "Move a ticket to a column or position"),
@@ -223,6 +229,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "Read a ticket's comments, oldest first, in full"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
+        cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
+        cmd("tag list", User, Read, vec![
+            opt("board", Line(80), "Only count tickets on this board"),
+            opt("limit", Int(1, 100), "Records per page (default 20)"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
+        ], "page<tag_count>", "List tags in use, alphabetically, with ticket counts"),
         // Inbox and delivery
         cmd("inbox list", User, Read, ranged(vec![
             opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), from(), kinds(),
@@ -280,9 +291,10 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),
-        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?")]),
+        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]")]),
+    ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?")]),
-    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted"),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted|tagged"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment]"), ("from", "string"), ("source", "source"),
@@ -449,19 +461,33 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         Kind::Int(min, max) => value.as_i64().filter(|n| (min..=max).contains(n)).map(Value::from).ok_or_else(|| bad(&format!("a whole number from {min} to {max}"))),
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
-        Kind::Csv | Kind::Choices(_) => {
-            let items: Vec<String> = match &value {
+        Kind::Csv | Kind::Choices(_) | Kind::Tags => {
+            let mut items: Vec<String> = match &value {
                 Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
                 Value::Array(a) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>().ok_or_else(|| bad("a list of text"))?,
                 _ => return Err(bad("a comma-separated list")),
             };
-            if items.is_empty() || items.len() > 50 || items.iter().any(String::is_empty) {
+            if items.len() > 50 || (param.kind != Kind::Tags && (items.is_empty() || items.iter().any(String::is_empty))) {
                 return Err(bad("a list without empty entries"));
             }
             if let Kind::Choices(options) = param.kind
                 && !items.iter().all(|i| options.contains(&i.as_str()))
             {
                 return Err(bad(&format!("any of {}", options.join(", "))));
+            }
+            if param.kind == Kind::Tags {
+                for tag in &mut items {
+                    tag.make_ascii_lowercase();
+                    if tag.len() > 40
+                        || !tag.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                        || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"-:._/".contains(&b))
+                    {
+                        return Err(invalid(format!("Invalid tag `{tag}`: use 1 to 40 letters, digits or -:._/, starting with a letter or digit."))
+                            .with("argument", param.name).with("tag", tag.as_str()));
+                    }
+                }
+                items.sort_unstable();
+                items.dedup();
             }
             Ok(items.into())
         }
@@ -530,6 +556,7 @@ fn describe(c: &Command) -> Value {
             Kind::Int(min, max) => ("integer", json!({ "minimum": min, "maximum": max })),
             Kind::Flag => ("boolean", json!({ "default": false })),
             Kind::Csv => ("list", json!({ "separator": "," })),
+            Kind::Tags => ("list", json!({ "separator": ",", "item_pattern": "^[a-z0-9][a-z0-9.:_/-]{0,39}$", "normalization": "trim and lowercase" })),
             Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),
             Kind::Choice(o) => ("string", json!({ "values": o })),
             Kind::Time => ("time", json!({})),

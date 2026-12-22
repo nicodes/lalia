@@ -77,6 +77,7 @@ fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
                 "channel" => "Create and find channels",
                 "message" => "Talk in channels",
                 "board" | "column" => "Set up Kanban boards",
+                "tag" => "Find tags in use",
                 "ticket" => "Track, claim and discuss work",
                 "inbox" => "Your permanent notifications",
                 "admin" => "For administrators",
