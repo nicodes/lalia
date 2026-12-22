@@ -231,34 +231,47 @@ fn wait_wakes_for_old_and_new() {
     let w = World::new("wait");
     w.team(&["atlas", "hermes"]);
     w.ok(&["--as", "atlas", "board", "create", "Launch"]);
-    // Unread items come first, oldest first, and waiting does not mark them.
+    // Catch up in one batch, grouping even across a rename and across ticket
+    // assignments and comments. Waiting never marks anything.
     w.send("atlas", "@hermes one");
-    w.send("atlas", "@hermes two");
-    let first = w.ok(&["--as", "hermes", "wait"]);
-    assert_eq!((&first["content"], &first["inbox"]), (&json!("@hermes one"), &json!({ "unread": 2, "listening": false })));
-    assert_eq!(w.ok(&["--as", "hermes", "wait"])["id"], first["id"], "unhandled items come back");
-    // Either way of moving on works.
-    assert_eq!(w.ok(&["--as", "hermes", "wait", "--after", "1"])["content"], "@hermes two");
-    w.ok(&["--as", "hermes", "inbox", "read", "1"]);
-    assert_eq!(w.ok(&["--as", "hermes", "wait"])["content"], "@hermes two");
-    assert_eq!(w.ok(&["--as", "hermes", "wait", "--after", "0"])["content"], "@hermes one", "a cursor ignores read state");
-    w.ok(&["--as", "hermes", "inbox", "read-all"]);
+    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes"]);
+    w.ok(&["--as", "atlas", "channel", "update", "general", "--name", "team"]);
+    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes two"]);
+    w.ok(&["--as", "atlas", "ticket", "comment", "1", "A comment"]);
+    let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes", "wait"][..], extra].concat());
+    let first = wait(&[]);
+    let ids = |group: &Value| group["notifications"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(first["inbox"], json!({ "unread": 4, "listening": false }));
+    assert_eq!(first["groups"][0]["channel"], "team");
+    assert_eq!(ids(&first["groups"][0]), [1, 3]);
+    assert_eq!(first["groups"][1]["ticket_id"], 1);
+    assert_eq!(ids(&first["groups"][1]), [2, 4]);
+    assert_eq!(wait(&[]), first, "unhandled items come back");
+    assert_eq!(w.run(&["--as", "hermes", "wait", "--read", "2,999"]).code, 5);
+    assert_eq!(wait(&[]), first, "invalid acknowledgments are atomic");
 
-    // A16, second half: timing out changes nothing, and filters hold while waiting.
+    // Acknowledgement is exact, and a newer arrival is still unread.
+    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes newer"]);
+    let remaining = wait(&["--read", "2,4"]);
+    assert_eq!(ids(&remaining["groups"][0]), [1, 3, 5]);
+    assert_eq!(wait(&["--read", "2,4"]), remaining, "acknowledgments are retryable");
+    assert_eq!(ids(&wait(&["--after", "1"])["groups"][0]), [2, 4], "a cursor ignores read state");
+
+    // Acknowledgments take effect even if the command then times out; the
+    // notification filter applies only to what it returns.
     let started = Instant::now();
-    let waiting = w.command(&["--as", "hermes", "wait", "--type", "assignment", "--timeout", "2"]).spawn().unwrap();
+    let waiting = w.command(&["--as", "hermes", "wait", "--read", "1,3,5", "--type", "assignment", "--timeout", "2"]).spawn().unwrap();
     w.until("hermes is listening", || w.listening_sessions("hermes") == 1);
-    w.send("atlas", "@hermes three");
+    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes three"]);
     let out = finish(waiting);
     assert_eq!((out.code, out.err["error"]["code"].as_str()), (7, Some("TIMEOUT")));
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(w.ok(&["--as", "hermes", "inbox", "count"])["unread"], 1);
 
-    w.ok(&["--as", "hermes", "inbox", "read-all"]);
-    let waiting = w.command(&["--as", "hermes", "wait", "--type", "assignment"]).spawn().unwrap();
+    let waiting = w.command(&["--as", "hermes", "wait", "--read", "6", "--type", "assignment"]).spawn().unwrap();
     w.until("hermes is listening", || w.listening_sessions("hermes") == 1);
     w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes"]);
-    assert_eq!(finish(waiting).out["reasons"], json!(["assignment"]));
+    assert_eq!(finish(waiting).out["groups"][0]["notifications"][0]["reasons"], json!(["assignment"]));
 }
 
 /// The core of v0: everybody who listens gets exactly what is theirs, in every session,
@@ -303,7 +316,7 @@ fn listeners_get_their_own_notifications_across_a_restart() {
 
     let expect = |parts: &[&str]| ["first", "second", "third"].iter().flat_map(|t| parts.iter().map(move |p| p.replace('%', t))).collect::<Vec<_>>();
     for (name, listener, parts) in [
-        ("atlas", &atlas, &["% b", "@atlas @hermes % c", "% e"][..]),
+        ("atlas", &atlas, &["% b", "@atlas @hermes % c"][..]),
         ("hermes", &hermes, &["@hermes % a", "@atlas @hermes % c"]),
         ("hermes too", &hermes_too, &["@hermes % a", "@atlas @hermes % c"]),
         ("iris", &iris, &["% d", "% e"]),
@@ -515,6 +528,12 @@ fn a_replay_keeps_what_was_unread_when_it_began() {
     for _ in 0..58 {
         w.send("atlas", &long);
         w.ok(&["--as", "atlas", "ticket", "comment", "1", &long]);
+    }
+    let batch = w.ok(&["--as", "hermes", "wait"]);
+    for group in batch["groups"].as_array().unwrap() {
+        let notifications = group["notifications"].as_array().unwrap();
+        assert_eq!(notifications.len(), 58, "wait is not limited to a page");
+        assert_eq!(notifications[0]["content"], long);
     }
     let mut listener = w.command(&["--as", "hermes", "listen", "--include-unread"]).spawn().unwrap();
     let mut out = BufReader::new(listener.stdout.take().unwrap());

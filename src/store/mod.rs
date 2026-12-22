@@ -189,6 +189,7 @@ fn handler(op: &str) -> Option<Handler> {
         "inbox.read" => inbox::read,
         "inbox.unread" => inbox::unread,
         "inbox.read-all" => inbox::read_all,
+        "inbox.acknowledge" => inbox::acknowledge,
         "inbox.next" => inbox::next,
         "search" => search::all,
         "message.search" => search::in_messages,

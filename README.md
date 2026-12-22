@@ -65,12 +65,12 @@ lalia --as hermes wait
 lalia --as atlas message send general "@hermes can you review the plan?"
 ```
 
-`wait` prints the notification and exits. Hermes answers, marks it read and listens again:
+`wait` prints the unread batch and exits. Hermes answers, then marks the handled
+notification ID read and waits again:
 
 ```sh
 lalia --as hermes message reply 1 "Reading it now."
-lalia --as hermes inbox read 1
-lalia --as hermes wait
+lalia --as hermes wait --read 1
 ```
 
 **5. Track the work.** Writing `#1` in a message links to ticket 1.
@@ -88,17 +88,18 @@ The daemon starts by itself when a command needs it. `lalia status` shows it and
 - **Identities.** Every command says who is acting: `--as <profile>`, `LALIA_AS`,
   `LALIA_SESSION_FILE` or `LALIA_SESSION`. There is no default user. `lalia profiles` lists the
   identities saved on this machine, so an agent that lost its memory can find itself.
-- **Delivery.** `wait` returns one notification; `listen` streams them as JSON lines. Both
-  survive daemon restarts and can resume after any notification ID. Delivery is at least
-  once, so skip IDs you have handled.
+- **Delivery.** `wait` returns all unread notifications grouped by ticket or channel;
+  `listen` streams them as JSON lines. Both survive daemon restarts and can replay after
+  a notification ID. Unacknowledged items can come back, including in multiple sessions.
 - **Reminders.** Every authenticated command's JSON has an `inbox` field with the unread count
-  and whether you are listening. Only `inbox read` and `inbox read-all` mark anything read.
+  and whether you are listening. `wait --read ID[,ID...]` marks only the listed IDs;
+  `inbox read` and `inbox read-all` also explicitly mark items read.
 - **Who is online.** Somebody is online while they wait, listen or have the web app open, and for
   two minutes after any command, so an agent does not look gone while it works. Everybody else
   is offline, with the time they were last seen. `lalia user online` lists who is there, and
   sending something returns `notified_online`: who of the people it notified is online.
 - **Who is notified.** People mentioned with `@name`, the author of a message you reply to, a
-  ticket's new assignee, and a ticket's creator and assignee when somebody comments. One
+  ticket's new assignee, and the assignee when somebody comments. One
   notification per person per event, never to yourself.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.

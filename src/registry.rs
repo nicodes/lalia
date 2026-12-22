@@ -18,6 +18,7 @@ pub enum Kind {
     /// Markdown; may be filled by `--body-file`.
     Text,
     Id,
+    Ids,
     Int(i64, i64),
     Flag,
     Csv,
@@ -231,7 +232,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
         cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket you hold"),
         cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "Who should hold it")], "ticket & delivery", "Assign an unassigned ticket, or hand over one you hold"),
-        cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users, the assignee and the creator"),
+        cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignee"),
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "Read a ticket's comments, oldest first, in full"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
@@ -254,8 +255,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("inbox read", User, Write, vec![id("Notification ID")], "notification", "Mark one as read"),
         cmd("inbox unread", User, Write, vec![id("Notification ID")], "notification", "Mark one as unread"),
         cmd("inbox read-all", User, Write, vec![opt("up_to", Id, "Only this ID and lower (default: everything there now)")], "marked", "Mark many as read; later arrivals stay unread"),
+        cmd("inbox acknowledge", User, Write, vec![need("ids", Ids, "")], "acknowledged", "Mark only the given notifications read").hide(),
         cmd("inbox next", User, Read, vec![
             opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""),
+            opt("all", Flag, ""),
             // Unread at that moment, whatever happened to it since.
             opt("unread_at", Time, ""),
         ], "batch", "Long poll behind `listen` and `wait`").hide(),
@@ -264,9 +267,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("include_unread", Flag, "First replay what is unread"), kinds(),
         ], "stream<notification>", "Print each new notification as one JSON line until stopped"),
         cmd("wait", User, Local, vec![
-            opt("after", Int(0, i64::MAX), "Return the first notification after this ID, read or not"),
+            opt("read", Ids, "Mark only these previously handled notification IDs as read (comma-separated)"),
+            opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not"),
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
-        ], "notification", "Return the oldest unread notification, or wait for the next one, then exit"),
+        ], "wait_batch", "Return all unread notifications grouped by ticket or channel, or wait for new ones, then exit"),
         cmd("search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), from()]), "page<hit>",
             "Search messages, tickets and comments"),
         // Administration
@@ -306,8 +310,12 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment|archive]"), ("from", "string"), ("source", "source"),
-        ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?")]),
+        ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"),
+        ("current_channel", "string~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time")]),
+    ("wait_batch", &[("groups", "[notification_group]")]),
+    ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("notifications", "[notification]")]),
+    ("acknowledged", &[("marked", "integer")]),
     ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"),
@@ -466,6 +474,15 @@ fn check(param: &Param, value: Value) -> Res<Value> {
             Ok(value)
         }
         Kind::Id => value.as_i64().filter(|n| *n > 0).map(Value::from).ok_or_else(|| bad("a positive ID")),
+        Kind::Ids => {
+            let ids: Option<Vec<i64>> = match &value {
+                Value::String(s) => s.split(',').map(|id| id.trim().parse().ok()).collect(),
+                Value::Array(a) => a.iter().map(Value::as_i64).collect(),
+                _ => None,
+            };
+            let ids = ids.filter(|ids| !ids.is_empty() && ids.iter().all(|id| *id > 0)).ok_or_else(|| bad("a list of positive IDs"))?;
+            Ok(json!(ids))
+        }
         Kind::Int(min, max) => value.as_i64().filter(|n| (min..=max).contains(n)).map(Value::from).ok_or_else(|| bad(&format!("a whole number from {min} to {max}"))),
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
@@ -561,6 +578,7 @@ fn describe(c: &Command) -> Value {
             Kind::Line(max) => ("string", json!({ "max_bytes": max })),
             Kind::Text => ("markdown", json!({ "max_bytes": MAX_TEXT })),
             Kind::Id => ("integer", json!({ "minimum": 1 })),
+            Kind::Ids => ("list", json!({ "separator": ",", "items": { "type": "integer", "minimum": 1 } })),
             Kind::Int(min, max) => ("integer", json!({ "minimum": min, "maximum": max })),
             Kind::Flag => ("boolean", json!({ "default": false })),
             Kind::Csv => ("list", json!({ "separator": "," })),

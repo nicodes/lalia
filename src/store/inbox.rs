@@ -7,7 +7,8 @@ const NOTIFICATION: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content,
           WHEN edited_at > n.created_at THEN 'edited' END FROM messages WHERE id = n.source_id)
       WHEN 'ticket' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM tickets WHERE id = n.source_id)
       ELSE (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
-    END
+    END,
+    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id)
     FROM notifications n JOIN users f ON f.id = n.from_id";
 
 fn json_of(r: &Row, full: bool) -> Res<Value> {
@@ -97,6 +98,27 @@ pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked, "up_to": up_to }))
 }
 
+pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ids = args.0["ids"].to_string();
+    let missing: Option<i64> = ctx.tx.query_row(
+        "SELECT value FROM json_each(?1) WHERE NOT EXISTS (
+            SELECT 1 FROM notifications WHERE id = value AND user_id = ?2
+        ) LIMIT 1",
+        params![ids, ctx.me.id], |r| r.get(0),
+    ).optional()?;
+    if let Some(id) = missing {
+        return Err(not_found(format!("Notification {id}")));
+    }
+    let marked = ctx.tx.execute(
+        "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND id IN (SELECT value FROM json_each(?3))",
+        params![ctx.now, ctx.me.id, ids],
+    )?;
+    if marked > 0 {
+        changed(ctx);
+    }
+    Ok(json!({ "marked": marked }))
+}
+
 /// My newest notification. Every later one of mine has a greater ID.
 fn high_water(ctx: &Ctx) -> Res<i64> {
     Ok(ctx.tx.query_row("SELECT coalesce(max(id), 0) FROM notifications WHERE user_id = ?1", [ctx.me.id], |r| r.get(0))?)
@@ -108,6 +130,25 @@ pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if args.opt_int("after").is_none() && !args.flag("unread") && args.opt("unread_at").is_none() {
         return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now }));
     }
-    let page = ctx.page(args, NOTIFICATION, "n.id", filter(ctx, args)?, false, |_, r| json_of(r, true))?;
-    Ok(json!({ "data": page["data"], "high_water": high_water, "now": ctx.now }))
+    let filter = filter(ctx, args)?;
+    let data = if args.flag("all") {
+        // A wait batch is one snapshot. Resolve channel names through the message so
+        // notifications made before a rename still group with newer ones.
+        let sql = format!("{NOTIFICATION} WHERE {} ORDER BY n.id", filter.clauses.join(" AND "));
+        let mut stmt = ctx.tx.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(filter.values.iter()))?;
+        let mut data = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut notification = json_of(row, true)?;
+            if let Some(channel) = row.get::<_, Option<String>>(8)? {
+                notification["current_channel"] = channel.into();
+            }
+            data.push(notification);
+        }
+        json!(data)
+    } else {
+        let mut page = ctx.page(args, NOTIFICATION, "n.id", filter, false, |_, r| json_of(r, true))?;
+        page["data"].take()
+    };
+    Ok(json!({ "data": data, "high_water": high_water, "now": ctx.now }))
 }

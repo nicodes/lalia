@@ -126,7 +126,8 @@ impl Client {
         }
         let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| failed(format!("The daemon did not answer: {e}")))?;
         let status = response.status();
-        let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| failed(format!("The answer was cut short: {e}")))?;
+        let limit = if url.ends_with("/inbox.next") && body["all"] == true { u64::MAX } else { 64 << 20 };
+        let bytes = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| failed(format!("The answer was cut short: {e}")))?;
         let value: Value = serde_json::from_slice(&bytes).map_err(internal)?;
         if status.is_success() {
             return Ok(value);

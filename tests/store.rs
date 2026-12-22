@@ -203,16 +203,17 @@ fn tickets_notify_the_people_involved() {
     assert_eq!(iris.inbox()[0]["reasons"], json!(["mention"]));
 
     let c = iris.ok("ticket.comment", json!({ "id": t["id"], "body": "@hermes a question" }));
-    assert_eq!(c["notified"], json!(["hermes", "atlas"]));
+    assert_eq!(c["notified"], json!(["hermes"]));
     assert_eq!(hermes.inbox()[1]["reasons"], json!(["mention", "comment"]));
-    assert_eq!(atlas.inbox()[0]["reasons"], json!(["comment"]));
-    // The commenter is never told about their own comment.
-    assert_eq!(hermes.ok("ticket.comment", json!({ "id": t["id"], "body": "answer" }))["notified"], json!(["atlas"]));
-    // Creator and assignee being one person still means one notification.
+    assert!(atlas.inbox().is_empty(), "the creator is not notified by default");
+    assert_eq!(hermes.ok("ticket.comment", json!({ "id": t["id"], "body": "answer" }))["notified"], json!([]));
+    assert_eq!(hermes.ok("ticket.comment", json!({ "id": t["id"], "body": "@atlas answer" }))["notified"], json!(["atlas"]));
+    assert_eq!(atlas.inbox()[0]["reasons"], json!(["mention"]));
+    // A creator who holds the ticket is notified as its assignee.
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Mine" }));
     atlas.ok("ticket.claim", json!({ "id": 2 }));
     assert_eq!(iris.ok("ticket.comment", json!({ "id": 2, "body": "hello" }))["notified"], json!(["atlas"]));
-    assert_eq!(atlas.inbox().len(), 3);
+    assert_eq!(atlas.inbox().len(), 2);
 }
 
 /// A08
