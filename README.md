@@ -106,6 +106,9 @@ The daemon starts by itself when a command needs it. `lalia status` shows it and
   discussions belong in a ticket's comments.
 - **For programs.** `lalia schema` describes every command, result, error and exit code.
   Changes accept `--idempotency-key` and `--dry-run`.
+- **CLI output.** Message, ticket and comment writes preview long text. Add `--full` to
+  print the complete text. `ticket comments` shows newest first; use `--order asc` for
+  chronological order.
 
 ### For administrators
 

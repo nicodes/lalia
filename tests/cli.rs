@@ -414,6 +414,48 @@ fn a_move_and_its_note_commit_together() {
     assert_eq!(events, ["created", "moved", "commented", "commented"]);
 }
 
+#[test]
+fn write_previews_keep_ids_and_comments_default_to_newest() {
+    let w = World::new("previews");
+    w.team(&["atlas", "hermes"]);
+    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    let long = "é".repeat(201);
+    let send = w.send("atlas", &long);
+    assert_eq!(send["id"], 1);
+    assert_eq!(send["body"], "é".repeat(200));
+    assert_eq!(send["truncated"], true);
+    let schema = w.ok(&["schema", "message", "send"]);
+    assert!(schema.to_string().contains("\"name\":\"full\""));
+    let args = json!({ "channel": "general", "body": long, "full": true }).to_string();
+    let full_send = w.ok(&["--as", "atlas", "message", "send", "--json", &args]);
+    assert_eq!(full_send["body"], long);
+    assert_eq!(full_send["truncated"], false);
+    let create = w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
+    assert_eq!(create["id"], 1);
+    assert_eq!(create["description"], "é".repeat(200));
+    assert_eq!(create["truncated"], true);
+    assert_eq!(w.ok(&["--as", "atlas", "ticket", "view", "1"])["description"], long);
+
+    let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas", "ticket", "comment", "1", &long][..], extra].concat());
+    let preview = comment(&["--dry-run"]);
+    assert_eq!(preview["preview"]["truncated"], true);
+    let first = comment(&[]);
+    let second = comment(&["--full"]);
+    assert_eq!(first["id"], 1);
+    assert_eq!(first["body"], "é".repeat(200));
+    assert_eq!(first["truncated"], true);
+    assert_eq!(second["body"], long);
+    assert_eq!(second["truncated"], false);
+    let comments = |extra: &[&str]| w.ok(&[&["--as", "atlas", "ticket", "comments", "1"][..], extra].concat());
+    let newest = comments(&["--limit", "1"]);
+    assert_eq!(newest["data"][0]["id"], second["id"]);
+    assert_eq!(newest["data"][0]["truncated"], true);
+    let older = comments(&["--cursor", newest["next_cursor"].as_str().unwrap(), "--full"]);
+    assert_eq!(older["data"][0]["id"], first["id"]);
+    assert_eq!(older["data"][0]["body"], long);
+    assert_eq!(comments(&["--order", "asc"])["data"][0]["id"], first["id"]);
+}
+
 /// A13
 #[test]
 fn text_round_trips_and_bad_input_writes_nothing() {

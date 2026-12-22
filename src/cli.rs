@@ -148,11 +148,42 @@ fn run(root: &ArgMatches) -> Res<()> {
     registry::validate(command, input.clone())?;
     let client = call.client()?;
     let identity = Identity::resolve(&client.home, call.profile)?;
-    let mut result = client.call(&command.op(), Some(&identity.token), &call.absolute(input)?).map_err(|e| identity.explain(e))?;
+    let mut input = call.absolute(input)?;
+    let full = input["full"] == true;
+    if command.write_preview().is_some() {
+        // The daemon already returns the full record. Presentation must not change
+        // the request or its idempotency key, including when using an older daemon.
+        input.as_object_mut().expect("validated arguments are an object").remove("full");
+    }
+    let op = command.op();
+    let request = |args: &Value| client.call(&op, Some(&identity.token), args);
+    let mut result = if command.path == "ticket comments" && input["order"].is_null() {
+        let mut descending = input.clone();
+        descending["order"] = "desc".into();
+        match request(&descending) {
+            // A cursor issued before the CLI default changed may belong to the
+            // original ascending query. Let the daemon validate it against that query.
+            Err(e) if input["cursor"].is_string() && e.code == "INVALID_INPUT" && e.extra.get("argument").is_some_and(|a| a == "cursor") => request(&input),
+            result => result,
+        }
+    } else {
+        request(&input)
+    }.map_err(|e| identity.explain(e))?;
     if command.op() == "auth.revoke" && result["current"] == true {
         identity.forget(&client.home)?;
     }
+    call.preview_text(&mut result, full);
     call.print(&mut result)
+}
+
+fn shorten(record: &mut Value, field: &str) {
+    if let Some(text) = record[field].as_str() {
+        let (preview, truncated) = crate::store::preview(text, false);
+        if truncated {
+            record[field] = preview.into();
+            record["truncated"] = true.into();
+        }
+    }
 }
 
 impl Call<'_> {
@@ -232,6 +263,18 @@ impl Call<'_> {
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
             Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
             None => Ok(()),
+        }
+    }
+
+    fn preview_text(&self, result: &mut Value, full: bool) {
+        if self.command.path == "ticket comments" && !full {
+            result["data"].as_array_mut().into_iter().flatten().for_each(|comment| shorten(comment, "body"));
+        }
+        if let Some(field) = self.command.write_preview()
+            && !full
+        {
+            let record = if result["dry_run"] == true { &mut result["preview"] } else { result };
+            shorten(record, field);
         }
     }
 
