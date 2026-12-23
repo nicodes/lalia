@@ -968,7 +968,7 @@ impl Ctx<'_> {
             &format!("SELECT created_at FROM {table} WHERE author_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2"),
             &[&self.me.id, &(self.store.limits.posts_per_minute - 1)],
             1,
-            || format!("You are posting more than {} items a minute. Wait before posting again.", self.store.limits.posts_per_minute),
+            || format!("Nothing was posted. You are posting more than {} items a minute.", self.store.limits.posts_per_minute),
         )
     }
 
@@ -983,7 +983,7 @@ impl Ctx<'_> {
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,
-                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted."),
+                || format!("Nothing was posted. You have notified @{name} {count} times within {minutes} minutes, which looks like a loop."),
             )?;
         }
         Ok(())
@@ -999,7 +999,7 @@ impl Ctx<'_> {
             return Ok(());
         }
         let seconds = (free_at - self.time).num_seconds() + 1;
-        Err(Error::new("RATE_LIMITED", message()).with("retry_after_seconds", seconds))
+        Err(Error::new("RATE_LIMITED", format!("{} Try again in {seconds} seconds.", message())).with("retry_after_seconds", seconds))
     }
 
     /// Record newly mentioned agents and report undeliverable handles separately.
