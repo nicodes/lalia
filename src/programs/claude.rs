@@ -259,23 +259,28 @@ fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
 /// Codes for a terminal: colors, links and window titles.
 static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("a valid pattern"));
 
-/// A text that has only marks of the program, as their names and contents. A content can
-/// have its own closing tag in it. Any other text is a message, and then nothing may be lost.
+/// A text that has only marks of the program, as their names and contents. Any other text is
+/// a message, and then nothing may be lost. A content can have its own closing tag in it, so
+/// the content ends only where another mark or the end of the text follows. This never tries
+/// a second way, so the time grows only with the length of the text.
 fn marks(text: &str) -> Option<Vec<(&str, &str)>> {
     const NAMES: [&str; 9] = ["command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr",
         "bash-input", "bash-stdout", "bash-stderr", "task-notification"];
-    let text = text.trim();
-    if text.is_empty() {
-        return Some(vec![]);
+    fn open(text: &str) -> Option<(&'static str, &str)> {
+        let rest = text.strip_prefix('<')?;
+        NAMES.into_iter().find_map(|name| Some((name, rest.strip_prefix(name)?.strip_prefix('>')?)))
     }
-    let (name, rest) = text.strip_prefix('<')?.split_once('>')?;
-    let name = NAMES.into_iter().find(|known| *known == name)?;
-    let close = format!("</{name}>");
-    rest.match_indices(&close).find_map(|(end, _)| {
-        let mut found = marks(&rest[end + close.len()..])?;
-        found.insert(0, (name, rest[..end].trim()));
-        Some(found)
-    })
+    let mut found = Vec::new();
+    let mut left = text.trim();
+    while !left.is_empty() {
+        let (name, rest) = open(left)?;
+        let close = format!("</{name}>");
+        let (end, after) = rest.match_indices(&close).map(|(end, _)| (end, rest[end + close.len()..].trim_start()))
+            .find(|(_, after)| after.is_empty() || open(after).is_some())?;
+        found.push((name, rest[..end].trim()));
+        left = after;
+    }
+    Some(found)
 }
 
 /// The title and the details of a notice about background work.
@@ -786,6 +791,10 @@ mod tests {
             "<local-command-stdout>ok</local-command-stdout> And now?", "<local-command-stdout>no end", "[Request interrupted by user] Why? [1]"]
         {
             assert_eq!(shown(user(json!(request))), prompt(request), "other text is a message");
+        }
+        for end in ["end", "</command-args>", "<task-notification>"] {
+            let long = "<command-name></command-name>".repeat(100_000) + end;
+            assert_eq!(shown(user(json!(long))), prompt(&long), "a long text is no problem");
         }
         assert_eq!(shown(user(json!("<command-message>fix</command-message>\n<command-name>/fix</command-name>\n<command-args>remove the </command-args> tag, then deploy</command-args>"))),
             prompt("/fix remove the </command-args> tag, then deploy"));
