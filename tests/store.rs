@@ -2637,4 +2637,11 @@ fn upgrading_from_format_27_adds_direct_messages() {
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
     assert_eq!((&items[0]["content"], items[0].get("from_person"), &items[1]["content"]), (&json!("@hermes keep this"), None, &json!("Hi")));
+    // `wait --direct` gets it like a mention: again only after a while.
+    let next = || hermes.ok("inbox.next", json!({ "unread": true, "fresh": true, "direct": true, "type": "direct" }));
+    assert_eq!((next()["data"].as_array().unwrap().len(), &next()["wakes"]), (1, &json!(1)));
+    hermes.ok("inbox.delivered", json!({ "ids": [2] }));
+    assert_eq!((&next()["data"], &next()["unhandled"]), (&json!([]), &json!([2])));
+    w.sql("UPDATE deliveries SET delivered_at = '2020-01-01T00:00:00.000Z'");
+    assert_eq!(next()["data"][0]["content"], "Hi");
 }
