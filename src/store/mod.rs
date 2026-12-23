@@ -344,7 +344,7 @@ impl Store {
         }
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
-        if command.effect == Effect::Write && crate::transcripts::contains_agent_login(&input) {
+        if command.effect == Effect::Write && crate::transcripts::contains_agent_passcode(&input) {
             return Err(invalid("This text contains a login. Nothing was posted."));
         }
         let mut request = registry::validate(command, input)?;

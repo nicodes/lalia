@@ -358,15 +358,48 @@ fn explicit_logins_do_not_get_posted_or_copied_into_commands() {
     assert_eq!(refused.err["error"]["message"], "This text contains a login. Nothing was posted.");
     assert!(!refused.err.to_string().contains(&login));
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
-    assert_eq!(w.run(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", &body]).code, 2);
+    let passcode = login.split_once(':').unwrap().1;
+    for args in [
+        vec!["message", "send", "general", passcode],
+        vec!["ticket", "create", "Launch", "--title", passcode],
+    ] {
+        let result = w.run(&[&["--as", "atlas-1"][..], &args].concat());
+        assert_eq!(result.err["error"]["message"], "This text contains a login. Nothing was posted.");
+        assert!(!result.err.to_string().contains(passcode));
+    }
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "Example"]);
-    assert_eq!(w.run(&["--as", "atlas-1", "ticket", "comment", "1", &body]).code, 2);
+    for args in [vec!["ticket", "comment", "1", passcode], vec!["ticket", "tag", "1", "--add", passcode]] {
+        let result = w.run(&[&["--as", "atlas-1"][..], &args].concat());
+        assert_eq!(result.err["error"]["message"], "This text contains a login. Nothing was posted.");
+        assert!(!result.err.to_string().contains(passcode));
+    }
     assert!(w.ok(&["--as", "hermes-1", "inbox", "list"])["data"].as_array().unwrap().is_empty());
     w.ok(&["--as", "atlas-1", "message", "send", "general", &format!("@hermes-1 {}", "a".repeat(4000))]);
     let notice = w.ok(&["--as", "hermes-1", "wait"]);
     let command = notice["groups"][0]["notifications"][0]["command"].as_str().unwrap();
     assert!(command.starts_with("lalia inbox view"), "{command}");
     assert!(!command.contains("--as"));
+}
+
+#[test]
+fn terminal_credentials_end_the_cli_session_on_success_and_error() {
+    let w = World::new("cli-session-end");
+    w.ok(&["init", "owner"]);
+    let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+    let active = || db.query_row(
+        "SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.name = 'owner' AND s.revoked_at IS NULL",
+        [], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(active(), 0);
+    assert_eq!(w.ok(&["--as", "owner", "auth", "whoami"])["user"]["admin"], true);
+    assert_eq!(active(), 0);
+    assert_eq!(w.run(&["--as", "owner", "channel", "view", "Missing"]).code, 5);
+    assert_eq!(active(), 0);
+    assert!(w.ok(&["--as", "owner", "auth", "rotate"])["passcode"].is_string());
+    assert_eq!(active(), 0);
+    w.ok(&["auth", "register", "visitor", "--human"]);
+    let open: i64 = db.query_row("SELECT count(*) FROM sessions WHERE revoked_at IS NULL", [], |row| row.get(0)).unwrap();
+    assert_eq!(open, 0);
 }
 
 #[test]

@@ -15,16 +15,15 @@ static LALIA_CREDENTIAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9a-hjkmnp-tv-z]{8}(?:-[0-9a-hjkmnp-tv-z]{8}){3}").unwrap());
 static AGENT_PASSCODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"lp_[0-9a-hjkmnp-tv-z]{20}").unwrap());
-static AGENT_LOGIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_-]{2,33}:lp_[0-9a-hjkmnp-tv-z]{20}").unwrap());
 
-pub(super) fn is_login(text: &str) -> bool {
-    AGENT_LOGIN.is_match(text)
+pub(super) fn contains_agent_passcode(text: &str) -> bool {
+    AGENT_PASSCODE.is_match(text)
 }
 
 pub(super) fn hide_agent_passcodes(text: &str) -> String {
     AGENT_PASSCODE.replace_all(text, HIDDEN).into_owned()
 }
+
 static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     // Match the separator inside the regex so a false prefix cannot consume a
     // later key in the same word. Capture the separator to keep it in the text.

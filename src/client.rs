@@ -16,6 +16,7 @@ pub struct Client {
     pub home: Home,
     fixed_url: Option<String>,
     agent: ureq::Agent,
+    temporary_session: Option<String>,
     pub timeout: Duration,
     /// When whoever is asking wants an answer, whatever it is.
     pub deadline: Option<Instant>,
@@ -45,12 +46,16 @@ impl Client {
     pub fn new(home: Home, timeout: Duration) -> Res<Self> {
         let fixed_url = Self::configured_url()?;
         let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).max_redirects(0).build();
-        Ok(Self { home, fixed_url, agent: config.into(), timeout, deadline: None })
+        Ok(Self { home, fixed_url, agent: config.into(), temporary_session: None, timeout, deadline: None })
     }
 
     /// Whether to drive the daemon's life cycle, or just use the address we were given.
     pub fn is_remote(&self) -> bool {
         self.fixed_url.is_some()
+    }
+
+    pub fn end_on_drop(&mut self, token: &str) {
+        self.temporary_session = Some(token.to_owned());
     }
 
     /// The running daemon for this LALIA_HOME, if there is one.
@@ -187,6 +192,16 @@ impl Client {
         let token = std::fs::read_to_string(self.home.control())?;
         self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout,
             matches!(action, "init" | "stop" | "backup").then_some(action))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(token) = self.temporary_session.take() {
+            // This credential belongs only to this CLI invocation. Do not
+            // start a daemon just to clean it up if the daemon stopped.
+            let _ = self.call_running("auth.logout", Some(&token), &json!({}), Duration::from_secs(2));
+        }
     }
 }
 

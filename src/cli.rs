@@ -190,8 +190,8 @@ fn run(root: &ArgMatches) -> Res<()> {
     }
     // Checked here too, so a mistake costs nothing and never starts a daemon.
     registry::validate(command, input.clone())?;
-    let client = call.client()?;
-    let identity = Identity::resolve(&client, &call)?;
+    let mut client = call.client()?;
+    let identity = Identity::resolve(&mut client, &call)?;
     let daemon = client.start()?;
     let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
     for other in &link_origins {
@@ -464,8 +464,8 @@ impl Call<'_> {
             "ui" => self.ui(args.flag("no_open"))?,
             "open" => {
                 let link = links::Link::parse(args.str("link"))?;
-                let client = self.client()?;
-                let identity = Identity::resolve(&client, self)?;
+                let mut client = self.client()?;
+                let identity = Identity::resolve(&mut client, self)?;
                 let daemon = client.start()?;
                 let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
                 link.check_origin(origin)?;
@@ -549,13 +549,15 @@ impl Call<'_> {
     }
 
     fn init(&self, username: &str) -> Res<Value> {
-        let client = self.client()?;
+        let mut client = self.client()?;
         if client.is_remote() {
             return Err(invalid("Unset LALIA_URL to initialise a local instance."));
         }
         let info = client.start()?;
         let created = client.control(&info, "init", &json!({ "username": username }))?;
-        if created.get("token").is_none() {
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
+        } else {
             // An existing user became the administrator; their credentials are unchanged.
             return Ok(json!({ "username": created["user"]["username"], "user": created["user"], "passcode": null, "login": null, "next": null }));
         }
@@ -574,8 +576,11 @@ impl Call<'_> {
         } else {
             json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))? })
         };
-        let client = self.client()?;
+        let mut client = self.client()?;
         let created = client.call("auth.register", None, &input)?;
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
+        }
         Ok(registration(created))
     }
 
@@ -611,15 +616,19 @@ impl Call<'_> {
     }
 
     fn logout(&self) -> Res<Value> {
-        let client = self.client()?;
-        let identity = Identity::resolve(&client, self)?;
+        let mut client = self.client()?;
+        let identity = Identity::resolve(&mut client, self)?;
         client.call("auth.logout", Some(&identity.token), &json!({}))
     }
 
     fn rotate(&self) -> Res<Value> {
-        let client = self.client()?;
-        let identity = Identity::resolve(&client, self)?;
-        client.call("auth.rotate", Some(&identity.token), &json!({})).map(registration)
+        let mut client = self.client()?;
+        let identity = Identity::resolve(&mut client, self)?;
+        let created = client.call("auth.rotate", Some(&identity.token), &json!({}))?;
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
+        }
+        Ok(registration(created))
     }
 
     // Delivery
@@ -784,7 +793,7 @@ struct Feed {
 impl Feed {
     fn open(call: &Call, args: &Args, deadline: Option<Instant>) -> Res<Self> {
         let mut client = call.client()?;
-        let identity = Identity::resolve(&client, call)?;
+        let identity = Identity::resolve(&mut client, call)?;
         client.deadline = deadline;
         client.start()?;
         Ok(Self { client, identity, types: args.0.get("type").cloned(), after: 0, connected: false, deadline })
@@ -832,7 +841,7 @@ struct Identity {
 }
 
 impl Identity {
-    fn resolve(client: &Client, call: &Call) -> Res<Self> {
+    fn resolve(client: &mut Client, call: &Call) -> Res<Self> {
         let environment = env_setting("LALIA_LOGIN")?;
         let from_stdin = call.matches.get_flag("login-stdin");
         let value = match (call.profile, from_stdin, environment) {
@@ -861,9 +870,10 @@ impl Identity {
         Err(login_required())
     }
 
-    fn human(client: &Client, name: &str, passcode: &str) -> Res<Self> {
+    fn human(client: &mut Client, name: &str, passcode: &str) -> Res<Self> {
         let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
         let token = session["token"].as_str().ok_or_else(|| internal("Missing sign-in token."))?;
+        client.end_on_drop(token);
         Ok(Self { token: token.into() })
     }
 

@@ -30,11 +30,11 @@ pub(crate) fn hide_agent_passcodes(text: &str) -> String {
     secrets::hide_agent_passcodes(text)
 }
 
-pub(crate) fn contains_agent_login(value: &Value) -> bool {
+pub(crate) fn contains_agent_passcode(value: &Value) -> bool {
     match value {
-        Value::String(text) => secrets::is_login(text),
-        Value::Array(values) => values.iter().any(contains_agent_login),
-        Value::Object(values) => values.iter().any(|(key, value)| secrets::is_login(key) || contains_agent_login(value)),
+        Value::String(text) => secrets::contains_agent_passcode(text),
+        Value::Array(values) => values.iter().any(contains_agent_passcode),
+        Value::Object(values) => values.iter().any(|(key, value)| secrets::contains_agent_passcode(key) || contains_agent_passcode(value)),
         _ => false,
     }
 }
