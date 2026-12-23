@@ -22,6 +22,8 @@ pub(crate) fn opencode_id(id: &str) -> bool {
 
 pub(super) struct Server {
     url: String,
+    port: u16,
+    pid: u32,
     credentials: String,
     client: ureq::Agent,
     registered_at: DateTime<Utc>,
@@ -32,6 +34,10 @@ impl Server {
     pub fn local(home: &Path) -> Option<Self> {
         let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".local/state"));
+        Self::described_in(&state)
+    }
+
+    fn described_in(state: &Path) -> Option<Self> {
         let directory = open_at_read(&File::open(state).ok()?, "opencode".as_ref(), true).ok()?;
         let descriptor = open_at_read(&directory, "service.json".as_ref(), false).ok()?;
         let metadata = descriptor.metadata().ok()?;
@@ -41,21 +47,28 @@ impl Server {
         }
         let (service, registered_at) = small_json(descriptor)?;
         let url = service["url"].as_str()?;
-        url.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
-        let pid = service["pid"].as_u64()?;
+        let port = url.strip_prefix("http://127.0.0.1:")?.parse().ok()?;
+        let pid = service["pid"].as_u64()?.try_into().ok()?;
         let config = ureq::Agent::config_builder().proxy(None).max_redirects(0)
             .timeout_global(Some(Duration::from_millis(750))).build();
         let server = Self {
             url: url.to_owned(),
+            port,
+            pid,
             credentials: format!("Basic {}", STANDARD.encode(format!("opencode:{}", service["password"].as_str()?))),
             client: config.into(),
             registered_at,
             shells: HashMap::new(),
         };
-        (server.get("/api/info")?["pid"].as_u64() == Some(pid)).then_some(server)
+        (server.get("/api/info")?["pid"].as_u64() == Some(u64::from(pid))).then_some(server)
     }
 
     fn get(&self, path: &str) -> Option<Value> {
+        // A crashed service leaves its descriptor behind, and another program can take
+        // the port. Never send the password there.
+        if !listens(self.pid, self.port) {
+            return None;
+        }
         let mut response = self.client.get(format!("{}{path}", self.url))
             .header("Authorization", &self.credentials).call().ok()?;
         let bytes = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_vec().ok()?;
@@ -122,6 +135,47 @@ impl Server {
     }
 }
 
+/// Whether every listener that can answer on 127.0.0.1 at this port belongs to the process.
+#[cfg(target_os = "linux")]
+fn listens(pid: u32, port: u16) -> bool {
+    use std::fs::{read_dir, read_link, read_to_string};
+
+    // The kernel prints an address as 32-bit words in the byte order of the machine.
+    let word = |bytes: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(bytes));
+    let loopback = word([127, 0, 0, 1]);
+    let (any, zero) = (word([0; 4]), "0".repeat(24));
+    let mapped = format!("{}{}", "0".repeat(16), word([0, 0, 0xff, 0xff]));
+    let v4 = [loopback.clone(), any.clone()];
+    let v6 = [format!("{zero}{any}"), format!("{mapped}{loopback}"), format!("{mapped}{any}")];
+    let mut sockets = Vec::new();
+    for (table, addresses) in [("/proc/self/net/tcp", &v4[..]), ("/proc/self/net/tcp6", &v6[..])] {
+        let Ok(rows) = read_to_string(table) else {
+            // A system without IPv6 has no second table.
+            if table.ends_with('6') { continue }
+            return false;
+        };
+        for row in rows.lines().skip(1) {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let (Some(local), Some(&"0A"), Some(inode)) = (fields.get(1), fields.get(3), fields.get(9)) else { continue };
+            if local.split_once(':').is_some_and(|(address, at)| {
+                addresses.iter().any(|a| a == address) && u16::from_str_radix(at, 16) == Ok(port)
+            }) {
+                sockets.push(format!("socket:[{inode}]"));
+            }
+        }
+    }
+    let Ok(open) = read_dir(format!("/proc/{pid}/fd")) else { return false };
+    let open: Vec<_> = open.flatten().filter_map(|entry| read_link(entry.path()).ok()).collect();
+    !sockets.is_empty() && sockets.iter().all(|socket| open.iter().any(|target| target.as_os_str() == socket.as_str()))
+}
+
+/// Other systems have no simple way to find the owner of a port, so check only that the process runs.
+#[cfg(not(target_os = "linux"))]
+fn listens(pid: u32, _port: u16) -> bool {
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists and is ours.
+    libc::pid_t::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+}
+
 fn busy(session: &Value) -> bool {
     millis(&session["time"]["busy"]) > millis(&session["time"]["idle"])
 }
@@ -145,11 +199,62 @@ mod tests {
     use crate::store::Store;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_password_goes_only_to_the_described_process() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Command;
+
+        let state = std::env::temp_dir().join(format!("lalia-opencode-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("opencode")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let describe = |pid: u32| {
+            let path = state.join("opencode/service.json");
+            let _ = std::fs::remove_file(&path);
+            let mut file = File::options().write(true).create_new(true).mode(0o600).open(path).unwrap();
+            write!(file, "{}", json!({ "url": format!("http://127.0.0.1:{port}"), "pid": pid, "password": "invented" })).unwrap();
+        };
+
+        // The described process runs, but this one has the port.
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        describe(other.id());
+        assert!(Server::described_in(&state).is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        // It has ended, and its descriptor is left.
+        assert!(Server::described_in(&state).is_none());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "nothing was sent");
+        listener.set_nonblocking(false).unwrap();
+
+        describe(std::process::id());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let body = json!({ "pid": std::process::id() }).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        assert!(Server::described_in(&state).is_some());
+        assert!(server.join().unwrap().contains("authorization: basic"));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
     #[test]
     fn an_opencode_child_stays_idle_until_inactive() {
         let now = Utc::now();
         let mut server = Server {
             url: "http://127.0.0.1:0".into(),
+            port: 0,
+            pid: 0,
             credentials: String::new(),
             client: ureq::Agent::config_builder().proxy(None)
                 .timeout_global(Some(Duration::from_millis(100))).build().into(),
