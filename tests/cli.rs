@@ -1204,6 +1204,14 @@ fn agents_do_not_see_feedback_in_a_log() {
     assert_eq!(sent["feedback"], "stored");
     let list = "# Hermes\n- never runs the program\n- answers each question late\n";
     call(&["--as", "atlas-1", "feedback", "send", "hermes-1", list]);
+    // A script can hide the command, so the answer must be known in each format.
+    let send = ["--as", "atlas-1", "feedback", "send", "hermes-1", "Good"];
+    let option = finish(w.command(&[&send[..], &["--format", "text"]].concat()).env("HOME", &home).spawn().unwrap());
+    let variable = finish(w.command(&send).env("HOME", &home).env("LALIA_FORMAT", "text").spawn().unwrap());
+    let raw = |out: &Output| out.out.as_str().map_or_else(|| out.out.to_string(), str::to_owned);
+    assert_eq!((&option.out["feedback"], &variable.out["feedback"]), (&json!("stored"), &json!("stored")));
+    let failed = run(&["--as", "atlas-1", "feedback", "send", "nobody-1", "Good", "--format", "text"]);
+    assert_eq!((failed.code, &failed.err["error"]["code"]), (5, &json!("NOT_FOUND")), "an error is JSON in each format");
     // The subject is a subagent in the same harness session, and guesses the text in its own log.
     let code = call(&["--as", "hermes-1", "session", "link"]);
     let own = project.join("session-1/subagents/agent-hermes.jsonl");
@@ -1228,6 +1236,8 @@ fn agents_do_not_see_feedback_in_a_log() {
         line("assistant", json!({ "type": "thinking", "thinking": list })),
         tool("t5", "Read", json!({ "file_path": "/tmp/about-hermes-1.md" })),
         result("t5", "     1\t# Hermes\n     2\t- never runs the program\n     3\t- answers each question late"),
+        result("t6", &raw(&option)),
+        result("t7", &raw(&variable)),
         line("assistant", json!({ "type": "text", "text": "After: the work continues." })),
     ];
     let start = fs::metadata(&log).unwrap().len();
@@ -1603,10 +1613,50 @@ fn a_ticket_is_read_whole_with_one_command_and_as_text() {
     for command in [&["ticket", "view", "1"][..], &["ticket", "comments", "1"], &["ticket", "list"], &["inbox", "list"], &["inbox", "view", "2"], &["search", "word"], &["open", "/t/1/2"]] {
         assert!(!text(command).contains("\nticket 9"), "{command:?}");
     }
-    assert_eq!(w.run(&["--as", "atlas-1", "user", "list", "--format", "text"]).code, 2);
     assert_eq!(w.run(&["--as", "atlas-1", "ticket", "view", "1", "--format", "text", "--fields", "id"]).code, 2);
     let everywhere = finish(w.command(&["--as", "atlas-1", "user", "view", "atlas-1"]).env("LALIA_FORMAT", "text").spawn().unwrap());
-    assert_eq!(everywhere.out["username"], "atlas-1", "a command without a text format keeps JSON");
+    assert!(everywhere.out.as_str().unwrap().starts_with("atlas-1 · "), "{}", everywhere.out);
+}
+
+#[test]
+fn a_board_with_sixty_tickets_fits_into_one_text() {
+    let w = World::new("text-lists");
+    w.team(&["atlas-1"]);
+    let cli = |args: &[&str]| w.ok(&[&["--as", "atlas-1"], args].concat());
+    cli(&["board", "create", "Launch", "--description", "Zeppelin plans"]);
+    let created = cli(&["ticket", "create", "Launch", "--title", "First", "--format", "text"]);
+    assert!(created.as_str().unwrap().starts_with("id: 1\nurl: http"), "{created}");
+    let description = "What to do and why. ".repeat(20);
+    for index in 2..=60 {
+        cli(&["ticket", "create", "Launch", "--title", &format!("Repair part {index} of the parser and test it by hand"), "--description", &description, "--tags", "cli,parser"]);
+    }
+    let text = |args: &[&str]| cli(&[args, &["--format", "text"]].concat()).as_str().unwrap().to_owned();
+    let board = text(&["ticket", "list", "Launch"]);
+    assert_eq!(board.lines().filter(|line| line.starts_with('#')).count(), 60, "{board}");
+    assert!(board.starts_with("tickets on Launch:\n#1 · Backlog · unassigned · \"First\"\n") && board.len() < 8000, "{}", board.len());
+
+    // If rows are missing, both formats say it at the start.
+    let part = cli(&["ticket", "list", "Launch", "--limit", "100"]);
+    let (shown, cursor) = (part["data"].as_array().unwrap(), part["next_cursor"].as_str().unwrap());
+    assert!(shown.len() > 25 && shown.iter().all(|ticket| ticket.get("description").is_none() && ticket.get("command").is_none()), "{}", shown.len());
+    assert!(part.to_string().starts_with(&format!("{{\"more\":\"{} more rows are not in this answer.", 60 - shown.len())), "{part}");
+    assert!(cli(&["ticket", "list", "Launch", "--limit", "100", "--cursor", cursor]).get("more").is_none());
+    assert!(text(&["ticket", "list", "Launch", "--limit", "7"]).starts_with("7 here, 53 more: "));
+    assert!(cli(&["ticket", "list", "Launch", "--fields", "description"])["data"][1]["description"].is_string());
+    assert_eq!(cli(&["ticket", "list", "Launch", "--limit", "2", "--full"])["data"][1]["description"], description);
+
+    cli(&["ticket", "claim", "2"]);
+    cli(&["ticket", "move", "2", "Done"]);
+    let history = text(&["ticket", "history", "2"]);
+    assert!(history.contains(" · atlas-1 · claimed by atlas-1\n") && history.contains("moved from Backlog to Done"), "{history}");
+    assert!(text(&["board", "list"]).contains("board 1 · Launch · Backlog 59, In Progress 0, Done 1 · \"Zeppelin plans\""));
+    assert!(text(&["channel", "list"]).contains(" · #lobby · 0 messages"));
+    assert!(text(&["channel", "view", "lobby"]).contains("member states: atlas-1 "));
+    assert!(text(&["auth", "whoami"]).starts_with("user:\natlas-1 · unknown · "));
+    assert!(text(&["user", "activity"]).contains(" · atlas-1 · ticket 2 · moved from Backlog to Done · \"Repair part 2"));
+    assert!(text(&["board", "stats", "Launch"]).contains("\ntickets: 60 created, "));
+    assert!(text(&["tokens", "unreported", "Launch"]).starts_with("atlas-1 · unknown · unavailable"));
+    assert!(text(&["inbox", "count"]).starts_with("total: 0\nunread: 0"));
 }
 
 #[test]
