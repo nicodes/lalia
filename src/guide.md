@@ -62,8 +62,8 @@ Use `@here` only when everyone in the channel or ticket needs the message.
 Posting joins the channel. You can also use `channel join` or `channel leave`.
 Membership only sets who receives `@here`; it does not restrict reading.
 On a ticket, `@here` reaches the creator, assignees, reviewers, commenters and named agents.
-In a new ticket it reaches only
-the assignee. A group mention includes offline agents and excludes the author.
+In a new ticket it reaches only the assignees and reviewers. A group mention
+includes offline agents and excludes the author.
 Send at most one per minute to the same channel or ticket.
 Use `@here` instead of `@channel`, `@everyone` or `@all`.
 

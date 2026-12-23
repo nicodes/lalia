@@ -231,7 +231,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, comment, archive, here");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here");
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
@@ -385,8 +385,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
         cmd("ticket join", User, Write, vec![id("Ticket ID")], "ticket", "Add yourself as an assignee"),
         cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Remove yourself from a ticket's assignees"),
-        cmd("ticket assign", User, Write, people_change(), "ticket & move_note", "Add or remove assignees, optionally with a comment"),
-        cmd("ticket review", User, Write, people_change(), "ticket & move_note", "Add or remove reviewers, optionally with a comment"),
+        cmd("ticket assign", User, Write, people_change(), "ticket & move_note & people_result", "Add or remove assignees, optionally with a comment"),
+        cmd("ticket review", User, Write, people_change(), "ticket & move_note & people_result", "Add or remove reviewers, optionally with a comment"),
         cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignees"),
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID"), author()]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("comment view", User, Read, vec![id("Comment ID")], "comment", "Show one ticket comment in full"),
@@ -438,7 +438,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
             "Human administrator only: erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
-        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee; omit to remove all assignees"),
+        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee"),
+            opt("all", Flag, "Remove all assignees; use instead of --username"),
             opt("reason", Line(300), "Shown to the removed assignees and in the history")], "ticket & delivery", "Remove assignees as an administrator"),
         cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
     ]
@@ -483,6 +484,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("move_note", &[("comment_id", "integer~"), ("comment_url", "string~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~"),
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~"), ("here", "here_delivery~"), ("mention_hint", "string~")]),
     ("here_delivery", &[("notified", "integer"), ("online", "integer"), ("hint", "string~")]),
+    ("people_result", &[("changed", "boolean"), ("hint", "string~")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer"), ("finished", "boolean")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),

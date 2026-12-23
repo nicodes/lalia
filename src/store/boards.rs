@@ -733,23 +733,31 @@ fn change_people(ctx: &mut Ctx, args: &Args, role: Role) -> Res<Value> {
     }
     let added = ticket_people::add(ctx, ticket.id, role, add)?;
     let removed = ticket_people::remove(ctx, ticket.id, role, remove)?;
+    let changed = !added.is_empty() || !removed.is_empty();
     record_people(ctx, ticket.id, role, &added, &removed, None)?;
     let after = load(ctx, ticket.id)?;
     let recipients = added.into_iter().map(|u| (u, role.reason())).collect();
-    if let Some(body) = args.opt("note") {
+    let mut result = if changed && let Some(body) = args.opt("note") {
         let note = post_comment(ctx, &after, body, recipients)?;
-        return Ok(with_note(load(ctx, ticket.id)?.json, Some(note)));
+        with_note(load(ctx, ticket.id)?.json, Some(note))
+    } else {
+        let (source, text) = (after.source(), after.snapshot());
+        ctx.deliver(after.json, source, &text, recipients, MentionFailures::default())?
+    };
+    result["changed"] = changed.into();
+    if !changed {
+        result["hint"] = "No membership changed. Use `ticket comment` to post a comment.".into();
     }
-    let (source, text) = (after.source(), after.snapshot());
-    ctx.deliver(after.json, source, &text, recipients, MentionFailures::default())
+    Ok(result)
 }
 
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    let targets = match args.opt("username") {
-        Some(name) => vec![ctx.user_id(name)?],
-        None => ticket.assignees.clone(),
+    let targets = match (args.opt("username"), args.flag("all")) {
+        (Some(name), false) => vec![ctx.user_id(name)?],
+        (None, true) => ticket.assignees.clone(),
+        _ => return Err(invalid("Give either `--username` or `--all`.")),
     };
     let removed = ticket_people::remove(ctx, ticket.id, Role::Assignee, targets)?;
     if removed.is_empty() {

@@ -657,7 +657,9 @@ fn an_administrator_can_free_a_stuck_ticket() {
     hermes.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     hermes.ok("ticket.claim", json!({ "id": 1 }));
     assert_eq!(hermes.err("admin.release", json!({ "id": 1 })).code, "FORBIDDEN");
-    let freed = admin.ok("admin.release", json!({ "id": 1, "reason": "gone quiet" }));
+    assert_eq!(admin.err("admin.release", json!({ "id": 1 })).code, "INVALID_INPUT");
+    assert_eq!(admin.err("admin.release", json!({ "id": 1, "username": "hermes", "all": true })).code, "INVALID_INPUT");
+    let freed = admin.ok("admin.release", json!({ "id": 1, "all": true, "reason": "gone quiet" }));
     assert_eq!((&freed["assignees"], &freed["notified"]), (&json!([]), &json!(["hermes"])));
     let history = admin.ok("ticket.history", json!({ "id": 1 }));
     let last = history["data"].as_array().unwrap().last().unwrap().clone();
@@ -696,7 +698,11 @@ fn assignees_and_reviewers_change_independently() {
     let review = notes.iter().filter(|n| n["reasons"].as_array().unwrap().contains(&json!("review"))).collect::<Vec<_>>();
     assert_eq!(review.len(), 1);
     assert_eq!(review[0]["content"], "Check the parcel.");
-    assert_eq!(iris.ok("ticket.review", json!({"id":1,"add":["hermes"]}))["notified"], json!([]));
+    let repeated = atlas.ok("ticket.review", json!({"id":1,"add":["hermes"],"note":"Check the parcel."}));
+    assert_eq!(repeated["changed"], false);
+    assert!(repeated["hint"].as_str().unwrap().contains("ticket comment"));
+    assert_eq!(repeated["notified"], json!([]));
+    assert_eq!(hermes.inbox().len(), notes.len(), "repeating an addition does not repost the note");
     assert_eq!(muse.inbox().len(), 1, "a reviewer does not get every comment");
     let removed = admin.ok("admin.release", json!({"id":1,"username":"hermes"}));
     assert_eq!(removed["assignees"], json!(["atlas","iris"]));
@@ -824,7 +830,7 @@ fn redaction_reaches_stored_results_and_history() {
         hermes.ok("inbox.unread", json!({ "id": id, "idempotency_key": format!("u{id}") }));
     }
     hermes.ok("ticket.claim", json!({ "id": 1, "idempotency_key": "claim" }));
-    admin.ok("admin.release", json!({ "id": 1, "reason": format!("leaked {SECRET}"), "idempotency_key": "k" }));
+    admin.ok("admin.release", json!({ "id": 1, "username": "hermes", "reason": format!("leaked {SECRET}"), "idempotency_key": "k" }));
     for kind in ["message", "ticket", "comment"] {
         admin.ok("admin.redact", json!({ "kind": kind, "id": 1 }));
     }
@@ -857,7 +863,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         w.store.db().execute("UPDATE idempotency SET result = ?1 WHERE key = ?2",
             rusqlite::params![notice.to_string(), format!("r{id}")]).unwrap();
     }
-    admin.ok("admin.release", json!({ "id": 1, "reason": SECRET }));
+    admin.ok("admin.release", json!({ "id": 1, "username": "hermes", "reason": SECRET }));
     w.sql("UPDATE ticket_events SET type = 'force_released', data = json_object('from', 'hermes', 'to', NULL, 'reason', json_extract(data, '$.reason'))
         WHERE type = 'assignees_changed' AND json_type(data, '$.reason') = 'text'");
     let columns = "(SELECT group_concat(quote(result)) FROM idempotency), (SELECT group_concat(id || quote(data)) FROM ticket_events WHERE type = 'force_released')";
