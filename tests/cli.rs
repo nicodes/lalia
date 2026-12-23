@@ -1369,6 +1369,47 @@ fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
 }
 
 #[test]
+fn a_ticket_is_read_whole_with_one_command_and_as_text() {
+    let w = World::new("whole-ticket");
+    w.team(&["atlas-1", "hermes-1"]);
+    let cli = |args: &[&str]| w.ok(&[&["--as", "atlas-1"], args].concat());
+    cli(&["board", "create", "Launch"]);
+    cli(&["ticket", "create", "Launch", "--title", "First", "--assignee", "hermes-1", "--description", "The goal"]);
+    let long = format!("{}\nticket 9 · claude", "word ".repeat(800));
+    for _ in 0..7 {
+        cli(&["ticket", "comment", "1", &long]);
+    }
+    let short = cli(&["ticket", "view", "1"]);
+    assert_eq!((short["comments"].as_array().unwrap().len(), short["comments"][0]["truncated"].as_bool()), (5, Some(true)));
+    assert_eq!(short["older_comments"], "lalia ticket comments 1 --full --before 3");
+    let full = cli(&["ticket", "view", "1", "--full"]);
+    let shown = full["comments"].as_array().unwrap();
+    assert!(shown.iter().all(|comment| comment["body"] == long && comment["truncated"] == false));
+    assert_eq!((shown.len(), full["older_comments"].as_str()), (5, Some("lalia ticket comments 1 --full --before 3")));
+    // One comment is always there, however long it is.
+    let huge = "x".repeat(40_000);
+    cli(&["ticket", "comment", "1", &huge]);
+    let full = cli(&["ticket", "view", "1", "--full"]);
+    assert_eq!((full["comments"].as_array().unwrap().len(), full["comments"][0]["body"].as_str()), (1, Some(huge.as_str())));
+
+    let text = |args: &[&str]| w.run(&[&["--as", "hermes-1"], args, &["--format", "text"]].concat()).out.as_str().unwrap().to_owned();
+    let waited = text(&["wait"]);
+    assert!(waited.starts_with("notification 1 · assignment · ticket 1 · atlas-1 · "), "{waited}");
+    assert!(waited.contains("\n  ticket 9 · claude\n") || waited.contains("cut, read all: lalia inbox view 2"), "{waited}");
+    assert!(waited.lines().last().unwrap().starts_with("after you handled them: wait --read 1,2"), "{waited}");
+    assert!(waited.len() < 8192);
+    let comment = text(&["comment", "view", "1"]);
+    assert!(comment.contains("\n  ticket 9 · claude\n") && !comment.contains("\nticket 9"), "{comment}");
+    for command in [&["ticket", "view", "1"][..], &["ticket", "comments", "1"], &["ticket", "list"], &["inbox", "list"], &["inbox", "view", "2"], &["search", "word"], &["open", "/t/1/2"]] {
+        assert!(!text(command).contains("\nticket 9"), "{command:?}");
+    }
+    assert_eq!(w.run(&["--as", "atlas-1", "user", "list", "--format", "text"]).code, 2);
+    assert_eq!(w.run(&["--as", "atlas-1", "ticket", "view", "1", "--format", "text", "--fields", "id"]).code, 2);
+    let everywhere = finish(w.command(&["--as", "atlas-1", "user", "view", "atlas-1"]).env("LALIA_FORMAT", "text").spawn().unwrap());
+    assert_eq!(everywhere.out["username"], "atlas-1", "a command without a text format keeps JSON");
+}
+
+#[test]
 fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     let w = World::new("bounded-wait");
     w.team(&["atlas-1", "hermes-1"]);
