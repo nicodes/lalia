@@ -5,6 +5,7 @@ mod accounts;
 pub(crate) mod activity;
 mod archives;
 mod boards;
+mod here;
 mod inbox;
 mod messages;
 pub(crate) mod presence;
@@ -32,7 +33,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -156,6 +157,8 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.create" => messages::create_channel,
         "channel.list" => messages::list_channels,
         "channel.view" => messages::view_channel,
+        "channel.join" => messages::join_channel,
+        "channel.leave" => messages::leave_channel,
         "channel.update" => messages::update_channel,
         "channel.archive" => messages::archive_channel,
         "channel.restore" => messages::restore_channel,
@@ -258,6 +261,9 @@ impl Store {
         }
         if version < 12 {
             tx.execute_batch(include_str!("migrations/0012_finished_columns.sql"))?;
+        }
+        if version < 13 {
+            tx.execute_batch(include_str!("migrations/0013_here_mentions.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
@@ -473,6 +479,28 @@ impl Store {
             }
         }
         result["notified_online"] = online.into();
+        if result["here"]["notified"].as_u64().unwrap_or_default() > 0 {
+            let (kind, id) = if let Some(id) = result["comment_id"].as_i64() {
+                ("comment", id)
+            } else {
+                let kind = if result["channel_id"].is_i64() { "message" }
+                    else if result["ticket_id"].is_i64() { "comment" } else { "ticket" };
+                (kind, result["id"].as_i64().expect("delivered item has an ID"))
+            };
+            let mut query = tx.prepare_cached(
+                "SELECT n.user_id FROM notifications n JOIN users u ON u.id = n.user_id
+                 WHERE n.source_kind = ?1 AND n.source_id = ?2 AND u.suspended_at IS NULL
+                   AND EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.revoked_at IS NULL)
+                   AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value = 'here')",
+            )?;
+            let users = query.query_map(params![kind, id], |r| r.get::<_, i64>(0))?;
+            let readings = self.readings();
+            let mut count = 0;
+            for user in users {
+                count += usize::from(readings.get(&user?).is_some_and(|reading| reading.state.online()));
+            }
+            result["here"]["online"] = count.into();
+        }
         Ok(())
     }
 }
@@ -546,10 +574,15 @@ struct Filter {
 struct MentionFailures {
     unresolved: Vec<String>,
     human: Vec<String>,
+    here: bool,
+    alias: bool,
+    here_hint: Option<&'static str>,
 }
 
 impl MentionFailures {
     fn extend(&mut self, other: Self) {
+        self.here |= other.here;
+        self.alias |= other.alias;
         for (names, more) in [(&mut self.unresolved, other.unresolved), (&mut self.human, other.human)] {
             for name in more {
                 if !names.contains(&name) {
@@ -762,7 +795,10 @@ impl Ctx<'_> {
     fn break_loop(&self, user: i64, name: &str) -> Res<()> {
         for (count, minutes) in self.store.limits.pair {
             self.window(
-                "SELECT created_at FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_kind IN ('message', 'comment') ORDER BY id DESC LIMIT 1 OFFSET ?3",
+                "SELECT created_at FROM notifications
+                 WHERE user_id = ?1 AND from_id = ?2 AND (source_kind IN ('message', 'comment')
+                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here'))
+                 ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1)],
                 minutes,
                 || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
@@ -788,10 +824,23 @@ impl Ctx<'_> {
     fn mentions(&self, kind: &str, item: i64, text: &str) -> Res<(Vec<i64>, MentionFailures)> {
         let (mut fresh, mut failures) = (Vec::new(), MentionFailures::default());
         let handles = crate::mentions::parse(text);
-        if handles.len() > 50 {
+        let named = handles.iter().filter(|handle| !matches!(handle.as_str(), "here" | "channel" | "all" | "everyone"));
+        if named.count() > 50 {
             return Err(invalid("One item can mention at most 50 users."));
         }
         for handle in handles {
+            match handle.as_str() {
+                "here" => {
+                    failures.here = true;
+                    continue;
+                }
+                "channel" | "all" | "everyone" => {
+                    failures.alias = true;
+                    failures.unresolved.push(handle);
+                    continue;
+                }
+                _ => {}
+            }
             match self.tx.query_row("SELECT id, kind = 'human' FROM users WHERE name = ?1", [&handle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))).optional()? {
                 Some((user, false)) => {
                     if self.tx.execute("INSERT OR IGNORE INTO mentions VALUES (?1, ?2, ?3)", params![kind, item, user])? == 1 {
@@ -810,19 +859,24 @@ impl Ctx<'_> {
     fn deliver(&mut self, mut result: Value, source: Value, content: &str, mut recipients: Vec<(i64, &'static str)>, failures: MentionFailures) -> Res<Value> {
         recipients.retain(|r| r.0 != self.me.id);
         let mut merged: Vec<(i64, Vec<&str>)> = Vec::new();
+        let mut positions = HashMap::new();
         for (user, reason) in recipients {
-            match merged.iter_mut().find(|m| m.0 == user) {
-                Some((_, reasons)) if reasons.contains(&reason) => {}
-                Some((_, reasons)) => reasons.push(reason),
-                None => merged.push((user, vec![reason])),
+            let index = *positions.entry(user).or_insert_with(|| {
+                let index = merged.len();
+                merged.push((user, Vec::new()));
+                index
+            });
+            if !merged[index].1.contains(&reason) {
+                merged[index].1.push(reason);
             }
         }
         let mut notified = Vec::new();
+        let mut here_count = 0;
         for (user, reasons) in merged {
             let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
                 continue;
             };
-            if source["kind"] != "ticket" {
+            if source["kind"] != "ticket" || reasons.contains(&"here") {
                 self.break_loop(user, &name)?;
             }
             self.tx.execute(
@@ -832,14 +886,27 @@ impl Ctx<'_> {
             let id = self.tx.last_insert_rowid();
             self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;
             self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
-            notified.push(name);
+            here_count += usize::from(reasons.contains(&"here"));
+            if reasons.iter().any(|reason| *reason != "here") {
+                notified.push(name);
+            }
         }
-        if !notified.is_empty() {
+        if !notified.is_empty() || here_count > 0 {
             self.emit(json!({ "type": "online" }));
         }
         let map: &mut Map<_, _> = result.as_object_mut().ok_or_else(|| internal("expected an object"))?;
         map.insert("notified".into(), json!(notified));
         map.insert("unresolved_mentions".into(), json!(failures.unresolved));
+        if failures.here {
+            let mut here = json!({ "notified": here_count, "online": 0 });
+            if let Some(hint) = failures.here_hint {
+                here["hint"] = hint.into();
+            }
+            map.insert("here".into(), here);
+        }
+        if failures.alias {
+            map.insert("mention_hint".into(), json!("Use @here to reach the agents in this channel or ticket."));
+        }
         if !failures.human.is_empty() {
             map.insert("undeliverable_mentions".into(), json!(failures.human));
             map.insert("delivery_hint".into(), json!("People have no inbox. Tell the person through your main agent."));

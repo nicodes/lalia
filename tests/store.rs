@@ -87,11 +87,13 @@ impl User<'_> {
     }
 }
 
-const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
+const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldowns", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
-const DROP_AGENT_FIELDS: &str = "DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
+const DROP_MEMBERS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;";
+const DROP_AGENT_FIELDS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;
+    DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
     DROP INDEX transcript_links_session; ALTER TABLE transcript_links DROP COLUMN started_by;
     ALTER TABLE users DROP COLUMN model; ALTER TABLE sessions DROP COLUMN last_command_at;
     ALTER TABLE columns DROP COLUMN finished;";
@@ -263,6 +265,123 @@ fn one_notification_per_person_per_event() {
     let correction = atlas.ok("message.reply", json!({ "id": reply["id"], "body": "@hermes and now @iris" }));
     assert_eq!(correction["notified"], json!(["hermes", "iris"]));
     assert_eq!(atlas.ok("message.view", json!({ "id": reply["id"] }))["body"], reply["body"]);
+}
+
+#[test]
+fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
+    let w = World::new("channel-here");
+    let (atlas, hermes, iris, outsider, owner) = (
+        w.agent("atlas"), w.agent("hermes"), w.agent("iris"), w.agent("outsider"), w.admin("owner")
+    );
+    let general = json!({ "channel": "general" });
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    assert_eq!(atlas.ok("channel.view", general.clone())["members"], json!([]));
+    assert_eq!(owner.err("channel.join", general.clone()).code, "FORBIDDEN");
+    hermes.send("Joining by posting");
+    assert_eq!(iris.ok("channel.join", general.clone())["changed"], true);
+    assert_eq!(iris.ok("channel.join", general.clone())["changed"], false);
+    w.store.logout(&w.store.authenticate(Some(&iris.1)).unwrap()).unwrap();
+    let body = "@here @hermes answer only if you have news";
+    let request = json!({ "channel": "general", "body": body, "idempotency_key": "first" });
+    let sent = atlas.ok("message.send", request.clone());
+    assert_eq!(sent["here"], json!({ "notified": 2, "online": 1 }));
+    assert_eq!(sent["notified"], json!(["hermes"]), "broadcast-only names are omitted");
+    assert_eq!(atlas.ok("message.send", request)["here"], sent["here"]);
+    assert_eq!(hermes.inbox().len(), 1);
+    assert_eq!(hermes.inbox()[0]["reasons"], json!(["mention", "here"]));
+    let offline: String = w.store.db().query_row(
+        "SELECT n.reasons FROM notifications n JOIN users u ON u.id = n.user_id WHERE u.name = 'iris'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(offline, r#"["here"]"#);
+    assert!(outsider.inbox().is_empty() && atlas.inbox().is_empty());
+    let cooldown = atlas.err("message.send", json!({ "channel": "general", "body": "Again @HERE" }));
+    assert_eq!(cooldown.code, "RATE_LIMITED");
+    assert!(cooldown.extra["retry_after_seconds"].as_i64().unwrap() > 0);
+    assert_eq!(w.count("messages"), 2);
+    let aliases = atlas.send("@channel @everyone @all and `@here`");
+    assert!(aliases.get("here").is_none());
+    assert!(aliases["mention_hint"].as_str().unwrap().contains("@here"));
+    assert_eq!(aliases["unresolved_mentions"], json!(["channel", "everyone", "all"]));
+    assert_eq!(atlas.ok("channel.list", json!({ "member": "atlas" }))["data"][0]["name"], "general");
+    assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], true);
+    assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], false);
+    assert_eq!(hermes.ok("channel.list", json!({ "member": "hermes" }))["data"], json!([]));
+    assert_eq!(owner.ok("channel.view", general.clone())["members"], json!(["atlas", "iris"]));
+    assert_eq!(outsider.ok("message.view", json!({ "id": sent["id"] }))["body"], body);
+    let resumed = hermes.ok("message.reply", json!({ "id": sent["id"], "body": "Back in @here" }));
+    assert_eq!(resumed["here"]["notified"], 2);
+    assert_eq!(atlas.inbox()[0]["reasons"], json!(["reply", "here"]));
+    let members = outsider.ok("channel.view", general);
+    assert_eq!(members["members"], json!(["atlas", "hermes", "iris"]));
+    assert_eq!(members["member_states"][2], json!({ "username": "iris", "state": "offline" }));
+}
+
+#[test]
+fn ticket_here_uses_participants_for_comments_moves_and_assignments() {
+    let w = World::new("ticket-here");
+    let (atlas, hermes, iris, vega, outsider, writer) = (
+        w.agent("atlas"), w.agent("hermes"), w.agent("iris"), w.agent("vega"), w.agent("outsider"), w.agent("writer")
+    );
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    outsider.ok("channel.join", json!({ "channel": "general" }));
+    atlas.ok("board.create", json!({ "name": "Example", "columns": "Ready,Review" }));
+    let created = atlas.ok("ticket.create", json!({
+        "board": "Example", "title": "First", "description": "Please review @here", "assign": "hermes",
+    }));
+    assert_eq!(created["here"]["notified"], 1);
+    assert!(created["here"]["hint"].as_str().unwrap().contains("only reaches the assignee"));
+    assert_eq!(hermes.inbox()[0]["reasons"], json!(["assignment", "here"]));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "@vega could help" }));
+    iris.ok("ticket.comment", json!({ "id": 1, "body": "I also take part" }));
+    let notice = writer.ok("ticket.comment", json!({ "id": 1, "body": "@here @hermes the work is ready" }));
+    assert_eq!(notice["here"]["notified"], 4);
+    assert_eq!(hermes.inbox().last().unwrap()["reasons"], json!(["mention", "comment", "here"]));
+    assert_eq!(vega.inbox().last().unwrap()["reasons"], json!(["here"]));
+    assert!(writer.inbox().is_empty() && outsider.inbox().is_empty());
+    assert_eq!(writer.err("ticket.comment", json!({ "id": 1, "body": "@here repeated" })).code, "RATE_LIMITED");
+    let moved = iris.ok("ticket.move", json!({ "id": 1, "column": "Review", "note": "@here review next" }));
+    assert!(moved["comment_id"].is_i64());
+    assert_eq!(moved["here"]["notified"], 4);
+    let assigned = hermes.ok("ticket.assign", json!({ "id": 1, "username": "outsider", "note": "@here handoff" }));
+    assert_eq!(assigned["here"]["notified"], 5);
+    assert_eq!(outsider.inbox()[0]["reasons"], json!(["comment", "assignment", "here"]));
+    assert_eq!(outsider.inbox().len(), 1);
+    let new = writer.ok("ticket.create", json!({ "board": "Example", "title": "Another ticket", "description": "@here" }));
+    assert_eq!(new["here"]["notified"], 0);
+}
+
+#[test]
+fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
+    let w = World::new("here-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    for name in ["general", "other"] {
+        atlas.ok("channel.create", json!({ "name": name }));
+        hermes.ok("channel.join", json!({ "channel": name }));
+    }
+    atlas.send("@here a first notification");
+    let blocked = atlas.err("message.send", json!({ "channel": "other", "body": "@here again" }));
+    assert_eq!(blocked.code, "RATE_LIMITED");
+    assert!(blocked.message.contains("looks like a loop"));
+    assert_eq!(w.count("messages"), 1);
+    assert_eq!(w.count("here_cooldowns"), 1);
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "other" }))["members"], json!(["hermes"]));
+}
+
+#[test]
+fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
+    let w = World::new("here-upgrade");
+    let (atlas, legacy) = (w.agent("atlas"), w.agent("legacy"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.send("An old post");
+    legacy.send("Another old post");
+    w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
+    w.sql(DROP_MEMBERS);
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["members"], json!(["atlas"]));
+    assert_eq!(atlas.ok("channel.list", json!({ "member": "legacy" }))["data"], json!([]));
 }
 
 #[test]
@@ -699,7 +818,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.

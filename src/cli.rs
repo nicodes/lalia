@@ -339,8 +339,12 @@ impl Call<'_> {
             shorten(record, field);
         }
         if self.command.path == "ticket view" {
-            if !full {
-                shorten(result, "description");
+            if !full && let Some(description) = result["description"].as_str() {
+                let (preview, clipped) = crate::store::preview_at(description, 4000);
+                if clipped {
+                    result["description"] = preview.into();
+                    result["truncated"] = true.into();
+                }
             }
             for comment in result.get_mut("comments").and_then(Value::as_array_mut).into_iter().flatten() {
                 self.expansion(comment, "comment");
