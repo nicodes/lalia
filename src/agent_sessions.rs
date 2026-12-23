@@ -487,7 +487,7 @@ mod tests {
         let store = Store::open(&home.join("store.db")).unwrap();
         let sessions = Sessions::new(Some(&home));
         let text = "Hermes never runs the program before it reports that the work is done.";
-        let mut start = |name: &str, log: &str, from: Option<&str>| {
+        let start = |name: &str, log: &str, from: Option<&str>| {
             let registration = store.register(name, false).unwrap();
             let user = registration.user["id"].as_i64().unwrap();
             let record = |at: &str, copied: bool| json!({ "type": "user", "timestamp": at, "message": { "content": text },

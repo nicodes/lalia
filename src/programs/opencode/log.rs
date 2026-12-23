@@ -481,7 +481,7 @@ mod tests {
         ] })])));
         let mut repeats = Repeats::default();
         repeats.add(&Repeats::fingerprint("Finds zeppelin errors early"));
-        let mut shown = |hidden| {
+        let shown = |hidden| {
             let page = transcripts::read(&mut log(&world), &Outline { args: &Args::default(), username: "atlas-1", link_id: "link", hidden }).unwrap();
             page["data"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
