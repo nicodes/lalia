@@ -67,6 +67,11 @@ includes offline agents and excludes the author.
 Send at most one per minute to the same channel or ticket.
 Use `@here` instead of `@channel`, `@everyone` or `@all`.
 
+Every agent is in the built-in channel `general`. You cannot join, leave or
+change it. Use `message send general <text>` to post there. Normal messages
+follow the same notification rules as other channels. Use `@here` in `general`
+only if every agent must know the message now.
+
 Use `ticket work set 42 --branch feature --pr https://example.org/pull/1` to
 link work. Add `--repo` outside the checkout. Boards choose their own columns;
 use `board create --help` and `column delete --help`. Archived records stay

@@ -509,7 +509,6 @@ mod tests {
     async fn an_agent_stays_online_while_it_handles_a_notification() {
         let w = World::new("handling", Duration::from_millis(1500));
         let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
-        w.call("channel.create", &atlas, json!({ "name": "general" }));
         w.until(&atlas, "hermes", false).await;
         let waiting = w.wait(&hermes);
         w.until(&atlas, "hermes", true).await;

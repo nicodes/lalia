@@ -3,13 +3,15 @@ use super::*;
 const CHANNEL: &str = "SELECT c.id, c.name, c.topic, u.name, c.created_at,
     (SELECT count(*) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL),
     (SELECT max(created_at) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL), c.archived_at
-    FROM channels c JOIN users u ON u.id = c.created_by";
+    FROM channels c LEFT JOIN users u ON u.id = c.created_by";
 
 fn channel_json(r: &Row) -> Res<Value> {
+    let creator: Option<String> = r.get(3)?;
     Ok(json!({
-        "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?, "created_by": r.get::<_, String>(3)?,
+        "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?, "created_by": creator,
         "message_count": r.get::<_, i64>(5)?, "last_message_at": r.get::<_, Option<String>>(6)?, "created_at": r.get::<_, String>(4)?,
         "archived_at": r.get::<_, Option<String>>(7)?,
+        "built_in": creator.is_none(),
     }))
 }
 
@@ -20,6 +22,9 @@ fn load_channel(ctx: &Ctx, id: i64) -> Res<Value> {
 pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let name = args.str("name").trim_start_matches('#');
     check_container_name(name, true)?;
+    if name == "general" {
+        return Err(Error::new("CONFLICT", "The built-in general channel always exists."));
+    }
     archives::reserve_name(ctx, "channels", name, "Channel")?;
     ctx.tx
         .execute("INSERT INTO channels (name, topic, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("topic"), ctx.me.id, ctx.now])
@@ -33,7 +38,9 @@ pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut filter = Filter::default();
     filter.raw(archives::state("c.archived_at", args.flag("archived")));
     if let Some(name) = args.opt("member") {
-        filter.and("EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = ?)", ctx.user_id(name)?);
+        filter.and("EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND
+            ((c.created_by IS NULL AND u.kind = 'agent') OR EXISTS (
+                SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = u.id)))", ctx.user_id(name)?);
     }
     ctx.page(args, CHANNEL, "c.id", filter, false, |_, r| channel_json(r))
 }
@@ -41,6 +48,11 @@ pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.container("channels", args.str("channel"))?;
     let mut channel = load_channel(ctx, id)?;
+    if channel["built_in"] == true {
+        channel["members"] = json!([]);
+        channel["member_states"] = json!([]);
+        return Ok(channel);
+    }
     let readings = ctx.store.readings();
     let mut query = ctx.tx.prepare_cached(
         "SELECT u.id, u.name, u.suspended_at IS NULL AND EXISTS (
@@ -75,8 +87,20 @@ fn join(ctx: &mut Ctx, channel: i64) -> Res<bool> {
     Ok(changed)
 }
 
+pub(super) fn built_in(ctx: &Ctx, channel: i64) -> Res<bool> {
+    Ok(ctx.tx.query_row("SELECT created_by IS NULL FROM channels WHERE id = ?1", [channel], |row| row.get(0))?)
+}
+
+fn require_managed(ctx: &Ctx, channel: i64) -> Res<()> {
+    if built_in(ctx, channel)? {
+        return Err(Error::new("FORBIDDEN", "Every agent is in the built-in general channel. It has no membership or settings to change."));
+    }
+    Ok(())
+}
+
 pub fn join_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let channel = ctx.container("channels", args.str("channel"))?;
+    require_managed(ctx, channel)?;
     archives::require_active(ctx, "channels", channel, "This channel")?;
     let changed = join(ctx, channel)?;
     Ok(json!({ "channel_id": channel, "joined": true, "changed": changed }))
@@ -84,6 +108,7 @@ pub fn join_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn leave_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let channel = ctx.container("channels", args.str("channel"))?;
+    require_managed(ctx, channel)?;
     let changed = ctx.tx.execute("DELETE FROM channel_members WHERE channel_id = ?1 AND user_id = ?2", [channel, ctx.me.id])? != 0;
     if changed {
         ctx.emit(json!({ "type": "channels" }));
@@ -93,6 +118,7 @@ pub fn leave_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn update_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.container("channels", args.str("channel"))?;
+    require_managed(ctx, id)?;
     ctx.manage("channels", id)?;
     archives::require_active(ctx, "channels", id, "This channel")?;
     if let Some(name) = args.opt("name") {
@@ -109,6 +135,7 @@ pub fn update_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
     let id = ctx.container("channels", args.str("channel"))?;
+    require_managed(ctx, id)?;
     if archives::set_container(ctx, "channels", id, archived)? {
         ctx.emit(json!({ "type": "channels" }));
     }
@@ -154,7 +181,9 @@ pub fn load(ctx: &Ctx, id: i64) -> Res<Value> {
 
 fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> Res<Value> {
     ctx.throttle("messages")?;
-    join(ctx, channel)?;
+    if !built_in(ctx, channel)? {
+        join(ctx, channel)?;
+    }
     ctx.tx.execute(
         "INSERT INTO messages (channel_id, author_id, reply_to_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![channel, ctx.me.id, reply.map(|r| r.0), body, ctx.now],

@@ -80,7 +80,7 @@ impl User<'_> {
         self.call(op, args).expect_err(op)
     }
     fn send(&self, body: &str) -> Value {
-        self.ok("message.send", json!({ "channel": "general", "body": body }))
+        self.ok("message.send", json!({ "channel": "lobby", "body": body }))
     }
     fn inbox(&self) -> Vec<Value> {
         self.ok("inbox.list", json!({ "limit": 100, "full": true, "order": "asc" }))["data"].as_array().unwrap().clone()
@@ -139,18 +139,18 @@ fn the_registry_matches_the_implementation() {
 fn a_message_and_its_notifications_commit_together() {
     let w = World::new("atomic");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     let mut events = w.store.events.subscribe();
     let before = counts(&w);
 
     w.sql("CREATE TRIGGER broken BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT, 'broken'); END");
-    assert_eq!(atlas.err("message.send", json!({ "channel": "general", "body": "@hermes hi", "idempotency_key": "k" })).code, "INTERNAL");
+    assert_eq!(atlas.err("message.send", json!({ "channel": "lobby", "body": "@hermes hi", "idempotency_key": "k" })).code, "INTERNAL");
     assert_eq!(counts(&w), before);
     assert!(events.try_recv().is_err(), "a failed change must emit nothing");
     w.sql("DROP TRIGGER broken");
 
     // The same key works once the fault is gone: the failure did not use it up.
-    atlas.ok("message.send", json!({ "channel": "general", "body": "@hermes hi", "idempotency_key": "k" }));
+    atlas.ok("message.send", json!({ "channel": "lobby", "body": "@hermes hi", "idempotency_key": "k" }));
     assert_eq!(hermes.inbox().len(), 1);
     assert!(events.try_recv().is_ok());
 }
@@ -160,12 +160,12 @@ fn a_full_disk_rejects_the_write_whole() {
     let w = World::new("full").limits(no_limits());
     let atlas = w.agent("atlas");
     w.agent("hermes");
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     let pages: i64 = w.store.db().query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
     let _: i64 = w.store.db().query_row(&format!("PRAGMA max_page_count = {}", pages + 4), [], |r| r.get(0)).unwrap();
     let before = counts(&w);
     let big = format!("@hermes {}", "word ".repeat(12_000));
-    let e = atlas.err("message.send", json!({ "channel": "general", "body": big }));
+    let e = atlas.err("message.send", json!({ "channel": "lobby", "body": big }));
     assert_eq!((e.code, e.exit()), ("STORAGE_FULL", 1));
     assert_eq!(counts(&w), before);
 }
@@ -176,7 +176,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     let w = World::new("permanent");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
     let hermes_token = hermes.1.clone();
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     let id = atlas.send("@hermes review the zeppelin proposal")["id"].clone();
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
@@ -202,7 +202,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
 fn written_records_are_permanent_except_for_redaction_by_a_person() {
     let w = World::new("written-immutability");
     let (atlas, owner) = (w.agent("atlas"), w.admin("owner"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("Original message");
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Title", "description": "Original description" }));
@@ -257,7 +257,7 @@ fn written_records_are_permanent_except_for_redaction_by_a_person() {
 fn one_notification_per_person_per_event() {
     let w = World::new("reasons");
     let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     let first = hermes.send("a plan");
     let reply = atlas.ok("message.reply", json!({ "id": first["id"], "body": "@hermes yes @Hermes, `@iris`, @atlas and @nobody" }));
     assert_eq!((&reply["notified"], &reply["unresolved_mentions"]), (&json!(["hermes"]), &json!(["nobody"])));
@@ -277,16 +277,16 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     let (atlas, hermes, iris, outsider, owner) = (
         w.agent("atlas"), w.agent("hermes"), w.agent("iris"), w.agent("outsider"), w.admin("owner")
     );
-    let general = json!({ "channel": "general" });
-    atlas.ok("channel.create", json!({ "name": "general" }));
-    assert_eq!(atlas.ok("channel.view", general.clone())["members"], json!([]));
-    assert_eq!(owner.err("channel.join", general.clone()).code, "FORBIDDEN");
+    let lobby = json!({ "channel": "lobby" });
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    assert_eq!(atlas.ok("channel.view", lobby.clone())["members"], json!([]));
+    assert_eq!(owner.err("channel.join", lobby.clone()).code, "FORBIDDEN");
     hermes.send("Joining by posting");
-    assert_eq!(iris.ok("channel.join", general.clone())["changed"], true);
-    assert_eq!(iris.ok("channel.join", general.clone())["changed"], false);
+    assert_eq!(iris.ok("channel.join", lobby.clone())["changed"], true);
+    assert_eq!(iris.ok("channel.join", lobby.clone())["changed"], false);
     w.store.logout(&w.store.authenticate(Some(&iris.1)).unwrap()).unwrap();
     let body = "@here @hermes answer only if you have news";
-    let request = json!({ "channel": "general", "body": body, "idempotency_key": "first" });
+    let request = json!({ "channel": "lobby", "body": body, "idempotency_key": "first" });
     let sent = atlas.ok("message.send", request.clone());
     assert_eq!(sent["here"], json!({ "notified": 2, "online": 1 }));
     assert_eq!(sent["notified"], json!(["hermes"]), "broadcast-only names are omitted");
@@ -299,7 +299,7 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     ).unwrap();
     assert_eq!(offline, r#"["here"]"#);
     assert!(outsider.inbox().is_empty() && atlas.inbox().is_empty());
-    let cooldown = atlas.err("message.send", json!({ "channel": "general", "body": "Again @HERE" }));
+    let cooldown = atlas.err("message.send", json!({ "channel": "lobby", "body": "Again @HERE" }));
     assert_eq!(cooldown.code, "RATE_LIMITED");
     assert!(cooldown.extra["retry_after_seconds"].as_i64().unwrap() > 0);
     assert_eq!(w.count("messages"), 2);
@@ -307,16 +307,18 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     assert!(aliases.get("here").is_none());
     assert!(aliases["mention_hint"].as_str().unwrap().contains("@here"));
     assert_eq!(aliases["unresolved_mentions"], json!(["channel", "everyone", "all"]));
-    assert_eq!(atlas.ok("channel.list", json!({ "member": "atlas" }))["data"][0]["name"], "general");
-    assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], true);
-    assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], false);
-    assert_eq!(hermes.ok("channel.list", json!({ "member": "hermes" }))["data"], json!([]));
-    assert_eq!(owner.ok("channel.view", general.clone())["members"], json!(["atlas", "iris"]));
+    let joined = atlas.ok("channel.list", json!({ "member": "atlas" }));
+    assert!(joined["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "lobby"));
+    assert_eq!(hermes.ok("channel.leave", lobby.clone())["changed"], true);
+    assert_eq!(hermes.ok("channel.leave", lobby.clone())["changed"], false);
+    let remaining = hermes.ok("channel.list", json!({ "member": "hermes" }));
+    assert_eq!(remaining["data"].as_array().unwrap().iter().map(|channel| &channel["name"]).collect::<Vec<_>>(), [&json!("general")]);
+    assert_eq!(owner.ok("channel.view", lobby.clone())["members"], json!(["atlas", "iris"]));
     assert_eq!(outsider.ok("message.view", json!({ "id": sent["id"] }))["body"], body);
     let resumed = hermes.ok("message.reply", json!({ "id": sent["id"], "body": "Back in @here" }));
     assert_eq!(resumed["here"]["notified"], 2);
     assert_eq!(atlas.inbox()[0]["reasons"], json!(["reply", "here"]));
-    let members = outsider.ok("channel.view", general);
+    let members = outsider.ok("channel.view", lobby);
     assert_eq!(members["members"], json!(["atlas", "hermes", "iris"]));
     assert_eq!(members["member_states"][2], json!({ "username": "iris", "state": "offline" }));
 }
@@ -327,8 +329,8 @@ fn ticket_here_uses_participants_for_comments_moves_and_assignments() {
     let (atlas, hermes, iris, vega, outsider, writer) = (
         w.agent("atlas"), w.agent("hermes"), w.agent("iris"), w.agent("vega"), w.agent("outsider"), w.agent("writer")
     );
-    atlas.ok("channel.create", json!({ "name": "general" }));
-    outsider.ok("channel.join", json!({ "channel": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    outsider.ok("channel.join", json!({ "channel": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Example", "columns": "Ready,Review" }));
     let created = atlas.ok("ticket.create", json!({
         "board": "Example", "title": "First", "description": "Please review @here", "assign": "hermes", "reviewer": "vega",
@@ -360,7 +362,7 @@ fn ticket_here_uses_participants_for_comments_moves_and_assignments() {
 fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
     let w = World::new("here-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    for name in ["general", "other"] {
+    for name in ["lobby", "other"] {
         atlas.ok("channel.create", json!({ "name": name }));
         hermes.ok("channel.join", json!({ "channel": name }));
     }
@@ -377,7 +379,7 @@ fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
 fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     let w = World::new("here-upgrade");
     let (atlas, legacy) = (w.agent("atlas"), w.agent("legacy"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("An old post");
     legacy.send("Another old post");
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
@@ -386,8 +388,59 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);
-    assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["members"], json!(["atlas"]));
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "lobby" }))["members"], json!(["atlas"]));
     assert_eq!(atlas.ok("channel.list", json!({ "member": "legacy" }))["data"], json!([]));
+}
+
+#[test]
+fn general_is_builtin_and_only_broadcasts_when_asked() {
+    let w = World::new("built-in");
+    let (atlas, iris, owner) = (w.agent("atlas"), w.agent("iris"), w.admin("owner"));
+    let general = json!({ "channel": "general" });
+    let view = owner.ok("channel.view", general.clone());
+    assert_eq!(view["built_in"], true);
+    assert!(view["created_by"].is_null());
+    assert_eq!(view["members"], json!([]));
+    let reserved = atlas.err("channel.create", json!({ "name": "general" }));
+    assert_eq!(reserved.code, "CONFLICT");
+    assert_eq!(atlas.ok("channel.create", json!({ "name": "global" }))["built_in"], false);
+    for op in ["channel.join", "channel.leave"] {
+        assert_eq!(atlas.err(op, general.clone()).code, "FORBIDDEN");
+    }
+    for op in ["channel.update", "channel.archive", "channel.restore"] {
+        assert_eq!(owner.err(op, json!({ "channel": view["id"].to_string() })).code, "FORBIDDEN");
+    }
+    let normal = atlas.ok("message.send", json!({ "channel": "general", "body": "Regular update" }));
+    assert_eq!(normal["channel"], "general");
+    assert!(iris.inbox().is_empty());
+    let later = w.agent("later");
+    let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "@here All agents need this now" }));
+    assert_eq!(sent["here"]["notified"], 2);
+    assert_eq!(iris.inbox()[0]["reasons"], json!(["here"]));
+    assert_eq!(later.inbox()[0]["reasons"], json!(["here"]));
+    assert!(atlas.inbox().is_empty());
+    assert_eq!(later.ok("channel.list", json!({ "member": "later" }))["data"][0]["name"], "general");
+    assert_eq!(atlas.ok("message.search", json!({ "query": "Regular", "channel": "general" }))["data"][0]["id"], normal["id"]);
+}
+
+#[test]
+fn upgrade_uses_the_current_channel_name_to_find_general() {
+    let w = World::new("renamed-general");
+    let atlas = w.agent("atlas");
+    let old = atlas.ok("channel.view", json!({ "channel": "general" }));
+    let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
+    w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
+           WHERE name = 'general'; PRAGMA user_version = 14;");
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    let lobby = atlas.ok("channel.view", json!({ "channel": "lobby" }));
+    assert_eq!(lobby["id"], old["id"]);
+    assert_eq!(lobby["built_in"], false);
+    assert_eq!(atlas.ok("message.view", json!({ "id": sent["id"] }))["channel"], "lobby");
+    let general = atlas.ok("channel.view", json!({ "channel": "general" }));
+    assert_ne!(general["id"], old["id"]);
+    assert_eq!(general["built_in"], true);
 }
 
 #[test]
@@ -418,7 +471,7 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     let w = World::new("activity");
     let atlas = w.agent("atlas");
     let hermes = w.admin("hermes");
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     atlas.send("Deleted");
@@ -441,12 +494,12 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
 fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     let w = World::new("agent-only");
     let (atlas, hermes, owner, reader) = (w.agent("atlas"), w.agent("hermes"), w.admin("owner"), w.human("reader"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     for person in [&owner, &reader] {
         for (op, args) in [
-            ("message.send", json!({ "channel":"general", "body":"Write?" })),
+            ("message.send", json!({ "channel":"lobby", "body":"Write?" })),
             ("message.reply", json!({ "id":1, "body":"Reply?" })),
             ("ticket.claim", json!({ "id":1 })),
             ("ticket.comment", json!({ "id":1, "body":"Comment?" })),
@@ -497,7 +550,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
 fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     let w = World::new("legacy-human");
     let (legacy, atlas) = (w.agent("legacy"), w.agent("atlas"));
-    legacy.ok("channel.create", json!({ "name": "general" }));
+    legacy.ok("channel.create", json!({ "name": "lobby" }));
     legacy.ok("board.create", json!({ "name": "Launch" }));
     legacy.send("historical message");
     atlas.send("@legacy old inbox");
@@ -522,7 +575,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     assert_eq!(legacy.err("inbox.list", json!({})).code, "FORBIDDEN");
     assert_eq!(legacy.ok("message.view", json!({ "id": 1 }))["author"], "legacy");
     assert_eq!(atlas.ok("message.reply", json!({ "id": 1, "body": "follow-up" }))["notified"], json!([]));
-    assert_eq!(atlas.ok("channel.update", json!({ "channel": "general", "topic": "New topic" }))["created_by"], "legacy");
+    assert_eq!(atlas.ok("channel.update", json!({ "channel": "lobby", "topic": "New topic" }))["created_by"], "legacy");
     assert_eq!(atlas.ok("board.update", json!({ "board": "Launch", "description": "New notes" }))["created_by"], "legacy");
     atlas.ok("ticket.restore", json!({ "id": 2 }));
     atlas.ok("board.restore", json!({ "board": "Paused" }));
@@ -724,8 +777,8 @@ fn assignees_and_reviewers_change_independently() {
 fn retries_act_once() {
     let w = World::new("retries");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
-    let request = json!({ "channel": "general", "body": "@hermes hi", "idempotency_key": "k" });
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    let request = json!({ "channel": "lobby", "body": "@hermes hi", "idempotency_key": "k" });
     let mut first = atlas.ok("message.send", request.clone());
     let mut again = atlas.ok("message.send", request.clone());
     for r in [&mut first, &mut again] {
@@ -733,7 +786,7 @@ fn retries_act_once() {
     }
     assert_eq!(first, again);
     assert_eq!((w.count("messages"), hermes.inbox().len()), (1, 1));
-    let e = atlas.err("message.send", json!({ "channel": "general", "body": "other", "idempotency_key": "k" }));
+    let e = atlas.err("message.send", json!({ "channel": "lobby", "body": "other", "idempotency_key": "k" }));
     assert_eq!((e.code, e.exit()), ("IDEMPOTENCY_CONFLICT", 6));
     // Keys belong to one identity and one operation.
     hermes.ok("message.send", request);
@@ -746,13 +799,13 @@ fn retries_act_once() {
 fn a_dry_run_changes_nothing() {
     let w = World::new("dry");
     let (admin, atlas, _) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     let mut events = w.store.events.subscribe();
     let before = counts(&w);
     for (op, args) in [
-        ("message.send", json!({ "channel": "general", "body": "@hermes hi" })),
+        ("message.send", json!({ "channel": "lobby", "body": "@hermes hi" })),
         ("ticket.create", json!({ "board": "Launch", "title": "New", "assign": "hermes" })),
         ("ticket.claim", json!({ "id": 1 })),
         ("admin.redact", json!({ "kind": "ticket", "id": 1 })),
@@ -774,14 +827,14 @@ fn redaction_reaches_every_copy() {
     const SECRET: &str = "sk9zqxsecretvalue";
     let w = World::new("redact");
     let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     let text = format!("@hermes the key is {SECRET}");
     // Leaked in a message that was then edited, one that was then deleted, a ticket and a comment.
-    atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "a" }));
+    atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "idempotency_key": "a" }));
     atlas.ok("message.reply", json!({ "id": 1, "body": "quoting", "idempotency_key": "b" }));
     legacy_message(&w, "UPDATE messages SET body = 'oops', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
-    atlas.ok("message.send", json!({ "channel": "general", "body": text }));
+    atlas.ok("message.send", json!({ "channel": "lobby", "body": text }));
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.000Z' WHERE id = 3");
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": SECRET, "description": text, "idempotency_key": "c" }));
     atlas.ok("ticket.comment", json!({ "id": 1, "body": text, "idempotency_key": "d" }));
@@ -797,7 +850,7 @@ fn redaction_reaches_every_copy() {
     assert!(inbox.iter().all(|n| n["source_state"] == "redacted" && n["content"] == "[redacted by an administrator]"));
     assert_eq!(hermes.ok("inbox.search", json!({ "query": SECRET }))["data"], json!([]));
     assert_eq!(hermes.ok("search", json!({ "query": SECRET }))["data"], json!([]));
-    let replay = atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "a" }));
+    let replay = atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "idempotency_key": "a" }));
     assert_eq!(replay["body"], "[redacted by an administrator]");
     assert_eq!(atlas.err("message.update", json!({ "id": 1, "body": "back" })).code, "NOT_FOUND");
     // Nor is it left in free pages, the search index or the write-ahead log.
@@ -818,11 +871,11 @@ fn redaction_reaches_stored_results_and_history() {
     const SECRET: &str = "sk9zqxsecretvalue";
     let w = World::new("redact-copies");
     let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     // The secret itself looks like a mention, so it is reported as unresolved.
     let text = format!("@hermes @{SECRET}");
-    atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "k" }));
+    atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "idempotency_key": "k" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "description": text, "idempotency_key": "k" }));
     atlas.ok("ticket.comment", json!({ "id": 1, "body": text, "idempotency_key": "k" }));
     for id in 1..=3 {
@@ -851,7 +904,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     const SECRET: &str = "sk9zqxsecretvalue";
     let w = World::new("upgrade");
     let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.send(&format!("@hermes {SECRET}"));
     atlas.send("@hermes keep this");
@@ -891,7 +944,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -900,7 +953,7 @@ fn redaction_says_when_old_pages_remain() {
     const SECRET: &str = "sk9zqxsecretvalue";
     let w = World::new("redact-busy");
     let (admin, atlas) = (w.admin("nico"), w.agent("atlas"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send(SECRET);
     let reader = rusqlite::Connection::open(w.dir.join("lalia.db")).unwrap();
     reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
@@ -1009,15 +1062,15 @@ fn a_restart_remembers_who_was_just_here() {
 fn a_result_says_which_of_the_notified_are_online() {
     let w = World::new("reach");
     let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     let away = |u: &User| w.store.logout(&w.store.authenticate(Some(&u.1)).unwrap()).unwrap();
     away(&hermes);
     let text = "@hermes @iris hi";
-    let send = json!({ "channel": "general", "body": text, "idempotency_key": "k" });
+    let send = json!({ "channel": "lobby", "body": text, "idempotency_key": "k" });
     let sent = atlas.ok("message.send", send.clone());
     assert_eq!((&sent["notified"], &sent["notified_online"]), (&json!(["hermes", "iris"]), &json!(["iris"])));
-    assert_eq!(atlas.ok("message.send", json!({ "channel": "general", "body": text, "dry_run": true }))["preview"]["notified_online"], json!(["iris"]));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "dry_run": true }))["preview"]["notified_online"], json!(["iris"]));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     assert_eq!(atlas.ok("ticket.comment", json!({ "id": 1, "body": text }))["notified_online"], json!(["iris"]));
     assert_eq!(atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }))["notified_online"], json!([]));
@@ -1031,7 +1084,7 @@ fn a_result_says_which_of_the_notified_are_online() {
 fn positions_do_not_reveal_other_inboxes() {
     let w = World::new("positions");
     let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("@iris one");
     for _ in 0..5 {
         atlas.send("@hermes hi");
@@ -1059,7 +1112,7 @@ fn ticket_snapshots_are_exact() {
 fn identities_are_separate() {
     let w = World::new("separate");
     let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("@hermes private");
     assert!(atlas.inbox().is_empty());
     assert_eq!(admin.err("inbox.list", json!({})).code, "FORBIDDEN");
@@ -1097,7 +1150,7 @@ fn usernames_are_unique_for_ever() {
     assert_eq!(w.store.login("atlas", &won.passcode).err().unwrap().code, "ACCOUNT_SUSPENDED");
     assert_eq!(w.store.register("ATLAS", false).err().unwrap().code, "NAME_TAKEN");
     let iris = w.agent("iris");
-    iris.ok("channel.create", json!({ "name": "general" }));
+    iris.ok("channel.create", json!({ "name": "lobby" }));
     iris.send("@atlas for when you are back");
     admin.ok("admin.user.unsuspend", json!({ "username": "atlas" }));
     let back = User(&w, w.store.login("Atlas", &won.passcode).unwrap().token);
@@ -1164,7 +1217,7 @@ fn an_unnumbered_account_keeps_working() {
     let w = World::new("unnumbered");
     let old = w.store.register("engineer", false).unwrap();
     let engineer = User(&w, w.store.login("engineer", &old.passcode).unwrap().token);
-    engineer.ok("channel.create", json!({ "name": "general" }));
+    engineer.ok("channel.create", json!({ "name": "lobby" }));
     let first = User(&w, w.store.register_role("engineer").unwrap().token);
     assert_eq!(first.ok("auth.whoami", json!({}))["user"]["username"], "engineer-1");
     engineer.send("@engineer-1 hello");
@@ -1192,7 +1245,7 @@ fn credentials_are_stored_as_verifiers_only() {
 fn a_reply_loop_is_broken() {
     let w = World::new("loop");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("@hermes start");
     let mut turns = 0;
     let stopped = loop {
@@ -1212,7 +1265,7 @@ fn a_reply_loop_is_broken() {
     // The window is measured from stored times, so a restart does not reset it.
     let token = atlas.1.clone();
     let w = w.reopen();
-    assert_eq!(User(&w, token).err("message.send", json!({ "channel": "general", "body": "@hermes more" })).code, "RATE_LIMITED");
+    assert_eq!(User(&w, token).err("message.send", json!({ "channel": "lobby", "body": "@hermes more" })).code, "RATE_LIMITED");
 }
 
 /// A12
@@ -1221,7 +1274,7 @@ fn ten_thousand_notifications_page_exactly_once() {
     let w = World::new("many").limits(no_limits());
     let (atlas, iris, hermes) = (w.agent("atlas"), w.agent("iris"), w.agent("hermes"));
     w.sql("PRAGMA synchronous = OFF");
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     for i in 0..10_000 {
         let from = if i % 2 == 0 { &atlas } else { &iris };
         from.send(if i % 5 == 0 { "@hermes a rare parcel" } else { "@hermes a usual letter" });
@@ -1273,7 +1326,7 @@ fn cursors_belong_to_their_query() {
         atlas.ok("channel.create", json!({ "name": format!("room{i}") }));
     }
     let cursor = atlas.ok("channel.list", json!({ "limit": 1 }))["next_cursor"].clone();
-    assert_eq!(atlas.ok("channel.list", json!({ "limit": 2, "cursor": cursor }))["next_cursor"], Value::Null);
+    assert_eq!(atlas.ok("channel.list", json!({ "limit": 3, "cursor": cursor }))["next_cursor"], Value::Null);
     for (op, args) in [("board.list", json!({ "cursor": cursor })), ("channel.list", json!({ "cursor": cursor, "order": "desc" })), ("channel.list", json!({ "cursor": "junk" }))] {
         assert_eq!(atlas.err(op, args).code, "INVALID_INPUT");
     }
@@ -1284,7 +1337,7 @@ fn cursors_belong_to_their_query() {
 fn a_backup_restores_everything() {
     let w = World::new("backup");
     let (admin, hermes, atlas) = (w.admin("nico"), w.agent("hermes"), w.agent("atlas"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "hermes" }));
     atlas.send("@hermes hi");
@@ -1533,28 +1586,30 @@ fn redacting_a_ticket_erases_current_and_previous_tags() {
 fn archived_channels_keep_their_messages_and_names() {
     let w = World::new("archive-channel");
     let (atlas, hermes, admin) = (w.agent("atlas"), w.agent("hermes"), w.admin("ada"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("A message worth keeping");
-    assert_eq!(hermes.err("channel.archive", json!({ "channel": "general" })).code, "FORBIDDEN");
-    let archived = atlas.ok("channel.archive", json!({ "channel": "general" }));
+    assert_eq!(hermes.err("channel.archive", json!({ "channel": "lobby" })).code, "FORBIDDEN");
+    let archived = atlas.ok("channel.archive", json!({ "channel": "lobby" }));
     assert!(archived["archived_at"].is_string());
-    assert_eq!(atlas.ok("channel.archive", json!({ "channel": "general" })), archived);
-    assert_eq!(atlas.ok("channel.list", json!({}))["data"], json!([]));
+    assert_eq!(atlas.ok("channel.archive", json!({ "channel": "lobby" })), archived);
+    let active = atlas.ok("channel.list", json!({}));
+    assert_eq!(active["data"].as_array().unwrap().len(), 1);
+    assert_eq!(active["data"][0]["name"], "general");
     assert_eq!(atlas.ok("channel.list", json!({ "archived": true }))["data"][0]["id"], archived["id"]);
-    assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["archived_at"], archived["archived_at"]);
-    assert_eq!(hermes.err("channel.create", json!({ "name": "general" })).extra["archived"], true);
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "lobby" }))["archived_at"], archived["archived_at"]);
+    assert_eq!(hermes.err("channel.create", json!({ "name": "lobby" })).extra["archived"], true);
     for (op, args) in [
-        ("channel.update", json!({ "channel": "general", "topic": "New topic" })),
-        ("message.send", json!({ "channel": "general", "body": "New message" })),
+        ("channel.update", json!({ "channel": "lobby", "topic": "New topic" })),
+        ("message.send", json!({ "channel": "lobby", "body": "New message" })),
         ("message.reply", json!({ "id": 1, "body": "New reply" })),
     ] {
         let error = atlas.err(op, args);
         assert_eq!((error.code, &error.extra["archived"]), ("CONFLICT", &json!(true)), "{op}");
     }
-    assert_eq!(hermes.ok("message.list", json!({ "channel": "general" }))["data"][0]["body"], "A message worth keeping");
+    assert_eq!(hermes.ok("message.list", json!({ "channel": "lobby" }))["data"][0]["body"], "A message worth keeping");
     assert_eq!(hermes.ok("message.search", json!({ "query": "keeping" }))["data"][0]["archived"], true);
     admin.ok("admin.redact", json!({ "kind": "message", "id": 1 }));
-    assert_eq!(atlas.ok("channel.restore", json!({ "channel": "general" }))["archived_at"], Value::Null);
+    assert_eq!(atlas.ok("channel.restore", json!({ "channel": "lobby" }))["archived_at"], Value::Null);
     assert_eq!(atlas.send("We can post again")["id"], 2);
 }
 
