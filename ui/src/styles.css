@@ -133,14 +133,14 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .notice { padding: 0.5rem 0.8rem; border-radius: var(--radius); background: var(--warn-wash); font-size: 0.88rem; }
 .archived-note { display: flex; flex-wrap: wrap; gap: 0.2rem 0.9rem; margin: 0.8rem 1.4rem; }
 .channel-notice { display: flex; align-items: baseline; gap: 0.9rem; padding: 0.4rem 1.4rem; border-bottom: 1px solid var(--line); background: var(--wash); font-size: 0.9rem; }
-.notice-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
+.notice-text { flex: 1; min-width: 0; margin-inline: -3px; padding-inline: 3px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 /* The clamp does not count the lines of a code block or a table. */
 .channel-notice:not(.open) .notice-text { max-height: 1.6em; }
 .channel-notice:not(.open) .prose > *, .channel-notice .prose > :first-child { margin-top: 0; }
 .channel-notice .prose > :last-child { margin-bottom: 0; }
 .channel-notice:not(.open) hr:first-child:not(:only-child) { display: none; }
 .channel-notice:not(.open) table { white-space: nowrap; }
-.notice-text :focus-visible { outline-offset: -2px; }
+.notice-text :focus-visible { outline-offset: 1px; }
 .channel-notice:not(.open) :is(pre, table) { margin: 0; padding: 0; overflow: visible; background: none; }
 .channel-notice:not(.open) :is(th, td) { padding-block: 0; border-color: transparent; }
 .channel-notice.open .notice-text { display: block; max-height: 40dvh; overflow-y: auto; }
