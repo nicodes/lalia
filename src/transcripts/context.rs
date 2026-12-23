@@ -7,7 +7,7 @@ use crate::store::activity::{Moment, Source};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Anchor {
-    pub offset: u64,
+    pub(super) position: Position,
     pub end: u64,
     pub confirmed: bool,
 }
@@ -41,14 +41,12 @@ pub(crate) fn locate(file: &mut File, moment: &Moment) -> Res<Option<Anchor>> {
         let content = &line["message"]["content"];
         let assistant = line["type"] == "assistant";
         let user = line["type"] == "user";
-        if !(assistant || user) || !(content.is_string() || content.is_array()) || line["isMeta"] == true {
-            continue;
-        }
+        let Some((block, _, _)) = blocks(&line).next() else { continue };
         before |= at <= moment.at;
         after |= at >= moment.at;
         let distance = (at - moment.at).abs();
         if nearest.is_none_or(|(best, _)| distance < best) {
-            nearest = Some((distance, start));
+            nearest = Some((distance, Position { offset: start, block }));
         }
         if let Some(source) = &moment.source && distance <= chrono::TimeDelta::minutes(2) {
             // Both sets are bounded. Excess evidence is ambiguous, not a match.
@@ -61,11 +59,11 @@ pub(crate) fn locate(file: &mut File, moment: &Moment) -> Res<Option<Anchor>> {
                 }
             }
             if user && at >= moment.at && results.len() <= 128 {
-                for result in tool_results(&line) {
+                for (block, result) in tool_results(&line) {
                     if result["is_error"] != true && let Some(id) = result["tool_use_id"].as_str().filter(|id| id.len() <= 128)
                         && text(&result["content"]).lines().any(|line| matching_result(line, moment, source))
                     {
-                        results.push((id.to_owned(), start));
+                        results.push((id.to_owned(), Position { offset: start, block }));
                     }
                     if results.len() > 128 { break; }
                 }
@@ -73,11 +71,11 @@ pub(crate) fn locate(file: &mut File, moment: &Moment) -> Res<Option<Anchor>> {
         }
     }
     if calls.len() <= 128 && results.len() <= 128
-        && let Some((_, offset)) = results.into_iter().find(|(id, _)| calls.contains(id))
+        && let Some((_, position)) = results.into_iter().find(|(id, _)| calls.contains(id))
     {
-        return Ok(Some(Anchor { offset, end, confirmed: true }));
+        return Ok(Some(Anchor { position, end, confirmed: true }));
     }
-    Ok(nearest.filter(|_| before && after).map(|(_, offset)| Anchor { offset, end, confirmed: false }))
+    Ok(nearest.filter(|_| before && after).map(|(_, position)| Anchor { position, end, confirmed: false }))
 }
 
 fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Option<&'a str> {

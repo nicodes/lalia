@@ -335,6 +335,7 @@ mod tests {
         let at = DateTime::parse_from_rfc3339(message["created_at"].as_str().unwrap()).unwrap().to_utc();
         let assistant = |at, content| json!({ "type": "assistant", "timestamp": stamp(at), "message": { "content": content } });
         let result = |at, id, output| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [
+            { "type": "image" },
             { "type": "tool_result", "tool_use_id": id, "content": output }
         ] } });
         let earlier = at - TimeDelta::seconds(20);
@@ -371,6 +372,10 @@ mod tests {
         let match_by_message = around(json!({ "message": message["id"], "limit": 2 }));
         assert_eq!(match_by_message["link"]["id"], old);
         assert_eq!(match_by_message["page"]["data"][1]["kind"], "result");
+        let confirmed = &match_by_message["page"];
+        assert_eq!(confirmed["anchor"], confirmed["data"][1]["id"]);
+        assert!(confirmed["anchor"].as_str().unwrap().ends_with(":1"));
+        assert_eq!(confirmed["confirmed"], true);
         for args in [
             json!({ "comment": comment["id"] }),
             json!({ "event": event }),
@@ -384,6 +389,8 @@ mod tests {
         assert_eq!(chosen["link"]["id"], new);
         assert_eq!(chosen["page"]["data"].as_array().unwrap().len(), 1);
         assert_eq!(chosen["page"]["data"][0]["text"], "new note");
+        assert!(chosen["page"]["anchor"].as_str().unwrap().ends_with(":1"));
+        assert_eq!(chosen["page"]["confirmed"], false);
         assert_eq!(around(json!({ "username": "atlas-1", "at": stamp(earlier - TimeDelta::seconds(1)) }))["state"], "missing");
         fs::remove_file(project.join("old.jsonl")).unwrap();
         assert_eq!(around(json!({ "message": message["id"], "link_id": old }))["state"], "missing");

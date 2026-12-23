@@ -179,8 +179,8 @@ fn timestamp(line: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(line["timestamp"].as_str()?).ok().map(|at| at.to_utc())
 }
 
-fn tool_results(line: &Value) -> impl Iterator<Item = &Value> {
-    line["message"]["content"].as_array().into_iter().flatten().filter(|b| {
+fn tool_results(line: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    line["message"]["content"].as_array().into_iter().flatten().enumerate().filter(|(_, b)| {
         line["type"] == "user" && b["type"] == "tool_result" && b["tool_use_id"].as_str().is_some_and(|id| !id.is_empty())
     })
 }
@@ -202,7 +202,7 @@ pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(St
         }
         let Ok(line) = serde_json::from_slice::<Value>(bytes) else { continue };
         let Some(at) = timestamp(&line).filter(|at| *at >= since) else { continue };
-        for block in tool_results(&line).filter(|b| b["is_error"] != true) {
+        for (_, block) in tool_results(&line).filter(|(_, b)| b["is_error"] != true) {
             let content = text(&block["content"]);
             for output in content.lines() {
                 let Ok(Value::Object(value)) = serde_json::from_str::<Value>(output.trim()) else { continue };
@@ -245,24 +245,35 @@ impl Entry {
     }
 }
 
-fn entries(line: &Value) -> Vec<(usize, Entry)> {
-    let prompt = match line["type"].as_str() {
-        Some("user") => true,
-        Some("assistant") => false,
-        _ => return vec![],
-    };
-    let at = timestamp(line).map(crate::store::stamp);
+fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
+    let role = line["type"].as_str();
     let content = &line["message"]["content"];
-    let map = |block: &Value| {
-        let mut entry = Entry { at: at.clone(), kind: if prompt { "prompt" } else { "text" }, text: String::new(), tool: None, tool_id: None, error: false, source_clipped: false };
-        match block["type"].as_str() {
-            Some("thinking") if !prompt => {
-                entry.kind = "thinking";
-                entry.text = text(&block["thinking"]);
-                if entry.text.trim().is_empty() { return None; }
-            }
-            Some("tool_use") if !prompt => {
-                entry.kind = "call";
+    let written = match role {
+        Some("assistant") => Some("text"),
+        Some("user") if line["isMeta"] != true => Some("prompt"),
+        _ => None,
+    };
+    let plain = content.is_string().then_some(written).flatten().map(|kind| (0, kind, content));
+    let structured = content.as_array().into_iter().flatten().enumerate().filter_map(move |(index, block)| {
+        let kind = match (role, block["type"].as_str()) {
+            (Some("assistant"), Some("thinking")) if !text(&block["thinking"]).trim().is_empty() => "thinking",
+            (Some("assistant"), Some("tool_use")) => "call",
+            (Some("user"), Some("tool_result")) => "result",
+            (_, Some("text")) => written?,
+            _ => return None,
+        };
+        Some((index, kind, block))
+    });
+    plain.into_iter().chain(structured)
+}
+
+fn entries(line: &Value) -> Vec<(usize, Entry)> {
+    let at = timestamp(line).map(crate::store::stamp);
+    blocks(line).map(|(index, kind, block)| {
+        let mut entry = Entry { at: at.clone(), kind, text: String::new(), tool: None, tool_id: None, error: false, source_clipped: false };
+        match kind {
+            "thinking" => entry.text = text(&block["thinking"]),
+            "call" => {
                 entry.tool = block["name"].as_str().map(str::to_owned);
                 entry.tool_id = block["id"].as_str().map(str::to_owned);
                 entry.text = match entry.tool.as_deref() {
@@ -274,21 +285,16 @@ fn entries(line: &Value) -> Vec<(usize, Entry)> {
                     _ => block["input"].to_string(),
                 };
             }
-            Some("tool_result") if prompt => {
-                entry.kind = "result";
+            "result" => {
                 entry.tool_id = block["tool_use_id"].as_str().map(str::to_owned);
                 entry.error = block["is_error"] == true;
                 entry.text = text(&block["content"]);
             }
-            Some("text") if !prompt || line["isMeta"] != true => entry.text = text(&block["text"]),
-            _ => return None,
+            _ if block.is_string() => entry.text = text(block),
+            _ => entry.text = text(&block["text"]),
         }
-        Some(entry)
-    };
-    if let Some(body) = content.as_str() && (!prompt || line["isMeta"] != true) {
-        return vec![(0, Entry { kind: if prompt { "prompt" } else { "text" }, at, text: body.into(), tool: None, tool_id: None, error: false, source_clipped: false })];
-    }
-    content.as_array().into_iter().flatten().enumerate().filter_map(|(i, b)| map(b).map(|entry| (i, entry))).collect()
+        (index, entry)
+    }).collect()
 }
 
 fn check_position(file: &mut File, position: Position, end: u64) -> Res<()> {
@@ -439,7 +445,7 @@ pub(crate) fn read(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
 
 pub(crate) fn around(file: &mut File, anchor: Anchor, outline: &Outline<'_>) -> Res<Value> {
     let limit = outline.args.opt_int("limit").unwrap_or(8) as usize;
-    let at = Position { offset: anchor.offset, block: 0 };
+    let at = anchor.position;
     let mut earlier = page(file, anchor.end, Some(at), None, limit / 2, outline)?;
     let mut later = page(file, anchor.end, None, Some(at), limit - earlier.data.len(), outline)?;
     let remaining = limit - later.data.len();
@@ -448,7 +454,10 @@ pub(crate) fn around(file: &mut File, anchor: Anchor, outline: &Outline<'_>) -> 
     }
     earlier.data.append(&mut later.data);
     earlier.newer = later.newer;
-    Ok(earlier.json())
+    let mut answer = earlier.json();
+    answer["anchor"] = json!(at.encode());
+    answer["confirmed"] = json!(anchor.confirmed);
+    Ok(answer)
 }
 
 pub(crate) fn entry(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
@@ -498,7 +507,7 @@ mod tests {
         let outline = |args| Outline { args, viewer: "reader-1", username: "atlas-1", link_id: "test-link" };
         let defaults = Args::default();
         let answer = read(&mut file, &outline(&defaults)).unwrap();
-        assert_eq!(answer["data"][0]["text"], r#"opening {\"[redacted]\",\"[redacted]\"} closing"#);
+        assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);
         assert_eq!(answer["data"][2]["text"], "[redacted]");
         assert!(!answer.to_string().contains("ghp_"));
         let detail_args = Args([("id".into(), json!("0:1")), ("offset".into(), json!(0))].into());
@@ -527,7 +536,7 @@ mod tests {
         write!(file, "{}", line(now + chrono::TimeDelta::hours(1))).unwrap();
         let moment = Moment { user: 1, username: "atlas-1".into(), at: now, source: None };
         let anchor = locate(&mut file, &moment).unwrap().unwrap();
-        assert_eq!(anchor.offset, offset);
+        assert_eq!(anchor.position.offset, offset);
         assert!(anchor.end > 300 * 1024 * 1024);
         let after_unpublished = Moment { at: now + chrono::TimeDelta::minutes(1), ..moment };
         assert!(locate(&mut file, &after_unpublished).unwrap().is_none());

@@ -32,6 +32,7 @@ Use `--comment` or `--event` for a ticket comment or history event. If several
 sessions match, repeat with a candidate's `--link-id`. `session read` takes the
 author and link ID, with `--before` or `--after` for paging. Both commands accept
 `--kind` and `--text`. Run a shortened entry's `command` to read more.
+`anchor` is the entry closest to the moment. `confirmed` marks a matching command result.
 `source_clipped` means the harness may have cut the result before Lalia read it.
 
 Lost passcode? A human administrator can run `admin user reset-passcode USER`.
