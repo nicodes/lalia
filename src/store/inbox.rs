@@ -28,7 +28,7 @@ fn select(search: bool) -> String {
 
 fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     let body: String = r.get(4)?;
-    let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
+    let (content, truncated) = preview_at(&body, if full { usize::MAX } else { limit });
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
     let mut source = parse(3)?;
     let (fyi, changes) = source.as_object_mut().map_or((None, None), |fields| {
@@ -48,32 +48,40 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     if r.get(9)? {
         record["from_person"] = true.into();
     }
-    if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
-        record["change_count"] = ids.into();
+    if let Some(ids) = changes {
+        let events = self::changes(ctx, &ids)?;
+        let (line, left) = crate::plain::changes(&events, record["from"].as_str().unwrap_or_default());
+        record["change_count"] = ids.as_array().map_or(0, Vec::len).into();
+        // The text of a notification about changes has them already. An archived ticket says it itself.
+        // Nothing of this line is stored, so a redaction leaves no copy.
+        if !body.ends_with(&line) && line != "archived" {
+            record["changed"] = line.into();
+        }
+        if left > 0 {
+            record["changes_left"] = left.into();
+        }
+        if full {
+            record["changes"] = events.into();
+        }
     }
     Ok(record)
 }
 
-fn add_changes(ctx: &Ctx, row: &Row, record: &mut Value) -> Res<()> {
-    if record["change_count"].is_u64() {
-        let raw: String = ctx.tx.query_row(
-            "SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'actor', u.name,
-                        'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
-             FROM json_each(?1, '$.change_ids') ids JOIN ticket_events e ON e.id = ids.value JOIN users u ON u.id = e.actor_id",
-            [row.get::<_, String>(3)?], |r| r.get(0),
-        )?;
-        record["changes"] = serde_json::from_str(&raw).map_err(internal)?;
-    }
-    Ok(())
+/// The ticket events with these IDs.
+pub(super) fn changes(ctx: &Ctx, ids: &Value) -> Res<Vec<Value>> {
+    let raw: String = ctx.tx.query_row(
+        "SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'actor', u.name,
+                    'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
+         FROM json_each(?1) ids JOIN ticket_events e ON e.id = ids.value JOIN users u ON u.id = e.actor_id",
+        [ids.to_string()], |r| r.get(0),
+    )?;
+    serde_json::from_str(&raw).map_err(internal)
 }
 
 fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
         .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| {
-            Ok(json_of(ctx, r, true, PREVIEW).and_then(|mut record| {
-                add_changes(ctx, r, &mut record)?;
-                Ok(record)
-            }))
+            Ok(json_of(ctx, r, true, PREVIEW))
         })
         .optional()?
         .ok_or_else(|| not_found(format!("Notification {id}")))?
@@ -111,10 +119,8 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let search = args.opt("query").is_some();
     ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |ctx, row| {
         let mut record = json_of(ctx, row, full || search, PREVIEW)?;
-        if full {
-            add_changes(ctx, row, &mut record)?;
-        }
         if search && !full {
+            record.as_object_mut().map(|fields| fields.remove("changes"));
             let (text, truncated) = search::excerpt(&row.get::<_, String>(10)?, record["content"].as_str().unwrap_or_default());
             record["content"] = text.into();
             record["truncated"] = truncated.into();

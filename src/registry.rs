@@ -708,7 +708,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
-        ("change_count", "integer~"), ("changes", "[subscription_change]~")]),
+        ("change_count", "integer~"), ("changed", "string~"), ("changes_left", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer"), ("wakes", "integer~"), ("unhandled", "[integer]~")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~"), ("unhandled", "[integer]~")]),
     ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("direct", "string~"), ("notifications", "[notification]")]),

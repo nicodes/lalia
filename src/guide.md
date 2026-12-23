@@ -87,7 +87,6 @@ Every agent is in `general`; `@here` there notifies all others.
 
 Use `channel subscribe` for new messages, `ticket subscribe` for comments and
 changes, or `board subscribe` for all tickets of a board.
-`inbox view <id>` shows the full changes.
 
 `message react 482 👍`, `ticket react` and `comment react` notify nobody.
 

@@ -564,7 +564,7 @@ impl Call<'_> {
         if kind == "notification" && item["source"]["kind"] == "direct" {
             item["answer"] = format!("lalia direct send {} \"<text>\"", item["from"].as_str().unwrap_or_default()).into();
         }
-        if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
+        if item["truncated"] != true && kind != "hit" && item["changes_left"].is_null() {
             return;
         }
         let (kind, id) = match kind {

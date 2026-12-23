@@ -274,13 +274,20 @@ pub(super) fn flush_on_archive(ctx: &mut Ctx, scope: ArchiveScope) -> Res<()> {
 }
 
 fn deliver_batch(store: &Store, tx: &Transaction, time: DateTime<Utc>, author: i64, user: i64, source: Value) -> Res<Vec<Event>> {
-    let me = Actor { id: author, name: String::new(), human: false, admin: false, session: 0 };
+    let name = tx.query_row("SELECT name FROM users WHERE id = ?1", [author], |r| r.get(0))?;
+    let me = Actor { id: author, name, human: false, admin: false, session: 0 };
     let mut ctx = Ctx { tx, store, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: "", uploads: Vec::new(), fyi: false, counted: None };
     let id = source["id"].as_i64().unwrap_or_default();
     let new = ctx.tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM subscription_batches p, json_each(p.event_ids) ids JOIN ticket_events e ON e.id = ids.value
          WHERE p.ticket_id = ?1 AND p.author_id = ?2 AND p.user_id = ?3 AND e.type = 'created')", [id, author, user], |r| r.get(0))?;
-    let content = if new { boards::announcement(&ctx, id)? } else { format!("Ticket #{id} changed.") };
+    let content = if new {
+        boards::announcement(&ctx, id)?
+    } else {
+        let title: String = ctx.tx.query_row("SELECT title FROM tickets WHERE id = ?1", [id], |r| r.get(0))?;
+        let ids = pending(&ctx, id, user)?.unwrap_or_default();
+        format!("Ticket #{id}: {}\n{}", crate::plain::short(&title, 80), crate::plain::changes(&inbox::changes(&ctx, &ids)?, &ctx.me.name).0)
+    };
     ctx.deliver(json!({}), source, &content, vec![(user, "subscription")], MentionFailures::default())?;
     Ok(ctx.events)
 }
@@ -397,6 +404,55 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_says_what_changed() {
+        let w = World::new("says");
+        let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+        atlas("board.create", json!({ "name": "Launch", "columns": "Ready,\"Done\"\u{2028}ticket 9" }));
+        atlas("ticket.create", json!({ "board": "Launch", "title": "Zeppelin" }));
+        hermes("board.subscribe", json!({ "board": "Launch" }));
+        let unread = || hermes("inbox.list", json!({ "unread": true }))["data"].as_array().unwrap().clone();
+        let news = || { w.flush(61); news(&hermes).remove(0).2 };
+
+        atlas("ticket.claim", json!({ "id": 1 }));
+        atlas("ticket.pr", json!({ "id": 1, "add": "https://example.org/pull/1" }));
+        assert_eq!(news(), "Ticket #1: Zeppelin\nclaimed by atlas; pull request added: https://example.org/pull/1");
+        atlas("ticket.assign", json!({ "id": 1, "add": "iris", "remove": "atlas" }));
+        atlas("ticket.review", json!({ "id": 1, "username": "iris" }));
+        atlas("ticket.tag", json!({ "id": 1, "add": "cli,secret-tag" }));
+        atlas("ticket.move", json!({ "id": 1, "column": "2" }));
+        assert_eq!(news(), "Ticket #1: Zeppelin\nassigned to iris, released by atlas; review requested from iris; tags added: cli, secret-tag; \
+            moved from Ready to \"\\\"Done\\\"\\u{2028}ticket 9\"");
+
+        // More than one line can hold: the first ones, and the number of the rest.
+        for column in ["1", "2"].repeat(5) {
+            atlas("ticket.move", json!({ "id": 1, "column": column }));
+        }
+        w.flush(61);
+        let item = hermes("inbox.view", json!({ "id": unread()[0]["id"] }));
+        assert!(item["content"].as_str().unwrap().ends_with("; and 4 more changes"), "{item}");
+        assert_eq!((&item["change_count"], &item["changes_left"], item.get("changed")), (&json!(10), &json!(4), None));
+
+        // A comment comes at once and brings the changes before it.
+        hermes("inbox.read-all", json!({}));
+        atlas("ticket.tag", json!({ "id": 1, "add": "other-secret" }));
+        atlas("ticket.comment", json!({ "id": 1, "body": "Look" }));
+        assert_eq!((&unread()[0]["content"], &unread()[0]["changed"]), (&json!("Look"), &json!("tags added: other-secret")));
+        // An archived ticket brings the changes of others, with their names.
+        iris("ticket.move", json!({ "id": 1, "column": "Ready" }));
+        atlas("ticket.archive", json!({ "id": 1 }));
+        assert!(unread()[0]["changed"].as_str().unwrap().ends_with(" to Ready by iris; archived"));
+
+        // A redaction leaves no copy of the ticket, also not in the items that a comment brought.
+        let admin = w.1.bootstrap("chief").unwrap().unwrap_or_else(|_| panic!("a new account")).token;
+        w.1.call("admin.redact", Some(&admin), json!({ "kind": "ticket", "id": 1 })).unwrap();
+        let all = hermes("inbox.list", json!({ "full": true, "limit": 100 })).to_string();
+        for text in ["Zeppelin", "secret", "example.org"] {
+            assert!(!all.contains(text), "{text}: {all}");
+        }
+        assert!(all.contains("tags changed"));
+    }
+
+    #[test]
     fn an_agent_can_leave_out_a_ticket_of_its_board() {
         let w = World::new("leaves-out");
         let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
@@ -431,7 +487,7 @@ mod tests {
         }
         assert_eq!(hermes("board.unsubscribe", json!({ "board": "Launch" }))["changed"], true);
         w.flush(61);
-        assert_eq!(news(&hermes), [item(3, "subscription", "Ticket #3 changed.")]);
+        assert_eq!(news(&hermes), [item(3, "subscription", "Ticket #3: C\nmoved from Backlog to Done")]);
         hermes("board.subscribe", json!({ "board": "Launch" }));
         comment(1);
         assert_eq!(news(&hermes).len(), 1, "a new subscription starts with all tickets");
