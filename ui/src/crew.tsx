@@ -4,8 +4,6 @@ import { For, Show } from "solid-js";
 import type { Ticket } from "./api";
 import { Avatar, stateOf, useSession } from "./shared";
 
-const Eye = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.2 8S3.6 3.4 8 3.4 14.8 8 14.8 8 12.4 12.6 8 12.6 1.2 8 1.2 8Z" /><circle cx="8" cy="8" r="2" /></svg>;
-
 /** More than this many are a number, so that a card keeps its size. */
 const SHOWN = 2;
 
@@ -18,7 +16,6 @@ function Stack(props: { names: string[]; what: "Assigned to" | "Reviewed by"; na
   return (
     <Show when={props.names.length}>
       <span class="crew" classList={{ reviewers: props.what === "Reviewed by" }} role="img" aria-label={said()} title={said()}>
-        <Show when={props.what === "Reviewed by"}><Eye /></Show>
         <For each={shown()}>{(name) => <Avatar name={name} />}</For>
         <Show when={props.named && props.names.length === 1}><span class="name">{props.names[0]}</span></Show>
         <Show when={props.names.length > shown().length}><span class="rest">+{props.names.length - shown().length}</span></Show>
