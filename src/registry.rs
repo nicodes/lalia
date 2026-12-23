@@ -347,6 +347,14 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("finished_columns", Csv, "Names of finished columns; by default all columns are open")], "board", "Create a board"),
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
+        cmd("board stats", User, Read, vec![board(),
+            opt("since", Time, "Start of the period, inclusive"), opt("until", Time, "End of the period, exclusive"),
+            opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
+            opt("tags", Tags, "Any of these tags at the end of the period"),
+            opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
+            opt("full", Flag, "Include charts and breakdowns"), opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
+            opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
+        ], "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
         cmd("board archive", User, Write, vec![board()], "board", "Make a board and its tickets read-only (creator or administrator)"),
         cmd("board restore", User, Write, vec![board()], "board", "Reopen an archived board (creator or administrator)"),
@@ -487,6 +495,33 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("people_result", &[("changed", "boolean"), ("hint", "string~")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer"), ("finished", "boolean")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
+    ("board_stats", &[
+        ("board_id", "integer"), ("board", "string"), ("since", "time"), ("until", "time"), ("has_finished_columns", "boolean"),
+        ("min_trend_tickets", "integer"), ("work_start", "first_assignment|column_entry"), ("work_column_id", "integer?"),
+        ("review_column_id", "integer?"), ("ticket_count", "integer"), ("unmapped_columns", "[string]"), ("summary", "stats_summary"),
+        ("bucket", "day|week|month|year~"), ("series", "[stats_bucket]~"), ("columns", "[stats_column]~"),
+        ("bottleneck_column_key", "string?~"), ("oldest_open", "[stats_open_ticket]~"), ("longest_without_move", "[stats_open_ticket]~"),
+        ("agents", "[stats_agent]~"), ("models", "[stats_group]~"), ("roles", "[stats_group]~"), ("tags", "[stats_tag]~"),
+    ]),
+    ("stats_count", &[("count", "integer"), ("tickets", "integer"), ("key", "string")]),
+    ("stats_duration", &[("tickets", "integer"), ("samples", "integer"), ("median_seconds", "number?"),
+        ("p90_seconds", "number?"), ("max_seconds", "number?"), ("key", "string")]),
+    ("stats_summary", &[("created", "stats_count"), ("finished", "stats_count?"), ("open", "stats_count"), ("rework_tickets", "stats_count"),
+        ("creation_to_finished", "stats_duration?"), ("work_start_to_finished", "stats_duration?")]),
+    ("stats_bucket", &[("since", "time"), ("until", "time"), ("created", "stats_count"), ("finished", "stats_count?"),
+        ("open", "stats_count"), ("columns", "[stats_occupancy]")]),
+    ("stats_occupancy", &[("column_key", "string"), ("occupancy", "stats_count")]),
+    ("stats_column", &[("key", "string"), ("id", "integer?"), ("name", "string"), ("position", "integer?"), ("finished", "boolean?"),
+        ("aliases", "[string]"), ("time_in_column", "stats_duration"), ("waiting", "stats_duration")]),
+    ("stats_open_ticket", &[("id", "integer"), ("column_key", "string"), ("created_at", "time"), ("entered_at", "time"),
+        ("age_seconds", "number"), ("seconds_without_move", "number")]),
+    ("stats_people", &[("finished", "stats_count?"), ("open", "stats_count"), ("rework_tickets", "stats_count"), ("comments", "stats_count"),
+        ("assignment_to_review", "stats_duration?"), ("assignment_to_finished", "stats_duration?"), ("review_request_to_response", "stats_duration")]),
+    ("stats_agent", &[("username", "string"), ("model", "string?"), ("role", "string?"), ("metrics", "stats_people")]),
+    ("stats_group", &[("name", "string"), ("metrics", "stats_people")]),
+    ("stats_tag", &[("name", "string"), ("summary", "stats_summary"), ("columns", "[stats_tag_column]")]),
+    ("stats_tag_column", &[("column_key", "string"), ("time_in_column", "stats_duration")]),
+    ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~")]),
@@ -528,6 +563,9 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
 
 /// Check a value against a declared type. Used in debug builds and tests to stop drift.
 pub fn conforms(ty: &str, value: &Value) -> Result<(), String> {
+    if let Some((left, right)) = ty.split_once(" / ") {
+        return conforms(left, value).or_else(|_| conforms(right, value));
+    }
     if let Some(inner) = ty.strip_suffix('?') {
         return if value.is_null() { Ok(()) } else { conforms(inner, value) };
     }
@@ -547,6 +585,7 @@ pub fn conforms(ty: &str, value: &Value) -> Result<(), String> {
     }
     let ok = match ty {
         "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
         "string" | "time" => value.is_string(),
         "boolean" => value.is_boolean(),
         "object" => value.is_object(),
@@ -784,7 +823,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "schema_version": crate::VERSION, "stable": false,
         "commands": commands,
         "types": types,
-        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both.",
+        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work remains; `idle` means connected with no work; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",

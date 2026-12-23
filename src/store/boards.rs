@@ -199,7 +199,7 @@ pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         for (ticket, position, is_archived) in moved {
             let end = if is_archived { &mut archived } else { &mut active };
             update.execute([target, *end, ticket])?;
-            record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"],
+            record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"], "from_column_id": id, "to_column_id": target,
                 "from_position": position, "to_position": *end }))?;
             *end += 1;
         }
@@ -357,7 +357,8 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let reviewers = ticket_people::add(ctx, id, Role::Reviewer, reviewers)?;
     place(ctx, "tickets", "column_id", column, id, None)?;
     let created = load(ctx, id)?.json;
-    record(ctx, id, "created", json!({ "column": created["column"], "assignees": created["assignees"], "reviewers": created["reviewers"] }))?;
+    record(ctx, id, "created", json!({ "column": created["column"], "column_id": column,
+        "assignees": created["assignees"], "reviewers": created["reviewers"] }))?;
     tags::change(ctx, id, &[], args.list("tags").unwrap_or_default(), vec![])?;
     let recipients = assignees.into_iter().map(|u| (u, Role::Assignee.reason()))
         .chain(reviewers.into_iter().map(|u| (u, Role::Reviewer.reason()))).collect();
@@ -553,7 +554,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         }
         let to = load(ctx, ticket.id)?.json;
         if column != ticket.column || to["position"] != ticket.json["position"] {
-            record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to["column"],
+            record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to["column"], "from_column_id": ticket.column, "to_column_id": column,
                 "from_position": ticket.json["position"], "to_position": to["position"] }))?;
         }
     }

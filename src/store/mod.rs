@@ -3,6 +3,7 @@
 
 mod accounts;
 pub(crate) mod activity;
+mod analytics;
 mod archives;
 mod boards;
 mod here;
@@ -170,6 +171,7 @@ fn handler(op: &str) -> Option<Handler> {
         "board.create" => boards::create,
         "board.list" => boards::list,
         "board.view" => boards::view,
+        "board.stats" => analytics::stats,
         "board.update" => boards::update,
         "board.archive" => boards::archive,
         "board.restore" => boards::restore,
