@@ -44,7 +44,8 @@ class Daemon {
 let daemon: Daemon;
 let view: View;
 let screen: { part?: Part; atEnd: boolean; went: (number | "end" | undefined)[]; pointed: number[]; missing?: number; elsewhere?: string; failed?: string };
-const settle = (ms = 25) => new Promise((done) => setTimeout(done, ms));
+/** In small steps: if a busy computer stops this process for a moment, the timers of the view still get their turn. */
+const settle = async (ms = 25) => { for (let left = ms; left > 0; left -= 5) await new Promise((done) => setTimeout(done, 5)); };
 const ids = () => screen.part?.messages.map((m) => m.id) ?? [];
 const numbers = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
