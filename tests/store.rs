@@ -794,11 +794,11 @@ fn identities_are_separate() {
     let (admin, atlas, hermes) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
     atlas.ok("channel.create", json!({ "name": "general" }));
     atlas.send("@hermes private");
-    for other in [&admin, &atlas] {
-        assert!(other.inbox().is_empty());
-        for op in ["inbox.view", "inbox.read", "inbox.unread"] {
-            assert_eq!(other.err(op, json!({ "id": 1 })).code, "NOT_FOUND");
-        }
+    assert!(atlas.inbox().is_empty());
+    assert_eq!(admin.err("inbox.list", json!({})).code, "FORBIDDEN");
+    for op in ["inbox.view", "inbox.read", "inbox.unread"] {
+        assert_eq!(atlas.err(op, json!({ "id": 1 })).code, "NOT_FOUND");
+        assert_eq!(admin.err(op, json!({ "id": 1 })).code, "FORBIDDEN");
     }
     assert_eq!(hermes.inbox()[0]["read_at"], Value::Null);
     let session = hermes.ok("auth.whoami", json!({}))["session_id"].clone();

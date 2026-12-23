@@ -388,7 +388,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("next", &[("run_in_background", "string"), ("why", "string")]),
     ("registration", &[("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
-    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next")]),
+    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next?")]),
     ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
     ("stopped", &[("stopped", "boolean")]),

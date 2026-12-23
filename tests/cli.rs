@@ -336,7 +336,7 @@ fn listeners_get_their_own_notifications_across_a_restart() {
 fn replay_meets_live_without_a_gap() {
     let w = World::new("replay");
     w.team(&["atlas", "iris", "hermes"]);
-    let send = |i| drop(w.send(["atlas", "iris"][i % 2], &format!("@hermes {i}")));
+    let send = |i: usize| drop(w.send(["atlas", "iris"][i % 2], &format!("@hermes {i}")));
     for i in 0..15 {
         send(i);
     }
@@ -605,7 +605,9 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     assert_eq!(w.ok(&["status"])["running"], false);
     assert_eq!(w.run(&["--as", "owner", "auth", "whoami"]).code, 3);
     assert_eq!(login("owner", owner["passcode"].as_str().unwrap()).code, 3);
-    assert_eq!(login("owner", recovered["passcode"].as_str().unwrap()).code, 0);
+    let signed_in = login("owner", recovered["passcode"].as_str().unwrap());
+    assert_eq!(signed_in.code, 0);
+    assert!(signed_in.out["next"].is_null());
     assert_eq!(w.ok(&["--as", "owner", "auth", "whoami"])["user"]["admin"], true);
 }
 
