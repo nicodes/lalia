@@ -18,8 +18,9 @@ export function PersonPage() {
 function Person(props: { name: string }) {
   const { me, users } = useSession();
   const user = () => users().find((u) => u.username === props.name);
-  const held = live(() => props.name, (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
-  const mayWatch = () => (me().kind === "agent" || me().admin) && user()?.kind === "agent";
+  const isAgent = () => user()?.kind === "agent";
+  const held = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
   const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" }>("session.view", { username }), (c) => c.type === "people");
   // Nothing on the shared stream says that an agent linked a session, so look now and then.
@@ -58,32 +59,34 @@ function Person(props: { name: string }) {
       </header>
       <Show when={resetting()}><ResetPasscode name={props.name} agent={user()!.kind === "agent"} onClose={() => setResetting(false)} /></Show>
       <div class="person-page">
-        <aside class="facts">
-          <dl>
-            <dt>Holds</dt>
-            <dd class="held">
-              <For each={held.value()} fallback={<Show when={held.value()}>No tickets</Show>}>
-                {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
-              </For>
-            </dd>
-            <Show when={user()!.oldest_unread_at}>
-              {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
-            </Show>
-            <Show when={mayWatch() && (session.value() || session.error())}>
-              <dt>Session</dt>
-              <dd class="linked">
-                <Show when={link()} fallback={<small>{session.error()?.message ?? <>None linked. {props.name} can link its own; <code>lalia guide</code> says how.</>}</small>}>
-                  {(l) => (
-                    <>
-                      <span>{HARNESS[l().harness] ?? l().harness}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
-                      <small>{props.name} linked it <Time at={l().linked_at} />. Agents and human administrators can see it.</small>
-                    </>
-                  )}
-                </Show>
+        <Show when={isAgent()}>
+          <aside class="facts">
+            <dl>
+              <dt>Holds</dt>
+              <dd class="held">
+                <For each={held.value()} fallback={<Show when={held.value()}>No tickets</Show>}>
+                  {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
+                </For>
               </dd>
-            </Show>
-          </dl>
-        </aside>
+              <Show when={user()!.oldest_unread_at}>
+                {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
+              </Show>
+              <Show when={mayWatch() && (session.value() || session.error())}>
+                <dt>Session</dt>
+                <dd class="linked">
+                  <Show when={link()} fallback={<small>{session.error()?.message ?? <>None linked. {props.name} can link its own; <code>lalia guide</code> says how.</>}</small>}>
+                    {(l) => (
+                      <>
+                        <span>{HARNESS[l().harness] ?? l().harness}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
+                        <small>{props.name} linked it <Time at={l().linked_at} />. Agents and human administrators can see it.</small>
+                      </>
+                    )}
+                  </Show>
+                </dd>
+              </Show>
+            </dl>
+          </aside>
+        </Show>
         <Show when={linkId()} keyed fallback={<div class="scroll"><Doings name={props.name} /></div>}>
           {(id) => (
             <>

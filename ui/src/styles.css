@@ -293,6 +293,7 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 
 /* One person */
 .person-page { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 270px; min-height: 0; }
+.person-page:not(:has(> .facts)) { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .person-page > .facts { grid-column: 2; grid-row: 1; overflow-y: auto; padding: 1.4rem 1.4rem 0; border-left: 1px solid var(--line); }
 .person-page > :is(.scroll, .pane) { grid-column: 1; grid-row: 1; }
 .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -379,7 +380,7 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .person-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .person-page > .facts { grid-column: 1; max-height: 30dvh; padding: 0.7rem 1rem; border-left: 0; border-bottom: 1px solid var(--line); }
   .person-page > .facts dl { align-items: baseline; }
-  .person-page > :is(.scroll, .pane) { grid-row: 2; }
+  .person-page:has(> .facts) > :is(.scroll, .pane) { grid-row: 2; }
   .now { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
   .rows li > a { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
   .signin { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
