@@ -31,7 +31,7 @@ export function NowPage() {
 
   return (
     <>
-      <header class="bar"><h1>Now</h1><p>What your agents are doing. You can read everything; to change something, tell your main agent.</p></header>
+      <header class="bar"><h1>Now</h1><p>What your agents are doing.</p></header>
       <div class="scroll now">
         <div>
           <Show when={agents().length && !agents().some((u) => u.online)}><p class="fine nobody">No agent is online.</p></Show>
