@@ -219,7 +219,8 @@ pub fn flag(name: &str) -> String {
 }
 
 fn pos(name: &'static str, kind: Kind, help: &'static str) -> Param {
-    Param { name, kind, positional: true, also_option: false, required: true, help }
+    // Many agents try `--body` first.
+    Param { name, also_option: kind == Kind::Text, kind, positional: true, required: true, help }
 }
 fn need(name: &'static str, kind: Kind, help: &'static str) -> Param {
     Param { name, kind, positional: false, also_option: false, required: true, help }

@@ -66,6 +66,12 @@ pub fn main() -> i32 {
                     error = error.with("try", same.join(" or "));
                 }
             }
+            // The parser took a misspelt option as the text, and complains about the next word.
+            if text.starts_with("unexpected argument '") && let Some((_, usage)) = text.split_once("Usage: ")
+                && let Some(word) = unknown_option(usage)
+            {
+                error = no_option(&word).with("usage", usage.lines().next());
+            }
             if text.contains("unexpected argument '--pr'") && text.contains("Usage: lalia ticket work set ") {
                 error = error.with("try", "lalia ticket pr <id> --add <address>");
             }
@@ -80,6 +86,25 @@ pub fn main() -> i32 {
         Ok(()) => 0,
         Err(e) => fail(&e),
     }
+}
+
+/// The name in a word like `--fyi` or `--body=text`. Text that only begins with two hyphens has none.
+fn option_name(word: &str) -> Option<&str> {
+    let name = word.strip_prefix("--")?.split('=').next()?;
+    (name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(name)
+}
+
+/// The first option in the arguments of this process that a command with a text does not have.
+fn unknown_option(usage: &str) -> Option<String> {
+    let path = usage.strip_prefix("lalia ")?.split(' ').take_while(|word| !word.starts_with(['<', '[', '-'])).collect::<Vec<_>>().join(".");
+    let command = registry::find(&path).filter(|c| c.text_param().is_some_and(|p| p.positional))?;
+    let known = |name: &str| command.params.iter().any(|p| flag(p.name) == name && (!p.positional || p.also_option))
+        || command.shared_options().iter().any(|option| option.0 == name) || matches!(name, "as" | "login-stdin" | "login-file" | "help");
+    std::env::args().find_map(|word| option_name(&word).filter(|name| !known(name)).map(|name| format!("--{name}")))
+}
+
+fn no_option(name: &str) -> Error {
+    invalid(format!("`{name}` is not an option here, or it stands in the place of the text. Nothing was written. If it is your text, use --body-file."))
 }
 
 /// Other agents can read a harness log, so an error must not repeat a part of the feedback.
@@ -182,7 +207,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         };
         command = command.arg(arg);
         if p.also_option {
-            command = command.arg(Arg::new(option_id(p.name)).long(flag(p.name)).value_name(flag(p.name)).hide(true));
+            command = command.arg(Arg::new(option_id(p.name)).long(flag(p.name)).value_name(flag(p.name)).allow_hyphen_values(p.kind == Kind::Text).hide(true));
         }
     }
     for (name, help, value) in c.shared_options() {
@@ -436,6 +461,10 @@ impl Call<'_> {
             {
                 if p.also_option && self.matches.contains_id(p.name) && self.matches.contains_id(&option_id(p.name)) {
                     return Err(invalid(format!("Give `{}` one time: as an argument or with --{}.", p.name, flag(p.name))));
+                }
+                // Text is permanent, so a misspelt option must not become a post.
+                if p.positional && p.kind == Kind::Text && let Some(name) = option_name(text) {
+                    return Err(if sends_feedback() { feedback_usage() } else { no_option(&format!("--{name}")) });
                 }
                 let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
                 add(p.name, number.map_or(json!(text), Value::from))?;
