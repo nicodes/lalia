@@ -103,10 +103,10 @@ function go(href: string) {
 render(() => (
   <Router root={Shell}>
     <Route path="/" component={NowPage} />
-    <Route path="/c/:name" component={ChannelPage} />
+    <Route path="/c/:name/:message?" component={ChannelPage} />
     <Route path="/b/:id" component={BoardPage} />
     <Route path="/tickets" component={TicketsPage} />
-    <Route path="/t/:id" component={TicketPage} />
+    <Route path="/t/:id/:comment?" component={TicketPage} />
     <Route path="/a/:name" component={PersonPage} />
     {/* Old addresses, for links and bookmarks. */}
     <Route path={["/agents/:name", "/people/:name"]} component={() => <Navigate href={location.pathname.replace(/^\/(agents|people)/, "/a")} />} />

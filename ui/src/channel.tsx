@@ -1,21 +1,25 @@
-import { useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { call, type Channel, type Message, type Page } from "./api";
+import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { ApiError, call, type Channel, type Message, type Page } from "./api";
+import { toMessage } from "./links";
 import { live, onChange } from "./live";
-import { ArchivedNote, attempt, Avatar, Empty, Failure, Markdown, Menu, REDACT_WARNING, Time, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, CopyLink, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 const PAGE = 50;
 
 export function ChannelPage() {
-  const params = useParams<{ name: string }>();
-  const [search, setSearch] = useSearchParams<{ m?: string }>();
-  const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
+  const params = useParams<{ name: string; message?: string }>();
+  const [search] = useSearchParams<{ m?: string }>();
+  const navigate = useNavigate();
+  /** What the address leads to. The message decides the channel, which may have another name by now. */
+  const [place, setPlace] = createSignal<{ name: string; message?: number; missing?: string }>();
+  const channel = live(() => place()?.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
   const [messages, setMessages] = createSignal<Message[]>();
   const [earlier, setEarlier] = createSignal(false);
   const [later, setLater] = createSignal(false);
   let scroller!: HTMLDivElement;
 
-  const id = () => channel.value()?.id;
+  const id = createMemo(() => channel.value()?.id);
   const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const toEnd = () => queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight));
   // A notice above takes room; keep the newest message in sight.
@@ -67,23 +71,28 @@ export function ChannelPage() {
 
   const jump = async (target: number) => {
     if (!messages()?.some((m) => m.id === target)) await load(target);
-    const element = document.getElementById(`m${target}`);
-    element?.scrollIntoView({ block: "center" });
-    element?.classList.remove("flash");
-    void element?.offsetWidth;
-    element?.classList.add("flash");
+    point(`message-${target}`);
   };
 
-  createEffect(on(id, async (now) => {
-    setMessages(undefined);
-    if (!now) return;
-    if (search.m) return;
+  createEffect(on(() => [params.name, params.message, search.m] as const, async ([name, message, old]) => {
+    // The form of older links.
+    if (!message && old) return navigate(toMessage(name, Number(old)), { replace: true });
+    const wanted = Number(message);
+    if (!message || messages()?.some((m) => m.id === wanted && m.channel === name)) return setPlace({ name, message: message ? wanted : undefined });
+    const found = await call<Message>("message.view", { id: wanted }).catch((e: ApiError) => e);
+    if (params.name !== name || params.message !== message) return;
+    if (found instanceof ApiError) return setPlace({ name, missing: message });
+    if (found.channel !== name) return navigate(toMessage(found.channel, wanted), { replace: true });
+    setPlace({ name, message: wanted });
+  }));
+  createEffect(on(() => [id(), place()] as const, async ([now, to], before) => {
+    const changed = before?.[0] !== now;
+    if (changed) setMessages(undefined);
+    if (!now || !to) return;
+    if (to.message) return jump(to.message);
+    if (!changed && !later()) return;
     await load();
     toEnd();
-  }));
-  createEffect(on(() => [id(), search.m] as const, async ([now, target]) => {
-    if (!now || !target) return;
-    await jump(Number(target));
   }));
 
   onChange(async (change) => {
@@ -130,18 +139,19 @@ export function ChannelPage() {
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
       </header>
+      <Show when={place()?.missing}>{(m) => <p class="notice archived-note">There is no message {m()}.</p>}</Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
         <Show when={earlier()}><button class="link more" onClick={loadEarlier}>Show earlier messages</button></Show>
         <Show when={messages()}>
           {(all) => (
             <ol class="messages">
               <For each={all()} fallback={<Empty title="Nothing here yet"></Empty>}>
-                {(m, i) => <Row message={m} previous={all()[i() - 1]} onJump={(target) => (search.m === String(target) ? void jump(target) : setSearch({ m: target }))} />}
+                {(m, i) => <Row message={m} previous={all()[i() - 1]} onJump={(target) => (params.message === String(target) ? void jump(target) : navigate(toMessage(channel.value()!.name, target)))} />}
               </For>
             </ol>
           )}
         </Show>
-        <Show when={later()}><button class="link more" onClick={async () => { setSearch({ m: undefined }); await load(); toEnd(); }}>Go to the newest messages</button></Show>
+        <Show when={later()}><button class="link more" onClick={async () => { if (params.message) return navigate(`/c/${params.name}`); await load(); toEnd(); }}>Go to the newest messages</button></Show>
       </div>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>
@@ -161,10 +171,10 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
   return (
     <>
       <Show when={newDay()}><li class="day"><span>{new Date(m().created_at).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })}</span></li></Show>
-      <li class="message" classList={{ joined: joined() }} id={`m${m().id}`}>
+      <li class="message" classList={{ joined: joined() }} id={`message-${m().id}`}>
         <Show when={!joined()}><Avatar name={m().author} /></Show>
         <div class="message-body">
-          <Show when={!joined()}><p class="byline"><b>{m().author}</b> <Time at={m().created_at} /></p></Show>
+          <Show when={!joined()}><p class="byline"><b>{m().author}</b> <Time at={m().created_at} href={toMessage(m().channel, m().id)} /></p></Show>
           <Show when={m().reply_to}>
             {(q) => (
               <button class="quote" onClick={() => props.onJump(q().id)} title="Go to this message">
@@ -177,9 +187,10 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
           </Show>
         </div>
-        <Show when={!m().redacted_at && me().kind === "human" && me().admin}>
-          <div class="actions"><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "message", id: m().id }))}>Redact</button></Menu></div>
-        </Show>
+        <div class="actions">
+          <CopyLink path={toMessage(m().channel, m().id)} />
+          <Show when={!m().redacted_at && me().kind === "human" && me().admin}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "message", id: m().id }))}>Redact</button></Menu></Show>
+        </div>
       </li>
     </>
   );

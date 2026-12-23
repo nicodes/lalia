@@ -1,4 +1,5 @@
 /** Pieces used on every page. */
+import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { ApiError, type AgentState, type User } from "./api";
 import { render } from "./markdown";
@@ -82,7 +83,8 @@ export function Markdown(props: { text: string }) {
 export const [now, setNow] = createSignal(Date.now());
 setInterval(() => setNow(Date.now()), 30_000);
 
-export function Time(props: { at: string }) {
+/** When it was. With `href` it is also the permanent link to the thing. */
+export function Time(props: { at: string; href?: string }) {
   const text = () => {
     const date = new Date(props.at);
     const minutes = Math.floor((now() - date.getTime()) / 60_000);
@@ -91,7 +93,8 @@ export function Time(props: { at: string }) {
     if (date.toDateString() === new Date(now()).toDateString()) return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     return date.toLocaleDateString([], { day: "numeric", month: "short" });
   };
-  return <time dateTime={props.at} title={new Date(props.at).toLocaleString()}>{text()}</time>;
+  const time = <time dateTime={props.at} title={new Date(props.at).toLocaleString()}>{text()}</time>;
+  return <Show when={props.href} fallback={time}>{(href) => <A class="when" href={href()}>{time}</A>}</Show>;
 }
 
 // Layout
@@ -149,6 +152,25 @@ export function Menu(props: { label: string; children: JSX.Element }) {
       <div class="menu-items" on:click={{ capture: true, handleEvent: () => { details.querySelector("summary")!.focus(); details.open = false; } }}>{props.children}</div>
     </details>
   );
+}
+
+/** Copies the full address of `path`. */
+export const CopyLink = (props: { path: string }) => (
+  <button class="copy-link" aria-label="Copy link" title="Copy link" onClick={() => attempt(async () => {
+    await navigator.clipboard.writeText(location.origin + props.path);
+    say("Link copied");
+  })}>
+    <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.3-2.3a2.6 2.6 0 0 0-3.7-3.7l-.9.9M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.2 9.1a2.6 2.6 0 0 0 3.7 3.7l.9-.9" /></svg>
+  </button>
+);
+
+/** Bring an item into view and mark it for a moment. */
+export function point(id: string) {
+  const element = document.getElementById(id);
+  element?.scrollIntoView({ block: "center" });
+  element?.classList.remove("flash");
+  void element?.offsetWidth;
+  element?.classList.add("flash");
 }
 
 export const REDACT_WARNING = "Erase this text for good? It also disappears from every inbox and from search. The record stays and shows that it was redacted.";

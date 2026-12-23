@@ -1,12 +1,14 @@
-import { A, useParams } from "@solidjs/router";
-import { For, Show } from "solid-js";
+import { A, useNavigate, useParams } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
+import { toComment } from "./links";
 import { live } from "./live";
 import { WorkFacts } from "./work";
-import { ArchivedNote, attempt, Avatar, Failure, Markdown, Menu, REDACT_WARNING, Time, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 export function TicketPage() {
-  const params = useParams<{ id: string }>();
+  const params = useParams<{ id: string; comment?: string }>();
+  const navigate = useNavigate();
   const { me } = useSession();
   const mayRedact = () => me().kind === "human" && me().admin;
   const id = () => Number(params.id);
@@ -15,6 +17,20 @@ export function TicketPage() {
   const comments = live(id, (id) => all<Comment>("ticket.comments", { id }), mine);
   const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), mine);
   const board = live(() => ticket.value()?.board_id, (id) => call<Board>("board.view", { board: String(id) }), (c) => c.type === "board");
+
+  // Go to the comment of the address, wherever it is now.
+  const [missing, setMissing] = createSignal(false);
+  const ready = createMemo(() => ticket.value()?.id === id() && !!comments.value());
+  createEffect(on(() => [ready(), params.comment] as const, async ([ready, comment]) => {
+    setMissing(false);
+    if (!ready || !comment) return;
+    const wanted = Number(comment);
+    if (comments.value()!.some((c) => c.id === wanted)) return point(`comment-${wanted}`);
+    const found = await call<Comment>("comment.view", { id: wanted }).catch(() => undefined);
+    if (params.comment !== comment) return;
+    if (found && found.ticket_id !== id()) navigate(toComment(found.ticket_id, wanted), { replace: true });
+    else setMissing(true);
+  }));
 
   const t = () => ticket.value()!;
   /** Put away itself, or along with its board. */
@@ -31,6 +47,7 @@ export function TicketPage() {
           <A class="back" href={`/b/${t().board_id}`}>{t().board}</A>
           <span class="number">#{t().id}</span>
           <span class="spacer" />
+          <CopyLink path={`/t/${t().id}`} />
           <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignee && !fixed())}>
             <Menu label="More actions">
               <Show when={me().admin && !fixed() && t().assignee}>
@@ -43,6 +60,7 @@ export function TicketPage() {
         <Show when={t().board_archived_at} fallback={<Show when={t().archived_at}>{(at) => <ArchivedNote what="ticket" at={at()} />}</Show>}>
           {(at) => <ArchivedNote what="ticket's board" at={at()}><A href={`/b/${t().board_id}`}>Open the board</A></ArchivedNote>}
         </Show>
+        <Show when={missing()}><p class="notice archived-note">There is no comment {params.comment}.</p></Show>
         <div class="scroll ticket">
           <div class="ticket-main">
             <h1>{t().title}</h1>
@@ -53,12 +71,13 @@ export function TicketPage() {
               <ol class="messages">
                 <For each={comments.value()} fallback={<p class="gone">No comments yet.</p>}>
                   {(c) => (
-                    <li class="message">
+                    <li class="message" id={`comment-${c.id}`}>
                       <Avatar name={c.author} />
-                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} /></p><Markdown text={c.body} /></div>
-                      <Show when={mayRedact() && !c.redacted_at}>
-                        <div class="actions"><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></div>
-                      </Show>
+                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /></div>
+                      <div class="actions">
+                        <CopyLink path={toComment(id(), c.id)} />
+                        <Show when={mayRedact() && !c.redacted_at}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></Show>
+                      </div>
                     </li>
                   )}
                 </For>

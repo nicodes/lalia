@@ -9,7 +9,7 @@ import { arrange } from "./tree";
 /** Marks the link to the open page, for the eye and for a screen reader. */
 const useCurrent = () => {
   const location = useLocation();
-  return (path: string) => (location.pathname === path ? "page" as const : undefined);
+  return (path: string) => (location.pathname === path || location.pathname.startsWith(`${path}/`) ? "page" as const : undefined);
 };
 
 export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; children: JSX.Element; onLeave: () => void }) {

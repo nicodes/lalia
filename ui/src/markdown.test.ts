@@ -31,3 +31,11 @@ test("mentions and ticket references follow the daemon's rules", () => {
   expect(show("`@hermes #42` @nobody a#42 me@hermes.dev")).not.toMatch(/class=/);
   expect(show("@a_b")).toContain('class="mention"');
 });
+
+test("a link to something in Lalia opens here, by a short name", () => {
+  const at = (source: string) => render(source, new Set(), "", "http://127.0.0.1:7420");
+  expect(at("see http://127.0.0.1:7420/c/general/12.")).toBe('<p>see <a href="/c/general/12" class="ticket-ref">#general, message 12</a>.</p>\n');
+  expect(at("[the reason](http://localhost:7420/t/31/443)")).toBe('<p><a href="/t/31/443">the reason</a></p>\n');
+  expect(at("`http://127.0.0.1:7420/t/31`")).toBe("<p><code>http://127.0.0.1:7420/t/31</code></p>\n");
+  expect(at("https://example.com/t/31")).toContain('target="_blank"');
+});
