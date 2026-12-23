@@ -123,13 +123,19 @@ pub(super) fn retry(ctx: &Ctx, ticket: i64, user: i64, seconds: i64) -> Res<()> 
     Ok(())
 }
 
-pub(super) fn flush_before_archive(ctx: &mut Ctx, ticket: i64, source: &Value) -> Res<()> {
-    let pending: Vec<(i64, i64)> = ctx.tx.prepare_cached(
-        "SELECT author_id, user_id FROM subscription_batches WHERE ticket_id = ?1 AND author_id <> ?2",
+/// Fold every pending change into the archive notice for each of its recipients.
+pub(super) fn collect_for_archive(ctx: &Ctx, ticket: i64) -> Res<()> {
+    let pending: Vec<(i64, String)> = ctx.tx.prepare_cached(
+        "SELECT user_id, json_group_array(DISTINCT ids.value ORDER BY ids.value)
+         FROM subscription_batches p, json_each(p.event_ids) ids
+         WHERE p.ticket_id = ?1 AND p.user_id <> ?2 GROUP BY user_id",
     )?.query_map(params![ticket, ctx.me.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-    for (author, user) in pending {
-        let events = deliver_batch(ctx.store, ctx.tx, ctx.time, author, user, source.clone())?;
-        ctx.events.extend(events);
+    ctx.tx.execute("DELETE FROM subscription_batches WHERE ticket_id = ?1 AND user_id <> ?2", params![ticket, ctx.me.id])?;
+    for (user, changes) in pending {
+        ctx.tx.execute(
+            "INSERT INTO subscription_batches (ticket_id, author_id, user_id, first_at, due_at, event_ids) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![ticket, ctx.me.id, user, ctx.now, changes],
+        )?;
     }
     Ok(())
 }

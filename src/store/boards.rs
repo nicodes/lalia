@@ -590,9 +590,6 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
         return Ok(ticket.json);
     }
     ticket.require_active_board()?;
-    if archived {
-        subscriptions::flush_before_archive(ctx, ticket.id, &ticket.source())?;
-    }
     // Active and archived tickets each have their own contiguous positions.
     let end: i64 = ctx.tx.query_row(
         "SELECT count(*) FROM tickets WHERE column_id = ?1 AND (archived_at IS NOT NULL) = ?2",
@@ -608,6 +605,7 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
         release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
     }
     if archived {
+        subscriptions::collect_for_archive(ctx, ticket.id)?;
         let mut recipients = ticket.assignees.iter().map(|&user| (user, "archive")).collect();
         subscriptions::recipients(ctx, "ticket", ticket.id, &mut recipients)?;
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());

@@ -495,7 +495,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("channel_membership", &[("channel_id", "integer"), ("joined", "boolean"), ("changed", "boolean")]),
     ("subscription", &[("kind", "channel|ticket"), ("id", "integer"), ("name", "string"), ("archived", "boolean")]),
     ("subscription_state", &[("kind", "channel|ticket"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
-    ("subscription_change", &[("id", "integer"), ("type", "string"), ("data", "object"), ("created_at", "time")]),
+    ("subscription_change", &[("id", "integer"), ("type", "string"), ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),

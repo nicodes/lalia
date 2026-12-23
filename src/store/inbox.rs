@@ -39,8 +39,9 @@ fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
 fn add_changes(ctx: &Ctx, row: &Row, record: &mut Value) -> Res<()> {
     if record["change_count"].is_u64() {
         let raw: String = ctx.tx.query_row(
-            "SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
-             FROM json_each(?1, '$.change_ids') ids JOIN ticket_events e ON e.id = ids.value",
+            "SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'actor', u.name,
+                        'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
+             FROM json_each(?1, '$.change_ids') ids JOIN ticket_events e ON e.id = ids.value JOIN users u ON u.id = e.actor_id",
             [row.get::<_, String>(3)?], |r| r.get(0),
         )?;
         record["changes"] = serde_json::from_str(&raw).map_err(internal)?;

@@ -468,21 +468,29 @@ fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
     atlas.ok("channel.restore", channel.clone());
     hermes.ok("channel.unsubscribe", channel);
     assert_eq!(hermes.ok("subscription.list", json!({}))["data"], json!([]));
+    let general = json!({ "channel": "general" });
+    hermes.ok("channel.subscribe", general.clone());
+    let built_in = hermes.ok("channel.view", general.clone());
+    assert_eq!(built_in["subscribers"], json!(["hermes"]));
+    assert_eq!(built_in["members"], json!([]));
+    let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "For subscribers only" }));
+    assert_eq!(sent["notified"], json!(["hermes"]));
+    hermes.ok("channel.unsubscribe", general);
 }
 
 #[test]
 fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
     let w = World::new("subscription-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    atlas.ok("channel.create", json!({ "name": "general" }));
-    hermes.ok("channel.subscribe", json!({ "channel": "general" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    hermes.ok("channel.subscribe", json!({ "channel": "lobby" }));
     atlas.send("First update");
     atlas.send("Second update");
     assert_eq!(w.count("messages"), 2, "passive subscription does not block a normal post");
     assert_eq!(hermes.inbox().len(), 1);
     atlas.send("@hermes Explicit mention");
     assert_eq!(hermes.inbox()[1]["reasons"], json!(["mention", "subscription"]));
-    let err = atlas.err("message.send", json!({ "channel": "general", "body": "@hermes Another mention" }));
+    let err = atlas.err("message.send", json!({ "channel": "lobby", "body": "@hermes Another mention" }));
     assert_eq!(err.code, "RATE_LIMITED");
     assert_eq!(w.count("messages"), 3);
 }
@@ -516,6 +524,11 @@ fn a_ticket_comment_carries_all_pending_changes_once_even_after_reopen() {
     let page = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc" }));
     let next = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc", "cursor": page["next_cursor"], "full": true }));
     assert_eq!(next["data"][0]["changes"][0]["type"], "archived");
+    atlas.ok("ticket.restore", json!({ "id": 1 }));
+    atlas.ok("ticket.review", json!({ "id": 1, "username": "hermes" }));
+    let inbox = hermes.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(inbox["data"][0]["reasons"], json!(["review", "subscription"]));
+    assert_eq!(inbox["data"][0]["changes"][1]["type"], "reviewers_changed");
 }
 
 #[test]
@@ -528,10 +541,12 @@ fn archiving_flushes_another_authors_pending_ticket_change() {
     atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
     iris.ok("ticket.archive", json!({ "id": 1 }));
     let inbox = hermes.ok("inbox.list", json!({ "order": "asc", "full": true }));
-    assert_eq!(inbox["data"][0]["from"], "atlas");
+    assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["data"][0]["from"], "iris");
+    assert_eq!(inbox["data"][0]["changes"][0]["actor"], "atlas");
     assert_eq!(inbox["data"][0]["changes"][0]["type"], "moved");
-    assert_eq!(inbox["data"][1]["from"], "iris");
-    assert_eq!(inbox["data"][1]["changes"][0]["type"], "archived");
+    assert_eq!(inbox["data"][0]["changes"][1]["actor"], "iris");
+    assert_eq!(inbox["data"][0]["changes"][1]["type"], "archived");
 }
 
 #[test]
