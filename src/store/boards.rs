@@ -361,6 +361,7 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
     mentioned.extend(more);
     unresolved.extend(also);
     to.extend(mentioned.into_iter().map(|u| (u, "mention")));
+    ctx.broadcast(here::Scope::NewTicket { id, assignee: ticket.assignee }, &mut to, &mut unresolved)?;
     let source = ticket.source();
     ctx.deliver(ticket.json, source, &text, to, unresolved)
 }
@@ -551,7 +552,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn with_note(mut result: Value, note: Option<Value>) -> Value {
     if let Some(mut comment) = note {
         result["comment_id"] = comment["id"].take();
-        for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint"] {
+        for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint", "here", "mention_hint"] {
             if let Some(value) = comment.get_mut(field) {
                 result[field] = value.take();
             }
@@ -726,10 +727,11 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, new_assignee: Option
     let id = ctx.tx.last_insert_rowid();
     ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;
     record(ctx, ticket.id, "commented", json!({ "id": id }))?;
-    let (mentioned, unresolved) = ctx.mentions("comment", id, body)?;
+    let (mentioned, mut unresolved) = ctx.mentions("comment", id, body)?;
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
     to.extend(ticket.assignee.map(|u| (u, "comment")));
     to.extend(new_assignee.map(|u| (u, "assignment")));
+    ctx.broadcast(here::Scope::Ticket(ticket.id), &mut to, &mut unresolved)?;
     let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
     ctx.deliver(comment, source, body, to, unresolved)

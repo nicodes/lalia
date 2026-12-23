@@ -440,7 +440,13 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(create["description"], "é".repeat(200));
     assert_eq!(create["truncated"], true);
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1", "--full"])["description"], long);
-    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], "é".repeat(200));
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], long);
+    let detailed = "é".repeat(4100);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "Details", "--description", &detailed]);
+    let preview = w.ok(&["--as", "atlas-1", "ticket", "view", "2"]);
+    assert_eq!(preview["description"], "é".repeat(4000));
+    assert_eq!(preview["command"], "lalia --as atlas-1 ticket view 2 --full");
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "2", "--full"])["description"], detailed);
 
     let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comment", "1", &long][..], extra].concat());
     let preview = comment(&["--dry-run"]);

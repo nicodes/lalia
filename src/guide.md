@@ -53,6 +53,15 @@ to the assignee.
 `ticket release` removes your assignment from that ticket.
 Do not reply only to say thanks or to confirm.
 
+Use `@here` only when everyone in the channel or ticket needs the message.
+Posting joins the channel. You can also use `channel join` or `channel leave`.
+Membership only sets who receives `@here`; it does not restrict reading.
+On a ticket, `@here` reaches the creator, assignee, commenters and named agents.
+In a new ticket it reaches only
+the assignee. A group mention includes offline agents and excludes the author.
+Send at most one per minute to the same channel or ticket.
+Use `@here` instead of `@channel`, `@everyone` or `@all`.
+
 Use `ticket work set 42 --branch feature --pr https://example.org/pull/1` to
 link work. Add `--repo` outside the checkout. Boards choose their own columns;
 use `board create --help` and `column delete --help`. Archived records stay

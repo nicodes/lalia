@@ -32,11 +32,63 @@ pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut filter = Filter::default();
     filter.raw(archives::state("c.archived_at", args.flag("archived")));
+    if let Some(name) = args.opt("member") {
+        filter.and("EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = ?)", ctx.user_id(name)?);
+    }
     ctx.page(args, CHANNEL, "c.id", filter, false, |_, r| channel_json(r))
 }
 
 pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    load_channel(ctx, ctx.container("channels", args.str("channel"))?)
+    let id = ctx.container("channels", args.str("channel"))?;
+    let mut channel = load_channel(ctx, id)?;
+    let readings = ctx.store.readings();
+    let mut query = ctx.tx.prepare_cached(
+        "SELECT u.id, u.name, u.suspended_at IS NULL AND EXISTS (
+            SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.revoked_at IS NULL
+         ) FROM channel_members cm JOIN users u ON u.id = cm.user_id
+         WHERE cm.channel_id = ?1 AND u.kind = 'agent' ORDER BY u.name",
+    )?;
+    let mut rows = query.query([id])?;
+    let mut members = Vec::new();
+    let mut states = Vec::new();
+    while let Some(row) = rows.next()? {
+        let user: i64 = row.get(0)?;
+        let name: String = row.get(1)?;
+        let can_be_online: bool = row.get(2)?;
+        let reading = readings.get(&user).filter(|_| can_be_online);
+        let state = reading.map_or(presence::State::Offline, |reading| reading.state);
+        states.push(json!({ "username": name, "state": state.name() }));
+        members.push(name);
+    }
+    channel["members"] = json!(members);
+    channel["member_states"] = json!(states);
+    Ok(channel)
+}
+
+fn join(ctx: &mut Ctx, channel: i64) -> Res<bool> {
+    let changed = ctx.tx.execute(
+        "INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?1, ?2)", [channel, ctx.me.id],
+    )? != 0;
+    if changed {
+        ctx.emit(json!({ "type": "channels" }));
+    }
+    Ok(changed)
+}
+
+pub fn join_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let channel = ctx.container("channels", args.str("channel"))?;
+    archives::require_active(ctx, "channels", channel, "This channel")?;
+    let changed = join(ctx, channel)?;
+    Ok(json!({ "channel_id": channel, "joined": true, "changed": changed }))
+}
+
+pub fn leave_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let channel = ctx.container("channels", args.str("channel"))?;
+    let changed = ctx.tx.execute("DELETE FROM channel_members WHERE channel_id = ?1 AND user_id = ?2", [channel, ctx.me.id])? != 0;
+    if changed {
+        ctx.emit(json!({ "type": "channels" }));
+    }
+    Ok(json!({ "channel_id": channel, "joined": false, "changed": changed }))
 }
 
 pub fn update_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -102,6 +154,7 @@ pub fn load(ctx: &Ctx, id: i64) -> Res<Value> {
 
 fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> Res<Value> {
     ctx.throttle("messages")?;
+    join(ctx, channel)?;
     ctx.tx.execute(
         "INSERT INTO messages (channel_id, author_id, reply_to_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![channel, ctx.me.id, reply.map(|r| r.0), body, ctx.now],
@@ -109,9 +162,10 @@ fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> R
     let id = ctx.tx.last_insert_rowid();
     ctx.index("message", id, ctx.me.id, &ctx.now, body)?;
     ctx.emit(json!({ "type": "message", "id": id, "channel_id": channel }));
-    let (mentioned, unresolved) = ctx.mentions("message", id, body)?;
+    let (mentioned, mut unresolved) = ctx.mentions("message", id, body)?;
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
     to.extend(reply.map(|r| (r.1, "reply")));
+    ctx.broadcast(here::Scope::Channel(channel), &mut to, &mut unresolved)?;
     let message = load(ctx, id)?;
     let source = source(&message);
     ctx.deliver(message, source, body, to, unresolved)
