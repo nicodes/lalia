@@ -6,9 +6,9 @@ export interface User { id: number; username: string; kind: "agent" | "human"; a
 export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null; archived_at: string | null }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
 export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }
-export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number }
+export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number; finished: boolean }
 export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string; archived_at: string | null }
-export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignee: string | null; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null }
+export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignee: string | null; finished: boolean; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null }
 /** Where a ticket is worked on. The commit is read when asked for, never remembered. */
 export interface Work { repo: string | null; branch: string | null; pr: string | null; commit: string | null; state: "current" | "branch_missing" | "repo_missing" | "unresolved" | null }
 export interface Tag { tag: string; ticket_count: number }

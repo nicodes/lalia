@@ -6,6 +6,7 @@ import { TagField, useTagFilter } from "./tags";
 import { ArchivedNote, Avatar, Failure, Menu } from "./shared";
 
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
+const Check = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" /></svg>;
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
@@ -46,9 +47,10 @@ export function BoardPage() {
           {(column) => {
             const cards = createMemo(() => (inColumn().get(column.id) ?? []).filter(matches));
             return (
-              <section class="column" classList={{ bare: !inColumn().get(column.id)?.length }} aria-label={column.name}>
+              <section class="column" classList={{ bare: !inColumn().get(column.id)?.length, finished: column.finished }} aria-label={column.name}>
                 <header>
                   <h2 title={column.description || undefined}>{column.name} <span>{cards().length}</span></h2>
+                  <Show when={column.finished}><span class="mark-finished" role="img" aria-label="Tickets here are finished" title="Tickets here are finished"><Check /></span></Show>
                 </header>
                 <ul>
                   <For each={cards()}>

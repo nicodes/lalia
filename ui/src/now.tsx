@@ -13,8 +13,8 @@ const SHOWN = 3;
 export function NowPage() {
   const { users } = useSession();
   const agents = () => users().filter((u) => u.kind === "agent" && !u.suspended);
-  const tickets = live(() => 1, () => all<Ticket>("ticket.list"), (c) => ["ticket", "board", "redacted"].includes(c.type));
-  /** What is assigned to somebody, the last changed first. */
+  const tickets = live(() => 1, () => all<Ticket>("ticket.list", { finished: false }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  /** The open tickets of each agent, the last changed first. */
   const assigned = createMemo(() => {
     const map = new Map<string, Ticket[]>();
     for (const t of (tickets.value() ?? []).toSorted((a, b) => b.updated_at.localeCompare(a.updated_at))) if (t.assignee) map.set(t.assignee, [...(map.get(t.assignee) ?? []), t]);
@@ -41,7 +41,7 @@ export function NowPage() {
                   </ul>
                   <Show when={state === "offline" && done().length}>
                     <details class="quiet-fold">
-                      <summary>{done().length} without a ticket</summary>
+                      <summary>{done().length} without an open ticket</summary>
                       <ul class="done"><For each={done()}>{(u) => <li><A href={`/a/${u.username}`}>{u.username}</A> <small><Show when={u.last_seen_at}>last seen <Time at={u.last_seen_at!} /></Show></small></li>}</For></ul>
                     </details>
                   </Show>

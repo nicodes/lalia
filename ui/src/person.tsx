@@ -67,11 +67,7 @@ function Person(props: { name: string }) {
               <Show when={user()!.started_by}>{(by) => <><dt>Created by</dt><dd><Agents names={[by()]} /></dd></>}</Show>
               <Show when={started().length}><dt>Created</dt><dd><Agents names={started()} /></dd></Show>
               <dt>Assigned</dt>
-              <dd class="assigned">
-                <For each={assigned.value()} fallback={<Show when={assigned.value()}>No tickets</Show>}>
-                  {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
-                </For>
-              </dd>
+              <dd class="assigned"><Tickets all={assigned.value()} /></dd>
               <Show when={user()!.oldest_unread_at}>
                 {(at) => <><dt>Unread</dt><dd><span>{user()!.unread}, the oldest from <Time at={at()} /></span></dd></>}
               </Show>
@@ -110,6 +106,18 @@ function Person(props: { name: string }) {
 }
 
 const cap = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+
+/** Open tickets, with the finished ones out of the way. */
+function Tickets(props: { all?: Ticket[] }) {
+  const those = (finished: boolean) => (props.all ?? []).filter((t) => t.finished === finished);
+  const list = (these: Ticket[]) => <For each={these}>{(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}</For>;
+  return (
+    <>
+      <Show when={those(false).length} fallback={<Show when={props.all}>{props.all!.length ? "No open tickets" : "No tickets"}</Show>}>{list(those(false))}</Show>
+      <Show when={those(true).length}><details class="quiet-fold"><summary>{those(true).length} finished</summary>{list(those(true))}</details></Show>
+    </>
+  );
+}
 
 /** Links to agents with their state, the offline ones out of the way if there are many. */
 function Agents(props: { names: string[] }) {
