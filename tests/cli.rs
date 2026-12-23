@@ -1031,7 +1031,7 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     fs::rename(&log, project.join("old.jsonl")).unwrap();
     symlink(&outside, &log).unwrap();
     assert_eq!(view()["state"], "missing");
-    assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 5);
+    assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 6);
     assert_eq!(call(&["--as", "owner", "session", "unlink", "atlas-1", "--link-id", link_id])["unlinked"], true);
     assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 6);
 }

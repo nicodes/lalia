@@ -40,6 +40,9 @@ static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
 static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r#"(?i-u:passcode|link[_-]?code|lalia[_-]?session|api[_-]?key|token|secret|password)[\\"' \t]*[:=][ \t]*"#,
 ).unwrap());
+/// The words on both sides of a cut in the middle of a text, and the last word of a cut line.
+static CUT_MIDDLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^ \t\r\n\\]*((?:\\+n|[ \t\r\n])*\[[^\[\]\n]{0,80}(?-u:\b)cut \([^\]\n]*\](?:\\+n|[ \t\r\n])*)[^ \t\r\n\\]*").unwrap());
+static CUT_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)[^ \t\r\n]+?(?:…|\.{3})(\r?)$").unwrap());
 static CLIPPED_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./+=-]+(?:\\+u[0-9a-fA-F]{0,3})?[\\ \t\r\n]*(?:…|\.{3})?$").unwrap());
 
@@ -98,7 +101,9 @@ pub(super) fn scrub(text: &str, may_be_clipped: bool) -> String {
     // The projection can cut a secret before its format is recognizable. Hide
     // the final word of a clipped result, including a dangling JSON escape.
     let clipped = if may_be_clipped {
-        CLIPPED_WORD.replace(&decoded, HIDDEN)
+        let middle = CUT_MIDDLE.replace_all(&decoded, format!("{HIDDEN}${{1}}{HIDDEN}"));
+        let ends = CUT_LINE.replace_all(&middle, format!("{HIDDEN}${{1}}"));
+        CLIPPED_WORD.replace(&ends, HIDDEN).into_owned().into()
     } else {
         decoded
     };

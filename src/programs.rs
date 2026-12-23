@@ -86,19 +86,18 @@ pub(crate) trait Program: Send + Sync {
     fn label(&self, session: &str) -> (String, Option<String>) {
         (session.to_owned(), None)
     }
+    /// The sessions from which a program copied the start of this one, the nearest first.
+    fn origins(&self, _session: &Session) -> Vec<String> {
+        vec![]
+    }
     /// Look at sessions again and again. It keeps what it read between two looks.
     fn watch(&self) -> Box<dyn Watch>;
-    /// Whether this adapter can read logs at all.
-    fn has_logs(&self) -> bool {
-        true
-    }
-    /// Add the answers since the last look at a session. False means that Lalia cannot count
-    /// this session, because the program does not store it or only mirrors another program.
+    /// Add the answers since the last look at a session. False means that Lalia cannot read it now.
     fn count(&self, _session: &Session, _counted: &mut Counted) -> bool {
         false
     }
-    /// The log of a session, or none if it is gone or the program does not answer.
-    fn open(&self, session: &Session) -> Option<Box<dyn Log>>;
+    /// The log of a session, or one line that says why it is not available.
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String>;
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -132,11 +131,13 @@ impl std::ops::AddAssign for Tokens {
 /// of the answers of a session that this one started from.
 #[derive(Default)]
 pub(crate) struct Counted {
-    /// Where the next look starts. Only the adapter knows what it means.
+    /// Where the next look starts in a file.
     pub position: u64,
+    /// The message after which the next look starts, if the program has messages.
+    pub after: Option<String>,
     /// When the newest prompt or tool result came.
     pub asked: Option<DateTime<Utc>>,
-    /// Whether the session has numbers at all.
+    /// Whether the session has numbers. The copy of a session of another program has none.
     pub has_numbers: bool,
     /// When each answer began, and its tokens. A copy of an answer has the same ID.
     pub answers: HashMap<String, (DateTime<Utc>, Tokens)>,
@@ -230,13 +231,15 @@ pub(crate) struct Entry {
     pub error: bool,
     /// The program may have shortened the text.
     pub clipped: bool,
+    /// The program copied it from another session, so the agent did not write it here.
+    pub copied: bool,
     /// The command, if the call runs one in a shell.
     pub command: Option<String>,
 }
 
 impl Entry {
     pub fn new(at: Option<DateTime<Utc>>, kind: &'static str, text: String) -> Self {
-        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, command: None }
+        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, copied: false, command: None }
     }
 }
 

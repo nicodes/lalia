@@ -335,6 +335,9 @@ impl Store {
         if version < 23 {
             tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
         }
+        if version < 24 {
+            tx.execute_batch(include_str!("migrations/0024_session_authors.sql"))?;
+        }
         if version < 25 {
             tx.execute_batch(include_str!("migrations/0025_tokens.sql"))?;
         }

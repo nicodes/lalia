@@ -64,6 +64,12 @@ impl Sessions {
         if spans.is_empty() {
             return Err(Error::new("CONFLICT", format!("Your account has no linked session, so Lalia cannot count your tokens. Run `session link`, or wait some seconds if you did. {by_hand}")));
         }
+        // Another program can mirror a session, without numbers. It does not hide the real one.
+        let refuse = |span: &Span| {
+            let name = self.program(&span.program).map_or(span.program.as_str(), |program| program.name());
+            Err(Error::new("CONFLICT", format!("Lalia cannot count the tokens of your {name} session. {by_hand}")))
+        };
+        let mut has_numbers = false;
         let mut count = Count { tokens: Tokens::default(), parts: vec![], missing: 0 };
         let (mut answers, mut reported) = (HashMap::new(), HashSet::new());
         for (index, (covered, span)) in spans.iter().enumerate() {
@@ -72,12 +78,15 @@ impl Sessions {
             if !program.is_some_and(|program| program.count(&span.session, counted)) {
                 // The newest session holds the work of now. An older log can be gone.
                 if index == 0 {
-                    let name = program.map_or(span.program.as_str(), |program| program.name());
-                    return Err(Error::new("CONFLICT", format!("Lalia cannot count the tokens of your {name} session. {by_hand}")));
+                    return refuse(span);
                 }
                 count.missing += 1;
                 continue;
             }
+            if !counted.has_numbers {
+                continue;
+            }
+            has_numbers = true;
             let mut part: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
             for (id, (at, tokens)) in &counted.answers {
                 // The store keeps milliseconds.
@@ -93,6 +102,9 @@ impl Sessions {
             if let Some((first, last)) = part {
                 count.parts.push(Part { program: span.program.clone(), session: span.session.clone(), first, last });
             }
+        }
+        if !has_numbers {
+            return refuse(&spans[0].1);
         }
         // An answer in two sessions of the account counts one time.
         for (id, tokens) in answers {

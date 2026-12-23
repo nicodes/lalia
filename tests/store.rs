@@ -2334,6 +2334,7 @@ fn format_22_keeps_the_links_of_both_programs() {
     let mut query = db.prepare("SELECT link_id || ' ' || program || ' ' || session || ' ' || coalesce(file, '') FROM session_links ORDER BY rowid").unwrap();
     let links = query.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(links, ["main claude demo/one 7:-8", "own opencode ses_two ", "copy claude demo/one/agent-two 7:9"]);
+    assert_eq!(db.query_row("SELECT count(*) FROM session_authors JOIN session_links USING (user_id, program, session)", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
     let creator: String = db.query_row("SELECT p.name FROM agent_parents a JOIN users p ON p.id = a.parent_id JOIN users u ON u.id = a.user_id WHERE u.name = 'child'",
         [], |r| r.get(0)).unwrap();
     assert_eq!(creator, "other");

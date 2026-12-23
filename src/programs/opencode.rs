@@ -1,5 +1,7 @@
 //! The local OpenCode v2 service owns native session and shell state.
 
+mod log;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -12,7 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
 use super::shell::{Blocked, Call, lalia_listener};
-use super::{Creator, Here, Log, Program, Seen, Session, Watch, known_id, millis};
+use super::{Counted, Creator, Here, Log, Program, Seen, Session, Watch, known_id, millis};
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
 
@@ -23,6 +25,12 @@ pub(super) struct OpenCode {
 impl OpenCode {
     pub fn new(home: &Path) -> Self {
         Self { home: home.to_owned() }
+    }
+
+    fn messages(&self, session: &Session) -> Option<log::Messages> {
+        let server = Server::local(&self.home)?;
+        let started = server.registered_at - TimeDelta::seconds(5);
+        Some(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone(), started })
     }
 }
 
@@ -46,14 +54,33 @@ impl Program for OpenCode {
         Server::local(&self.home).and_then(|server| server.session(session)).is_some()
     }
 
+    fn origins(&self, session: &Session) -> Vec<String> {
+        let Some(server) = Server::local(&self.home) else { return vec![] };
+        let mut found = Vec::new();
+        let mut next = Some(session.id.clone());
+        while let Some(id) = next.take().filter(|_| found.len() < 16) {
+            next = server.session(&id).and_then(|info| info["fork"]["sessionID"].as_str().filter(|id| opencode_id(id) && !found.iter().any(|known| known == id)).map(str::to_owned));
+            found.extend(next.clone());
+        }
+        found
+    }
+
     fn watch(&self) -> Box<dyn Watch> {
         Box::new(Watcher { home: self.home.clone() })
     }
 
-    // Lalia cannot read these logs yet.
-    fn has_logs(&self) -> bool { false }
+    fn count(&self, session: &Session, counted: &mut Counted) -> bool {
+        self.messages(session).is_some_and(|log| log.count(counted).is_ok())
+    }
 
-    fn open(&self, _: &Session) -> Option<Box<dyn Log>> { None }
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
+        let log = self.messages(session).ok_or_else(|| log::no_answer().message)?;
+        match (log.get)(&format!("/api/session/{}", session.id)) {
+            Ok(_) => Ok(Box::new(log)),
+            Err(Some(404)) => Err("OpenCode does not have this session any more.".into()),
+            Err(_) => Err(log::no_answer().message),
+        }
+    }
 }
 
 struct Watcher {
@@ -132,6 +159,21 @@ impl Server {
             .header("Authorization", &self.credentials).call().ok()?;
         let bytes = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_vec().ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Read a part of a log, which can be long. An error has the HTTP status, if there is one.
+    fn log(&self, path: &str) -> Result<Value, Option<u16>> {
+        if !listens(self.pid, self.port) {
+            return Err(None);
+        }
+        let mut response = self.client.get(format!("{}{path}", self.url))
+            .header("Authorization", &self.credentials)
+            // Pictures and files stay out of the answer.
+            .header("x-opencode-capabilities", "experimental-media-uri")
+            .config().timeout_global(Some(Duration::from_secs(10))).build()
+            .call().map_err(|error| if let ureq::Error::StatusCode(status) = error { Some(status) } else { None })?;
+        let bytes = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|_| None)?;
+        serde_json::from_slice(&bytes).map_err(|_| None)
     }
 
     fn session(&self, id: &str) -> Option<Value> {
