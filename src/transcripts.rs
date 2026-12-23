@@ -115,7 +115,7 @@ impl Outline<'_> {
         let budget = match entry.kind {
             "call" => 240,
             "result" => 180,
-            "thinking" | "prompt" => 400,
+            "thinking" | "prompt" | "command" | "notice" => 400,
             _ => 1600,
         };
         let mut end = entry.text.floor_char_boundary(entry.text.len().min(budget));
