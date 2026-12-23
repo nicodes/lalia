@@ -555,6 +555,72 @@ fn agent_administrators_cannot_read_transcripts() {
     assert_eq!(w.run(&["--as", "atlas", "session", "view", "atlas"]).code, 4);
 }
 
+#[test]
+fn passcode_reset_ends_sessions_and_preserves_the_account() {
+    let w = World::new("reset-passcode");
+    let owner = w.ok(&["init", "owner"]);
+    let atlas = w.ok(&["auth", "register", "atlas", "--show-passcode"]);
+    w.ok(&["auth", "register", "hermes"]);
+    w.ok(&["auth", "register", "reader", "--human"]);
+    w.ok(&["--as", "atlas", "channel", "create", "general"]);
+    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "atlas"]);
+    w.send("hermes", "@atlas keep this");
+    let session = w.0.join("second");
+    w.ok(&["auth", "login", "atlas", "--session-file", session.to_str().unwrap()]);
+    let profile = w.0.join("profiles/atlas.json");
+    let old_profile = std::fs::read(&profile).unwrap();
+    for who in ["hermes", "reader"] {
+        assert_eq!(w.run(&["--as", who, "admin", "user", "reset-passcode", "atlas"]).code, 4);
+    }
+    let args = ["--as", "owner", "admin", "user", "reset-passcode", "atlas"];
+    assert_eq!(w.run(&[&args[..], &["--fields", "user"]].concat()).code, 2);
+    assert_eq!(w.ok(&["--as", "atlas", "auth", "whoami"])["user"]["id"], atlas["user"]["id"]);
+    let waiting = w.command(&["--as", "atlas", "wait", "--type", "archive", "--timeout", "10"]).spawn().unwrap();
+    w.until("atlas is waiting", || w.listening_sessions("atlas") == 1);
+    let reset = w.ok(&args);
+    let new = reset["passcode"].as_str().unwrap();
+    assert_ne!(Some(new), atlas["passcode"].as_str());
+    assert_eq!(reset["user"]["id"], atlas["user"]["id"]);
+    assert_eq!(reset["user"]["signed_in"], false);
+    assert_eq!(finish(waiting).code, 3);
+    assert_eq!(w.run(&["--as", "atlas", "auth", "whoami"]).code, 3);
+    let other = w.command(&["auth", "whoami"]).env("LALIA_SESSION_FILE", session).spawn().unwrap();
+    assert_eq!(finish(other).code, 3);
+    assert_eq!(std::fs::read(&profile).unwrap(), old_profile, "the reset does not save its passcode to the target's profile");
+    let login = |who, passcode| w.feed(&["auth", "login", who, "--passcode-stdin"], passcode);
+    assert_eq!(login("atlas", atlas["passcode"].as_str().unwrap()).code, 3);
+    assert_eq!(login("atlas", new).code, 0);
+    assert_eq!(w.ok(&["--as", "atlas", "ticket", "view", "1"])["assignee"], "atlas");
+    assert_eq!(w.ok(&["--as", "atlas", "inbox", "view", "1"])["content"], "@atlas keep this");
+    for file in ["lalia.db", "lalia.db-wal", "daemon.log"] {
+        let file = std::fs::read(w.0.join(file)).unwrap();
+        assert!(!file.windows(new.len()).any(|bytes| bytes == new.as_bytes()));
+    }
+
+    assert_eq!(w.run(&["recover-admin", "owner", "--confirm"]).code, 6, "recovery must acquire the daemon lock");
+    w.ok(&["stop"]);
+    assert_eq!(w.run(&["recover-admin", "owner"]).code, 2);
+    assert_eq!(w.run(&["recover-admin", "atlas", "--confirm"]).code, 4);
+    let recovered = w.ok(&["recover-admin", "owner", "--confirm"]);
+    assert_eq!(w.ok(&["status"])["running"], false);
+    assert_eq!(w.run(&["--as", "owner", "auth", "whoami"]).code, 3);
+    assert_eq!(login("owner", owner["passcode"].as_str().unwrap()).code, 3);
+    assert_eq!(login("owner", recovered["passcode"].as_str().unwrap()).code, 0);
+    assert_eq!(w.ok(&["--as", "owner", "auth", "whoami"])["user"]["admin"], true);
+}
+
+#[test]
+fn an_agent_administrator_cannot_reset_passcodes() {
+    let w = World::new("reset-agent-admin");
+    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["auth", "register", "reader", "--human"]);
+    w.ok(&["init", "atlas"]);
+    assert_eq!(w.run(&["--as", "atlas", "admin", "user", "reset-passcode", "reader"]).code, 4);
+    w.ok(&["stop"]);
+    assert_eq!(w.run(&["recover-admin", "atlas", "--confirm"]).code, 4);
+}
+
 /// A13
 #[test]
 fn text_round_trips_and_bad_input_writes_nothing() {

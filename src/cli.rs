@@ -258,6 +258,14 @@ impl Call<'_> {
 
     /// Refuse misspelt fields before doing anything.
     fn check_fields(&self) -> Res<()> {
+        if self.command.returns == "passcode_reset" {
+            if self.fields().is_some_and(|fields| !fields.contains(&"passcode")) {
+                return Err(invalid("The reset result must include the passcode; it is shown only once."));
+            }
+            if self.has("format").is_none() && std::env::var("LALIA_FORMAT").is_ok_and(|f| !matches!(f.as_str(), "" | "json" | "pretty")) {
+                return Err(invalid("LALIA_FORMAT must be json or pretty."));
+            }
+        }
         let types: Vec<&str> = self.command.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
         let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).chain(["inbox"]).collect();
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
@@ -327,6 +335,15 @@ impl Call<'_> {
             "stop" => self.stop()?,
             "ui" => self.ui(args.flag("no_open"))?,
             "init" => self.init(args.str("username"))?,
+            "recover-admin" => {
+                self.check_fields()?;
+                let client = self.client()?;
+                if client.is_remote() {
+                    return Err(invalid("Unset LALIA_URL before recovering a local administrator."));
+                }
+                let _lock = client.home.recovery_lock()?;
+                crate::store::Store::open(&client.home.database())?.recover_admin(args.str("username"))?
+            }
             "auth register" => self.register(&args)?,
             "auth login" => self.login(&args)?,
             "auth logout" => self.logout()?,

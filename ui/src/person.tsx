@@ -5,7 +5,7 @@ import { all, ApiError, call, type Activity, type Entry, type SessionLink, type 
 import { some } from "./lists";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
-import { attempt, Avatar, Empty, Failure, Markdown, Menu, Time, useSession } from "./shared";
+import { attempt, Avatar, Dialog, Empty, Failure, Markdown, Menu, Passcode, Time, useSession } from "./shared";
 import { describe } from "./ticket";
 
 const HARNESS: Record<string, string> = { claude: "Claude Code" };
@@ -30,6 +30,9 @@ function Person(props: { name: string }) {
   const link = () => (mayWatch() && (!session.error() || session.error()!.code === "CONNECTION_FAILED") ? session.value()?.link ?? undefined : undefined);
   const linkId = createMemo(() => link()?.id);
   const [tab, setTab] = createSignal<"session" | "here">("session");
+  // Your own would end the session you are using; `lalia auth rotate` is for that.
+  const mayReset = () => me().admin && me().kind === "human" && !!user() && props.name !== me().username;
+  const [resetting, setResetting] = createSignal(false);
   const unlink = () => confirm(`Stop showing this session? ${props.name} can link it again.`) && attempt(async () => {
     await call("session.unlink", { username: props.name, link_id: linkId() });
     await session.refresh();
@@ -46,9 +49,15 @@ function Person(props: { name: string }) {
             <button aria-pressed={tab() === "session"} onClick={() => setTab("session")}>Session</button>
             <button aria-pressed={tab() === "here"} onClick={() => setTab("here")}>In Lalia</button>
           </div>
-          <Menu label="More actions"><button onClick={unlink}>Unlink this session</button></Menu>
+        </Show>
+        <Show when={linkId() || mayReset()}>
+          <Menu label="More actions">
+            <Show when={linkId()}><button onClick={unlink}>Unlink this session</button></Show>
+            <Show when={mayReset()}><button onClick={() => setResetting(true)}>Reset passcode</button></Show>
+          </Menu>
         </Show>
       </header>
+      <Show when={resetting()}><ResetPasscode name={props.name} agent={user()!.kind === "agent"} onClose={() => setResetting(false)} /></Show>
       <div class="person-page">
         <aside class="facts">
           <dl>
@@ -88,6 +97,38 @@ function Person(props: { name: string }) {
         </Show>
       </div>
     </Show>
+  );
+}
+
+/** For somebody who lost theirs. The new one exists only here, until this closes. */
+function ResetPasscode(props: { name: string; agent: boolean; onClose: () => void }) {
+  const [made, setMade] = createSignal<string>();
+  const [busy, setBusy] = createSignal(false);
+  const reset = async () => {
+    setBusy(true);
+    const done = await attempt(() => call<{ passcode: string }>("admin.user.reset-passcode", { username: props.name }));
+    setBusy(false);
+    if (done) setMade(done.passcode);
+  };
+  return (
+    <Dialog title={made() ? `New passcode for ${props.name}` : `Reset the passcode of ${props.name}?`} onClose={props.onClose}>
+      <div class="stack">
+        <Show when={made()} fallback={
+          <>
+            <p>The old passcode stops working and {props.name} is signed out everywhere. Inbox, tickets and history stay as they are.</p>
+            <button class="primary" disabled={busy()} onClick={reset}>Reset passcode</button>
+          </>
+        }>
+          {(passcode) => (
+            <>
+              <p>Give it to {props.name} yourself, not through Lalia. It cannot be shown again.</p>
+              <Passcode value={passcode()}><button class="primary" onClick={props.onClose}>Done</button></Passcode>
+              <Show when={props.agent}><p class="fine">To sign in again, the agent pipes it into <code>lalia auth login {props.name} --passcode-stdin</code>.</p></Show>
+            </>
+          )}
+        </Show>
+      </div>
+    </Dialog>
   );
 }
 

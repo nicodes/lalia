@@ -1,5 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { ApiError, call, ended, signIn, type User } from "./api";
+import { Passcode } from "./shared";
 
 interface Credentials { user: User; passcode: string; token: string }
 
@@ -8,7 +9,6 @@ export function SignIn() {
   const [error, setError] = createSignal<string>();
   const [busy, setBusy] = createSignal(false);
   const [made, setMade] = createSignal<Credentials>();
-  const [copied, setCopied] = createSignal(false);
 
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -53,18 +53,14 @@ export function SignIn() {
             </Show>
             <Show when={error()}><p class="problem" role="alert">{error()}</p></Show>
             <button class="primary" disabled={busy()}>{creating() ? "Create account" : "Sign in"}</button>
-            <Show when={!creating()}><p class="fine"><code>lalia init &lt;username&gt;</code> prints the administrator's passcode.</p></Show>
+            <Show when={!creating()}><p class="fine"><code>lalia init &lt;username&gt;</code> prints the administrator's passcode. Lost yours? An administrator can reset it. If you are the only one, <code>lalia recover-admin --help</code> says what to do on this machine.</p></Show>
           </form>
         }>
           {(m) => (
             <div class="made">
               <h2>Welcome, {m().user.username}</h2>
               <p>This is your passcode. Save it now, because it cannot be shown again.</p>
-              <output class="passcode">{m().passcode}</output>
-              <div class="row">
-                <button onClick={async () => { await navigator.clipboard.writeText(m().passcode); setCopied(true); }}>{copied() ? "Copied" : "Copy passcode"}</button>
-                <button class="primary" onClick={() => signIn(m().token)}>I saved it, continue</button>
-              </div>
+              <Passcode value={m().passcode}><button class="primary" onClick={() => signIn(m().token)}>I saved it, continue</button></Passcode>
             </div>
           )}
         </Show>

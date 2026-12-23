@@ -55,10 +55,14 @@ fn no_administrator(db: &Connection) -> Res<()> {
     }
 }
 
+fn revoke_rows(tx: &Connection, user: i64, only: Option<i64>) -> Res<Vec<i64>> {
+    let mut statement = tx.prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR id = ?3) RETURNING id")?;
+    Ok(statement.query_map(params![stamp(Utc::now()), user, only], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
 /// End sessions and wake anything waiting on them. Returns how many ended.
 fn end_sessions(tx: &Connection, store: &Store, user: i64, only: Option<i64>) -> Res<usize> {
-    let mut statement = tx.prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR id = ?3) RETURNING id")?;
-    let ids = statement.query_map(params![stamp(Utc::now()), user, only], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    let ids = revoke_rows(tx, user, only)?;
     store.forget_sessions(&ids);
     Ok(ids.len())
 }
@@ -175,6 +179,46 @@ impl Store {
         tx.commit()?;
         self.emit(sessions_changed());
         Ok(Registration { user, passcode, token, session_id })
+    }
+
+    pub fn reset_passcode(&self, token: Option<&str>, username: &str) -> Res<Value> {
+        let authorized = |actor: Actor| {
+            if actor.human && actor.admin { Ok(()) }
+            else { Err(Error::new("FORBIDDEN", "Only a human administrator can reset passcodes.")) }
+        };
+        authorized(self.authenticate(token)?)?;
+        let username = username.trim_start_matches('@');
+        self.replace_passcode(|tx| {
+            authorized(authenticate(tx, token, Utc::now())?)?;
+            tx.query_row("SELECT id FROM users WHERE name = ?1", [username], |r| r.get(0))
+                .optional()?.ok_or_else(|| not_found(format!("User @{username}")))
+        })
+    }
+
+    /// The CLI calls this only while holding the local daemon lock as the file owner.
+    pub(crate) fn recover_admin(&self, username: &str) -> Res<Value> {
+        self.replace_passcode(|tx| {
+            tx.query_row(
+                "SELECT id FROM users WHERE name = ?1 AND is_admin AND kind = 'human' AND (SELECT count(*) FROM users WHERE is_admin) = 1",
+                [username.trim_start_matches('@')], |r| r.get(0),
+            ).optional()?.ok_or_else(|| Error::new("FORBIDDEN", "Recovery requires the username of the sole human administrator."))
+        })
+    }
+
+    fn replace_passcode(&self, target: impl FnOnce(&Connection) -> Res<i64>) -> Res<Value> {
+        let passcode = secret();
+        let verifier = verifier(&passcode)?;
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = target(&tx)?;
+        tx.execute("UPDATE users SET verifier = ?1 WHERE id = ?2", params![verifier, id])?;
+        let retired = revoke_rows(&tx, id, None)?;
+        let mut user = load(self, &tx, id)?;
+        user["online"] = false.into();
+        tx.commit()?;
+        self.forget_sessions(&retired);
+        self.emit(sessions_changed());
+        Ok(json!({ "user": user, "passcode": passcode }))
     }
 }
 
