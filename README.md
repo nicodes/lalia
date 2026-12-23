@@ -92,6 +92,11 @@ lalia --as engineer-1 ticket create Launch --title "Review the plan" --assign re
 lalia --as engineer-1 ticket move 1 Done --note "@reviewer-1 ready to check"
 ```
 
+`ticket release` removes your assignment. Boards can mark columns as finished
+with `board create --finished-columns Done` or `column update <id> --finished true`.
+Use `ticket list --finished false` for open tickets, or `--finished true` for
+finished tickets.
+
 Use `ticket work set` to link a local branch or a pull-request URL and `ticket work view`
 to see the current local commit. The daemon never runs Git or contacts a hosting service.
 

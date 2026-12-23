@@ -5,7 +5,7 @@ use super::*;
 const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at, b.archived_at FROM boards b JOIN users u ON u.id = b.created_by";
 const COLUMN: &str = "SELECT id, board_id, name, position, description,
     (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NULL),
-    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NOT NULL)
+    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NOT NULL), finished
     FROM columns";
 
 fn board_json(ctx: &Ctx, r: &Row) -> Res<Value> {
@@ -24,6 +24,7 @@ fn column_json(r: &Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "board_id": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
         "position": r.get::<_, i64>(3)?, "description": r.get::<_, String>(4)?, "ticket_count": r.get::<_, i64>(5)?, "archived_count": r.get::<_, i64>(6)?,
+        "finished": r.get::<_, bool>(7)?,
     }))
 }
 
@@ -40,7 +41,7 @@ fn board_changed(ctx: &mut Ctx, board: i64) {
     ctx.emit(json!({ "type": "board", "board_id": board }));
 }
 
-fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str) -> Res<i64> {
+fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str, finished: bool) -> Res<i64> {
     check_container_name(name, false)?;
     // `board create --columns` supplies a list rather than a single line.
     if name.len() > 80 || name.chars().any(char::is_control) {
@@ -50,7 +51,8 @@ fn add_column(ctx: &Ctx, board: i64, name: &str, description: &str) -> Res<i64> 
     if count >= 30 {
         return Err(invalid("A board can have at most 30 columns."));
     }
-    ctx.tx.execute("INSERT INTO columns (board_id, name, position, description) VALUES (?1, ?2, ?3, ?4)", params![board, name, count, description]).map_err(taken("Column", name))?;
+    ctx.tx.execute("INSERT INTO columns (board_id, name, position, description, finished) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![board, name, count, description, finished]).map_err(taken("Column", name))?;
     Ok(ctx.tx.last_insert_rowid())
 }
 
@@ -62,8 +64,15 @@ pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         .execute("INSERT INTO boards (name, description, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("description"), ctx.me.id, ctx.now])
         .map_err(taken("Board", name))?;
     let id = ctx.tx.last_insert_rowid();
-    for column in args.list("columns").unwrap_or(vec!["Backlog", "In Progress", "Done"]) {
-        add_column(ctx, id, column, "")?;
+    let columns = args.list("columns").unwrap_or(vec!["Backlog", "In Progress", "Done"]);
+    let finished = args.list("finished_columns").unwrap_or_default();
+    for column in &finished {
+        if !columns.iter().any(|name| name.eq_ignore_ascii_case(column)) {
+            return Err(invalid(format!("No column named `{column}` in this board.")).with("argument", "finished_columns"));
+        }
+    }
+    for column in columns {
+        add_column(ctx, id, column, "", finished.iter().any(|name| name.eq_ignore_ascii_case(column)))?;
     }
     board_changed(ctx, id);
     load_board(ctx, id)
@@ -118,7 +127,7 @@ pub fn create_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     ctx.manage("boards", board)?;
     archives::require_active(ctx, "boards", board, "This board")?;
-    let id = add_column(ctx, board, args.str("name"), args.str("description"))?;
+    let id = add_column(ctx, board, args.str("name"), args.str("description"), args.flag("finished"))?;
     board_changed(ctx, board);
     load_column(ctx, id)
 }
@@ -140,9 +149,9 @@ fn managed_column(ctx: &Ctx, id: i64) -> Res<(i64, Value)> {
 pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = args.id();
     let (board, _) = managed_column(ctx, id)?;
-    let (name, description) = (args.opt("name"), args.opt("description"));
-    if name.is_none() && description.is_none() {
-        return Err(invalid("Give a `name`, a `description` or both."));
+    let (name, description, finished) = (args.opt("name"), args.opt("description"), args.opt_bool("finished"));
+    if name.is_none() && description.is_none() && finished.is_none() {
+        return Err(invalid("Give a `name`, `description`, or `finished` mark."));
     }
     if let Some(name) = name {
         check_container_name(name, false)?;
@@ -150,6 +159,9 @@ pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     if let Some(description) = description {
         ctx.tx.execute("UPDATE columns SET description = ?1 WHERE id = ?2", params![description, id])?;
+    }
+    if let Some(finished) = finished {
+        ctx.tx.execute("UPDATE columns SET finished = ?1 WHERE id = ?2", params![finished, id])?;
     }
     board_changed(ctx, board);
     load_column(ctx, id)
@@ -221,7 +233,7 @@ fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position
 
 const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description, a.name, u.name,
     (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id,
-    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, c.finished
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
     JOIN users u ON u.id = t.author_id LEFT JOIN users a ON a.id = t.assignee_id";
 
@@ -234,6 +246,7 @@ fn ticket_json(r: &Row, full: bool) -> Res<Value> {
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
+        "finished": r.get::<_, bool>(19)?,
     }))
 }
 
@@ -375,6 +388,9 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     if args.flag("unassigned") {
         filter.raw("t.assignee_id IS NULL");
+    }
+    if let Some(finished) = args.opt_bool("finished") {
+        filter.and("c.finished = ?", finished);
     }
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?)", tag.to_owned());
