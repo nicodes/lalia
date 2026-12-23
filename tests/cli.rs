@@ -72,7 +72,9 @@ impl World {
 
     fn feed(&self, args: &[&str], input: &str) -> Output {
         let mut child = self.command(args).stdin(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        // A command can refuse before it reads its input. Then the pipe is closed already.
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
+        assert!(sent.is_ok() || sent.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe));
         finish(child)
     }
 
