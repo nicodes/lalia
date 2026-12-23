@@ -590,7 +590,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
-    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
@@ -1608,8 +1608,18 @@ fn a_ticket_is_read_whole_with_one_command_and_as_text() {
     cli(&["ticket", "comment", "1", &huge]);
     let full = cli(&["ticket", "view", "1", "--full"]);
     assert_eq!((full["comments"].as_array().unwrap().len(), full["comments"][0]["body"].as_str()), (1, Some(huge.as_str())));
+    // A correction comes before them, and no comment is missing because of it.
+    cli(&["ticket", "create", "Launch", "--title", "Second", "--description", "12 parts"]);
+    cli(&["ticket", "comment", "2", "Which parts?"]);
+    assert_eq!(cli(&["ticket", "comment", "2", "--correction", "13 parts"])["correction"], true);
+    let view = cli(&["ticket", "view", "2"]);
+    assert_eq!((&view["corrections"][0]["body"], &view["comments"][0]["body"], view.get("older_comments")), (&json!("13 parts"), &json!("Which parts?"), None));
 
     let text = |args: &[&str]| w.run(&[&["--as", "hermes-1"], args, &["--format", "text"]].concat()).out.as_str().unwrap().to_owned();
+    let corrected = text(&["ticket", "view", "2"]);
+    assert!(corrected.contains("description:\n  12 parts\ncorrections of this ticket, newest first:\ncomment 10 on ticket 2 · atlas-1 · "), "{corrected}");
+    assert!(corrected.contains(" · correction\n  13 parts\nother comments: 1 of 1, newest first\n"), "{corrected}");
+    assert!(text(&["ticket", "list", "--full"]).contains("\nthis ticket has corrections, read them: lalia ticket view 2\n"));
     let waited = text(&["wait"]);
     assert!(waited.starts_with("notification 1 · assignment · ticket 1 · atlas-1 · "), "{waited}");
     assert!(waited.contains("\n  ticket 9 · claude\n") || waited.contains("cut, read all: lalia inbox view 2"), "{waited}");

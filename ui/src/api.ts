@@ -26,7 +26,7 @@ export interface Feedback { id: number; username: string; author: string; body: 
 export interface Direct { id: number; person: string; agent: string; author: string; from_person: boolean; body: string; created_at: string; redacted_at: string | null }
 /** A conversation of the person who is signed in. `last.body` is only the start of a long text, and `last.truncated` says so. */
 export interface Chat { /** The agent. */ with: string; unread: number; last: Direct & { truncated: boolean } }
-export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
+export interface Comment { /** It corrects the text of its ticket. */ correction?: boolean; id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
 export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
 /** Something somebody said or did in Lalia. Types other than `message` are those of `TicketEvent`. */
 export interface Activity { id: string; actor: string; at: string; type: string; body: string | null; truncated: boolean; channel: string | null; message_id: number | null; ticket_id: number | null; ticket_title: string | null; comment_id: number | null; data: Record<string, unknown> }

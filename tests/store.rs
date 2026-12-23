@@ -43,7 +43,12 @@ impl World {
         let store = Arc::new(Store::open(&dir.join("lalia.db")).unwrap());
         Self { store, dir }
     }
+    /// Before an upgrade, a test puts back the tables that differ. All need this for format 28.
     fn reopen(self) -> Self {
+        let version: i64 = self.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        if version < 29 {
+            self.sql("DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction;");
+        }
         let dir = self.dir;
         drop(self.store);
         Self::at(dir)
@@ -1368,7 +1373,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 28);
+    assert_eq!(version, 29);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2632,7 +2637,7 @@ fn upgrading_from_format_27_adds_direct_messages() {
     w.sql("DROP TABLE direct_messages; PRAGMA user_version = 27;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 28);
+    assert_eq!(version, 29);
     let (ada, hermes) = (User(&w, ada), User(&w, hermes));
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
@@ -2644,4 +2649,78 @@ fn upgrading_from_format_27_adds_direct_messages() {
     assert_eq!((&next()["data"], &next()["unhandled"]), (&json!([]), &json!([2])));
     w.sql("UPDATE deliveries SET delivered_at = '2020-01-01T00:00:00.000Z'");
     assert_eq!(next()["data"][0]["content"], "Hi");
+}
+
+#[test]
+fn a_correction_stands_below_the_description_until_it_is_redacted() {
+    let w = World::new("corrections");
+    let (admin, atlas, hermes, iris) = (w.admin("ada"), w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Count the parts", "description": "There are 12 parts.", "assignee": ["hermes"] }));
+    let comment = |who: &User, body: &str, correction: bool| who.ok("ticket.comment", json!({ "id": 1, "body": body, "correction": correction }));
+    let view = |full: bool| atlas.ok("ticket.view", json!({ "id": 1, "full": full }));
+    let ids = |list: &Value| list.as_array().unwrap().iter().map(|c| c["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(iris.err("ticket.comment", json!({ "id": 1, "body": "15 parts", "correction": true })).code, "FORBIDDEN");
+    assert!(comment(&iris, "Which parts?", false).get("correction").is_none());
+    assert!(view(true).get("corrections").is_none() && hermes.inbox()[0].get("read_corrections").is_none());
+
+    // The creator and an assignee can, and the assignee hears about it as about each comment.
+    let first = comment(&atlas, "There are 13 zeppelin parts.", true);
+    assert_eq!((&first["correction"], &first["notified"]), (&json!(true), &json!(["hermes"])));
+    comment(&hermes, "There are 14 parts.", true);
+    (0..6).for_each(|_| drop(comment(&iris, "Thanks", false)));
+    for full in [false, true] {
+        let ticket = view(full);
+        let fields: Vec<_> = ticket.as_object().unwrap().keys().skip_while(|name| *name != "description").take(3).collect();
+        assert_eq!(fields, ["description", "corrections", "comments"]);
+        assert_eq!((ids(&ticket["corrections"]), &ticket["comment_count"]), (vec![3, 2], &json!(9)));
+        assert_eq!(ids(&ticket["comments"]), if full { vec![9, 8, 7, 6, 5, 4, 1] } else { vec![9, 8, 7, 6, 5] });
+    }
+    assert_eq!(ids(&atlas.ok("ticket.comments", json!({ "id": 1 }))["data"]).len(), 9);
+    assert_eq!(atlas.ok("search", json!({ "query": "zeppelin" }))["data"][0]["id"], 2);
+
+    // Whoever gets the ticket later sees that there is one.
+    let command = json!("lalia ticket view 1");
+    assert_eq!(atlas.ok("ticket.list", json!({ "full": true }))["data"][0]["read_corrections"], command);
+    atlas.ok("ticket.assign", json!({ "id": 1, "username": "iris" }));
+    hermes.ok("ticket.review", json!({ "id": 1, "add": ["atlas"], "note": "Please look" }));
+    let given = |who: &User, reason: &str| who.inbox().into_iter().find(|item| item["reasons"][0] == reason).unwrap();
+    assert_eq!((&given(&iris, "assignment")["read_corrections"], &given(&atlas, "review")["read_corrections"]), (&command, &command));
+    assert!(hermes.inbox().iter().filter(|item| item["source"]["kind"] == "comment").all(|item| item.get("read_corrections").is_none()));
+
+    // One that is too long is cut, and the ticket stays readable.
+    comment(&atlas, &"x".repeat(40_000), true);
+    let ticket = view(true);
+    assert_eq!((&ticket["corrections"][0]["truncated"], &ticket["corrections"][1]["body"]), (&json!(true), &json!("There are 14 parts.")));
+
+    for change in ["UPDATE comments SET correction = 0 WHERE id = 2", "UPDATE comments SET correction = 1 WHERE id = 1"] {
+        assert!(w.store.db().execute(change, []).is_err(), "{change}");
+    }
+    for id in [2, 2, 3, 11] {
+        admin.ok("admin.redact", json!({ "kind": "comment", "id": id }));
+    }
+    let ticket = view(true);
+    assert!(ticket.get("corrections").is_none() && ticket["comment_count"] == 11 && !ticket.to_string().contains("zeppelin"), "{ticket}");
+    assert!(atlas.ok("ticket.list", json!({ "full": true }))["data"][0].get("read_corrections").is_none());
+    assert!(!on_disk(&w.dir, "13 zeppelin parts"));
+}
+
+#[test]
+fn upgrading_from_format_28_keeps_comments_and_adds_corrections() {
+    let w = World::new("corrections-upgrade");
+    let atlas = w.agent("atlas").1;
+    let user = User(&w, atlas.clone());
+    user.ok("board.create", json!({ "name": "Launch" }));
+    user.ok("ticket.create", json!({ "board": "Launch", "title": "Count the parts" }));
+    user.ok("ticket.comment", json!({ "id": 1, "body": "Before" }));
+    let before = user.ok("ticket.view", json!({ "id": 1 }));
+    w.sql("PRAGMA user_version = 28;");
+    let w = w.reopen();
+    let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 29);
+    let atlas = User(&w, atlas);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 })), before);
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "After", "correction": true }));
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["corrections"][0]["body"], "After");
+    assert!(w.store.db().execute("UPDATE comments SET body = 'x'", []).is_err());
 }

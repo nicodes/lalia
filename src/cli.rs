@@ -529,12 +529,15 @@ impl Call<'_> {
                     result["truncated"] = true.into();
                 }
             }
-            // Only the newest comments are in this answer.
-            if let Some(oldest) = result["comments"].as_array().filter(|shown| result["comment_count"].as_u64() > Some(shown.len() as u64)).and_then(|shown| shown.last()) {
+            // Only the corrections and the newest other comments are in this answer.
+            let corrections = result["corrections"].as_array().map_or(0, Vec::len);
+            if let Some(oldest) = result["comments"].as_array().filter(|shown| result["comment_count"].as_u64() > Some((shown.len() + corrections) as u64)).and_then(|shown| shown.last()) {
                 result["older_comments"] = format!("lalia ticket comments {} --full --before {}", result["id"], oldest["id"]).into();
             }
-            for comment in result.get_mut("comments").and_then(Value::as_array_mut).into_iter().flatten() {
-                self.expansion(comment, "comment");
+            for list in ["corrections", "comments"] {
+                for comment in result.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                    self.expansion(comment, "comment");
+                }
             }
         }
         let kind = self.command.returns.strip_prefix("page<").and_then(|s| s.strip_suffix('>'))

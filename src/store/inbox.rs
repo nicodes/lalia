@@ -48,6 +48,17 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     if r.get(9)? {
         record["from_person"] = true.into();
     }
+    // Worked out now, so a correction after the notification counts too.
+    let given = record["reasons"].as_array().into_iter().flatten().any(|reason| reason == "assignment" || reason == "review");
+    let ticket = match record["source"]["kind"].as_str() {
+        Some("ticket") => record["source"]["id"].as_i64(),
+        // The note of an assignment does not show the ticket.
+        Some("comment") if given => record["source"]["ticket_id"].as_i64(),
+        _ => None,
+    };
+    if let Some(command) = ticket.map(|id| boards::read_corrections(ctx, id)).transpose()?.flatten() {
+        record["read_corrections"] = command.into();
+    }
     if let Some(ids) = changes {
         let events = self::changes(ctx, &ids)?;
         let (line, left) = crate::plain::changes(&events, record["from"].as_str().unwrap_or_default());

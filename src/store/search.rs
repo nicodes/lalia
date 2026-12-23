@@ -114,7 +114,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let sql = match kind {
         "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
         "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
-        _ => "UPDATE comments SET body = ?1, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
+        _ => "UPDATE comments SET body = ?1, correction = 0, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
     };
     if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
         return Err(not_found(format!("The {kind} {id}")));
