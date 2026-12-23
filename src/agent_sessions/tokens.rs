@@ -252,7 +252,8 @@ mod tests {
         assert_eq!(w.total(&token), 0);
         w.answer("resumed", "e", 16, [0, 0, 0, 6], 1);
         assert_eq!(w.total(&token), 6);
-        fs::remove_file(w.log("resumed")).unwrap();
+        // The old file stays, so that the new one cannot get its inode number.
+        fs::rename(w.log("resumed"), w.home.join("moved")).unwrap();
         w.answer("resumed", "f", 17, [0, 0, 0, 7], 1);
         assert_eq!(w.report(&token, json!({ "tickets": [1] })).unwrap_err().code, "CONFLICT", "another file is not this session");
     }
