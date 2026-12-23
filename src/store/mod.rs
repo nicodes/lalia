@@ -829,7 +829,7 @@ impl Ctx<'_> {
         for (count, minutes) in self.store.limits.pair {
             self.window(
                 "SELECT created_at FROM notifications
-                 WHERE user_id = ?1 AND from_id = ?2 AND (
+                 WHERE user_id = ?1 AND from_id = ?2 AND json_extract(source, '$.subscription_overflow') IS NULL AND (
                     (source_kind IN ('message', 'comment') AND reasons <> '[\"subscription\"]')
                     OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here' OR (?4 AND value = 'subscription')))
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
@@ -906,6 +906,7 @@ impl Ctx<'_> {
         }
         let mut notified = Vec::new();
         let mut here_count = 0;
+        let stream = subscriptions::Stream::of(&source, &result);
         for (user, mut reasons) in merged {
             let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
                 continue;
@@ -921,8 +922,16 @@ impl Ctx<'_> {
             let direct = reasons.iter().any(|reason| *reason != "subscription");
             let protected_direct = direct && (source["kind"] != "ticket" || reasons.contains(&"here"));
             let mut notice_source = source.clone();
+            let mut catch_up = None;
             if protected_direct {
                 self.break_loop(user, &name, false)?;
+                if stream.is_some() && reasons.contains(&"subscription") {
+                    match self.break_loop(user, &name, true) {
+                        Ok(()) => notice_source["subscription_resumed"] = true.into(),
+                        Err(error) if error.code == "RATE_LIMITED" => {},
+                        Err(error) => return Err(error),
+                    }
+                }
             } else if !direct {
                 match self.break_loop(user, &name, true) {
                     Err(error) if error.code == "RATE_LIMITED" => {
@@ -931,6 +940,13 @@ impl Ctx<'_> {
                             let seconds = error.extra["retry_after_seconds"].as_i64().unwrap_or(60);
                             subscriptions::retry(self, *ticket, user, seconds)?;
                         }
+                        if let Some(stream) = &stream {
+                            catch_up = stream.catch_up(self, user, &name, &source)?;
+                            if catch_up.is_some() {
+                                notice_source["subscription_overflow"] = true.into();
+                                reasons.push("subscription");
+                            }
+                        }
                     }
                     outcome => outcome?,
                 }
@@ -938,10 +954,11 @@ impl Ctx<'_> {
             if reasons.is_empty() {
                 continue;
             }
-            if let Some((ticket, changes)) = changes.filter(|_| reasons.contains(&"subscription")) {
+            if let Some((ticket, changes)) = changes.filter(|_| catch_up.is_none() && reasons.contains(&"subscription")) {
                 subscriptions::clear(self, ticket, user)?;
                 notice_source["change_ids"] = changes;
             }
+            let content = catch_up.as_deref().unwrap_or(content);
             self.tx.execute(
                 "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), notice_source.to_string(), content, self.now],

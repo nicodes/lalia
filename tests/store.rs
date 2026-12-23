@@ -487,12 +487,19 @@ fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
     atlas.send("First update");
     atlas.send("Second update");
     assert_eq!(w.count("messages"), 2, "passive subscription does not block a normal post");
-    assert_eq!(hermes.inbox().len(), 1);
+    assert_eq!(hermes.inbox()[1]["source"]["subscription_overflow"], true);
     atlas.send("@hermes Explicit mention");
-    assert_eq!(hermes.inbox()[1]["reasons"], json!(["mention", "subscription"]));
+    assert_eq!(hermes.inbox()[2]["reasons"], json!(["mention", "subscription"]));
     let err = atlas.err("message.send", json!({ "channel": "lobby", "body": "@hermes Another mention" }));
     assert_eq!(err.code, "RATE_LIMITED");
     assert_eq!(w.count("messages"), 3);
+    w.sql("UPDATE notifications SET created_at = '2000-01-01T00:00:00.000Z'");
+    atlas.send("Normal delivery resumes");
+    atlas.send("The limit applies again");
+    let inbox = hermes.inbox();
+    assert_eq!(inbox[3]["content"], "Normal delivery resumes");
+    assert_eq!(inbox[4]["source"]["subscription_overflow"], true);
+    assert!(inbox[4]["content"].as_str().unwrap().contains("--after 4"));
 }
 
 #[test]

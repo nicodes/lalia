@@ -24,7 +24,10 @@ fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
     let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
     let mut source = parse(3)?;
-    let changes = source.as_object_mut().and_then(|fields| fields.remove("change_ids"));
+    let changes = source.as_object_mut().and_then(|fields| {
+        fields.remove("subscription_resumed");
+        fields.remove("change_ids")
+    });
     let mut record = json!({
         "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": source,
         "source_state": r.get::<_, Option<String>>(7)?.unwrap_or("available".into()), "content": content, "truncated": truncated,

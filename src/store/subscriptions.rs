@@ -84,6 +84,50 @@ pub(super) fn recipients(ctx: &Ctx, kind: &str, id: i64, recipients: &mut Vec<(i
     Ok(())
 }
 
+pub(super) struct Stream {
+    scope: i64,
+    item: i64,
+    is_channel: bool,
+}
+
+impl Stream {
+    pub(super) fn of(source: &Value, result: &Value) -> Option<Self> {
+        let (scope, is_channel) = match source["kind"].as_str()? {
+            "message" => (result["channel_id"].as_i64()?, true),
+            "comment" => (source["ticket_id"].as_i64()?, false),
+            _ => return None,
+        };
+        Some(Self { scope, item: source["id"].as_i64()?, is_channel })
+    }
+
+    pub(super) fn catch_up(&self, ctx: &Ctx, user: i64, name: &str, source: &Value) -> Res<Option<String>> {
+        let (table, scope_column, kind, command, items, location) = if self.is_channel {
+            let channel = source["channel"].as_str().unwrap_or_default();
+            ("messages", "channel_id", "message", "message list", "messages", format!("in #{channel}"))
+        } else {
+            ("comments", "ticket_id", "comment", "ticket comments", "comments", format!("on ticket #{}", self.scope))
+        };
+        let mut query = ctx.tx.prepare_cached(&format!(
+            "SELECT n.source_id, coalesce(json_extract(n.source, '$.subscription_overflow'), 0)
+             FROM notifications n JOIN {table} item ON item.id = n.source_id
+             WHERE n.user_id = ?1 AND n.from_id = ?2 AND item.{scope_column} = ?3 AND n.source_kind = ?4
+               AND (n.reasons = '[\"subscription\"]' OR json_extract(n.source, '$.subscription_resumed') = 1
+                 OR (?5 AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value = 'subscription')))
+             ORDER BY n.id DESC LIMIT 1",
+        ))?;
+        let mut last = |include_direct| -> Res<Option<(i64, bool)>> {
+            Ok(query.query_row(params![user, ctx.me.id, self.scope, kind, include_direct], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+        };
+        if last(false)?.is_some_and(|(_, overflow)| overflow) {
+            return Ok(None);
+        }
+        let after = last(true)?.map_or(self.item - 1, |(id, _)| id);
+        let after = if after > 0 { format!(" --after {after}") } else { String::new() };
+        let author = &ctx.me.name;
+        Ok(Some(format!("More new {items} from @{author} {location}. Read them with `lalia --as {name} {command} {} --author {author}{after} --order asc`.", self.scope)))
+    }
+}
+
 pub(super) fn queue(ctx: &Ctx, ticket: i64, kind: &str, event: i64) -> Res<()> {
     if matches!(kind, "created" | "commented" | "redacted") {
         return Ok(());

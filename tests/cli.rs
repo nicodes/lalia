@@ -158,6 +158,35 @@ fn overdue_subscription_batches_deliver_after_daemon_restart() {
     assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn subscription_limit_gives_a_working_catch_up_command_for_messages_and_comments() {
+    let w = World::new("subscription-overflow");
+    w.team(&["atlas-1", "hermes-1", "iris-1"]);
+    w.ok(&["--as", "hermes-1", "channel", "subscribe", "lobby"]);
+    w.ok(&["--as", "iris-1", "board", "create", "Tasks"]);
+    w.ok(&["--as", "iris-1", "ticket", "create", "Tasks", "--title", "First"]);
+    w.ok(&["--as", "hermes-1", "ticket", "subscribe", "1"]);
+    for index in 1..=25 {
+        w.send("atlas-1", &format!("Message {index}"));
+        w.ok(&["--as", "iris-1", "ticket", "comment", "1", &format!("Comment {index}")]);
+    }
+    for (author, label) in [("atlas-1", "Message"), ("iris-1", "Comment")] {
+        let list = w.ok(&["--as", "hermes-1", "inbox", "list", "--type", "subscription", "--author", author, "--limit", "100", "--full"]);
+        let notices = list["data"].as_array().unwrap();
+        assert_eq!(notices.len(), 21);
+        assert_eq!(notices[0]["source"]["subscription_overflow"], true);
+        assert!(notices[1..].iter().all(|item| item["source"].get("subscription_overflow").is_none()));
+        let content = notices[0]["content"].as_str().unwrap();
+        let command = content.split('`').nth(1).unwrap();
+        let arguments: Vec<_> = command.split_whitespace().skip(1).collect();
+        let caught_up = w.ok(&arguments);
+        let items = caught_up["data"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0]["body"], format!("{label} 21"));
+        assert_eq!(items[4]["body"], format!("{label} 25"));
+    }
+}
+
 struct Listener {
     child: Child,
     lines: Receiver<Value>,
