@@ -22,8 +22,10 @@ export function span(seconds: number | null | undefined): string {
   const write = (n: number, unit: string) => `${n < 9.95 ? n.toFixed(1).replace(/\.0$/, "") : Math.round(n)} ${unit}`;
   if (seconds < 59.5) return `${Math.round(seconds)} s`;
   if (seconds < 59.5 * MINUTE) return `${Math.round(seconds / MINUTE)} min`;
-  if (seconds < 48 * HOUR) return write(seconds / HOUR, "h");
-  return write(seconds / DAY, "days");
+  // From one day on in days, so that times beside each other are easy to compare.
+  if (seconds < 23.95 * HOUR) return write(seconds / HOUR, "h");
+  const days = write(seconds / DAY, "days");
+  return days === "1 days" ? "1 day" : days;
 }
 
 /** Round marks for an axis of whole tickets, from 0 to at least `max`. */

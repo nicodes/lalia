@@ -66,8 +66,6 @@ export function TimeChart(props: { label: string; periods: string[]; series: Ser
             <g classList={{ second: s.second }}>
               <path class="area" d={`${line(s.values)}L${x(s.values.length - 1)} ${y(0)}L${x(0)} ${y(0)}Z`} />
               <path class="line" d={line(s.values)} />
-              {/* One period makes no line, so it is a point. */}
-              <Show when={s.values.length === 1}><circle class="point" cx={x(0)} cy={y(s.values[0]!)} r="4" /></Show>
               <Show when={props.at !== undefined && props.at < s.values.length}><circle class="point" cx={x(props.at!)} cy={y(s.values[props.at!]!)} r="4" /></Show>
             </g>
           )}

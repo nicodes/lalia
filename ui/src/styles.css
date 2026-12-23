@@ -465,7 +465,9 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .readout i { display: inline-block; width: 0.7rem; height: 2px; margin-right: 0.4rem; background: var(--chart); vertical-align: middle; }
 .readout i.second { background: var(--chart-2); }
 .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.wide { overflow-x: auto; }
+/* A shadow at the edge says that the table goes on. The local layers cover it at the end. */
+.wide { overflow-x: auto; background: linear-gradient(to right, var(--paper) 30%, transparent) left / 2.5rem 100% no-repeat local, linear-gradient(to left, var(--paper) 30%, transparent) right -1px top 0 / 2.5rem 100% no-repeat local, linear-gradient(to left, light-dark(rgb(20 30 50 / 0.13), rgb(0 0 0 / 0.5)), transparent) right / 0.9rem 100% no-repeat scroll; }
+.wide th:first-child { position: sticky; left: 0; z-index: 1; background: var(--paper); }
 .analytics table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
 .analytics thead th { padding: 0.3rem 0.7rem; border-bottom: 1px solid var(--line); color: var(--soft); font-size: 0.82rem; font-weight: 500; text-align: right; vertical-align: bottom; }
 .analytics thead button { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: right; white-space: normal; }

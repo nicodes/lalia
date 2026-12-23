@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { marks, span } from "./stats";
 
 test("a length of time is short and does not jump between units", () => {
-  expect([0, 45, 59.6, 90, 3599, 3600, 5400, 86400, 172800, 270453, 1065274].map(span)).toEqual(["0 s", "45 s", "1 min", "2 min", "1 h", "1 h", "1.5 h", "24 h", "2 days", "3.1 days", "12 days"]);
+  expect([0, 45, 59.6, 90, 3599, 3600, 5400, 86300, 86400, 129600, 270453, 1065274].map(span)).toEqual(["0 s", "45 s", "1 min", "2 min", "1 h", "1 h", "1.5 h", "1 day", "1 day", "1.5 days", "3.1 days", "12 days"]);
   expect(span(null)).toBe("–");
 });
 

@@ -4,7 +4,7 @@ import { createMemo, createResource, createSignal, For, onCleanup, Show, type JS
 import { call, type Board, type Ticket } from "./api";
 import { Spread, TimeChart } from "./charts";
 import { live } from "./live";
-import { Dialog, Failure, useSession } from "./shared";
+import { attempt, Dialog, Failure, useSession } from "./shared";
 import { period, span, tickets, type Count, type Duration, type OpenTicket, type PeopleMetrics, type Stats } from "./stats";
 import { TagField, useTagFilter } from "./tags";
 
@@ -35,6 +35,8 @@ export function AnalyticsPage() {
   const agents = () => users().filter((u) => u.kind === "agent").map((u) => u.username).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const models = () => [...new Set(users().map((u) => u.model).filter(Boolean) as string[])].sort();
   const column = (key: string) => stats()?.columns.find((c) => c.key === key)?.name ?? "";
+  /** The choices in the address that name a status which is no longer there. */
+  const gone = () => (board.value() ? (["work", "review"] as const).filter((name) => search[name] && !board.value()!.columns.some((c) => String(c.id) === search[name])) : []);
   const filtered = () => !!(days() || filters().agents || filters().models || filters().tags);
 
   return (
@@ -47,40 +49,43 @@ export function AnalyticsPage() {
           <Pick label="models" all={models()} chosen={listed(search.models)} onChange={(names) => setSearch({ models: names.join(",") || undefined })} />
           <TagField label="Filter by tag" board={params.id} chosen={tags.chosen()} onChange={tags.choose} />
         </div>
-        <Show when={!loaded.error() || stats()} fallback={<Failure error={loaded.error()!} what="page" retry={loaded.refresh} />}>
-          <Show when={loaded.error()}>{(e) => <p class="notice">{e().message} The numbers below are older. <button class="link" onClick={loaded.refresh}>Try again</button></p>}</Show>
-          <Show when={stats()} fallback={<p class="fine">Counting</p>}>
-            {(s) => (
-              <div class="numbers" classList={{ old: !loaded.value() }} aria-busy={!loaded.value()}>
-                <Show when={!s().ticket_count}><p class="fine">{filtered() ? "No tickets match these filters." : "This board has no tickets yet."}</p></Show>
-                <Show when={s().ticket_count}>
-                  <Show when={!s().has_finished_columns}><p class="notice">No status of this board is marked as finished, so Lalia cannot say which tickets are finished. An agent can mark one with <code>lalia column update</code>.</p></Show>
+        <Show when={!gone().length} fallback={<div class="notice">A status that this address chose is not on this board now. <button class="link" onClick={() => setSearch(Object.fromEntries(gone().map((name) => [name, undefined])))}>Show the numbers without it</button></div>}>
+          <Show when={!loaded.error() || stats()} fallback={<Failure error={loaded.error()!} what="page" retry={loaded.refresh} />}>
+            <Show when={loaded.error()}>{(e) => <p class="notice">{e().message} The numbers below are older. <button class="link" onClick={loaded.refresh}>Try again</button></p>}</Show>
+            <Show when={stats()} fallback={<p class="fine">Counting</p>}>
+              {(s) => (
+                <div class="numbers" classList={{ old: !loaded.value() }} aria-busy={!loaded.value()}>
+                  <Show when={!s().ticket_count}><p class="fine">{filtered() ? "No tickets match these filters." : "This board has no tickets yet."}</p></Show>
+                  <Show when={s().ticket_count}>
+                    <Show when={!s().has_finished_columns}><p class="notice">No status of this board is marked as finished, so Lalia cannot say which tickets are finished. An agent can mark one with <code>lalia column update</code>.</p></Show>
 
-                  <ul class="tiles">
-                    <Tile label="Created" count={s().summary.created} open={open} />
-                    <Tile label="Finished" count={s().summary.finished} open={open} />
-                    <Tile label="Open now" count={s().summary.open} open={open} />
-                    <Tile label="Went back to an earlier status" count={s().summary.rework_tickets} open={open} />
-                    <Tile label="From creation to finished" time={s().summary.creation_to_finished} open={open} />
-                    <Tile label={`From ${s().work_column_id ? `the first ${board.value()?.columns.find((c) => c.id === s().work_column_id)?.name ?? "work status"}` : "the first assignment"} to finished`} time={s().summary.work_start_to_finished} open={open} />
-                  </ul>
+                    <Show when={filters().agents || filters().models}><p class="fine">All numbers are for the tickets that these {filters().agents ? "agents" : "models"} worked on. The times are for the whole ticket, also before it was assigned to them.</p></Show>
+                    <ul class="tiles">
+                      <Tile label="Created" count={s().summary.created} open={open} />
+                      <Tile label="Finished" count={s().summary.finished} open={open} />
+                      <Tile label="Open now" count={s().summary.open} open={open} />
+                      <Tile label="Went back to an earlier status" count={s().summary.rework_tickets} open={open} />
+                      <Tile label="From creation to finished" time={s().summary.creation_to_finished} open={open} />
+                      <Tile label={`From ${s().work_column_id ? `the first ${board.value()?.columns.find((c) => c.id === s().work_column_id)?.name ?? "work status"}` : "the first assignment"} to finished`} time={s().summary.work_start_to_finished} open={open} />
+                    </ul>
 
-                  <Flow stats={s()} column={column} open={open} />
-                  <Statuses stats={s()} open={open} />
+                    <Flow stats={s()} column={column} open={open} />
+                    <Statuses stats={s()} open={open} />
 
-                  <section>
-                    <h2>Open tickets</h2>
-                    <div class="pair">
-                      <Waiting title="The oldest" about="since they were created" all={s().oldest_open} time={(t) => t.age_seconds} column={column} />
-                      <Waiting title="The longest without a move" about="since they came into their status" all={s().longest_without_move} time={(t) => t.seconds_without_move} column={column} />
-                    </div>
-                  </section>
+                    <section>
+                      <h2>Open tickets</h2>
+                      <div class="pair">
+                        <Waiting title="The oldest" about="since they were created" all={s().oldest_open} time={(t) => t.age_seconds} column={column} />
+                        <Waiting title="The longest without a move" about="since they came into their status" all={s().longest_without_move} time={(t) => t.seconds_without_move} column={column} />
+                      </div>
+                    </section>
 
-                  <People stats={s()} by={search.by} onBy={(by) => setSearch({ by })} open={open} columns={board.value()?.columns ?? []} work={search.work} review={search.review} onColumn={(name, id) => setSearch({ [name]: id || undefined })} />
-                  <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
-                </Show>
-              </div>
-            )}
+                    <People stats={s()} by={search.by} onBy={(by) => setSearch({ by })} open={open} columns={board.value()?.columns ?? []} work={search.work} review={search.review} onColumn={(name, id) => setSearch({ [name]: id || undefined })} />
+                    <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
+                  </Show>
+                </div>
+              )}
+            </Show>
           </Show>
         </Show>
       </div>
@@ -119,7 +124,7 @@ const Amount = (props: { title: string; of: Count | null | undefined; open: Open
 /** A median that opens the tickets behind it. The small number is how many there are. */
 const Median = (props: { title: string; of: Duration | null | undefined; open: Open }) => (
   <Show when={props.of?.samples ? props.of : undefined} fallback={<span class="none">–</span>}>
-    {(d) => <button class="number-link" title={`${props.title}: half took at most ${span(d().median_seconds)}, nine of ten at most ${span(d().p90_seconds)}, the longest ${span(d().max_seconds)}. Show ${tickets(d().tickets)}`} onClick={() => props.open(props.title, d().key)}>{span(d().median_seconds)} <small>{d().samples}</small></button>}
+    {(d) => <button class="number-link" title={`${props.title}: half took at most ${span(d().median_seconds)}, nine of ten at most ${span(d().p90_seconds)}, the longest ${span(d().max_seconds)}. Show ${tickets(d().tickets)}`} onClick={() => props.open(props.title, d().key)}>{span(d().median_seconds)} <small>{d().tickets}</small></button>}
   </Show>
 );
 
@@ -147,7 +152,7 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
   return (
     <section>
       <h2>Flow</h2>
-      <Show when={series().length} fallback={<p class="fine">{props.stats.ticket_count ? `Only ${tickets(props.stats.ticket_count)}. ` : ""}A trend needs at least {tickets(props.stats.min_trend_tickets)}.</p>}>
+      <Show when={series().length > 1} fallback={<p class="fine">{series().length ? `All of this is from one ${each()}. A trend needs at least two.` : `Only ${tickets(props.stats.ticket_count)}. A trend needs at least ${tickets(props.stats.min_trend_tickets)}.`}</p>}>
         <div class="pair">
           <figure>
             <figcaption>{props.stats.has_finished_columns ? <>Tickets <i class="key" />created and <i class="key second" />finished each {each()}</> : `Tickets created each ${each()}`}</figcaption>
@@ -320,18 +325,22 @@ function Tags(props: { stats: Stats; open: Open; choose: (tag: string) => void }
 function Behind(props: { title: string; metric: string; filters: object; since: string; until: string; onClose: () => void }): JSX.Element {
   const [ids, setIds] = createSignal<number[]>([]);
   const [next, setNext] = createSignal<number | null>(null);
+  const [reading, setReading] = createSignal(false);
   const read = async (after: number | null) => {
-    const page = await call<{ data: number[]; next_after_id: number | null }>("board.stats", { ...props.filters, since: props.since, until: props.until, drilldown: props.metric, after_id: after, limit: 25 });
-    setIds((now) => [...now, ...page.data]);
-    setNext(page.next_after_id);
-    return true;
+    setReading(true);
+    try {
+      const page = await call<{ data: number[]; next_after_id: number | null }>("board.stats", { ...props.filters, since: props.since, until: props.until, drilldown: props.metric, after_id: after, limit: 25 });
+      setIds((now) => [...now, ...page.data]);
+      setNext(page.next_after_id);
+      return true;
+    } finally { setReading(false); }
   };
   const [first, { refetch }] = createResource(() => read(null));
   return (
     <Dialog title={props.title} onClose={props.onClose}>
       <Show when={!first.error} fallback={<p class="notice">The tickets did not load. <button class="link" onClick={() => refetch()}>Try again</button></p>}>
         <ul class="behind"><For each={ids()} fallback={<li class="fine">{first.loading ? "Looking" : "No tickets"}</li>}>{(id) => <li><TicketLink id={id} /></li>}</For></ul>
-        <Show when={next()}>{(after) => <button class="link" onClick={() => void read(after()).catch(() => {})}>Show more</button>}</Show>
+        <Show when={next()}>{(after) => <button class="link" disabled={reading()} onClick={() => attempt(() => read(after()))}>Show more</button>}</Show>
       </Show>
     </Dialog>
   );
