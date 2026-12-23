@@ -15,6 +15,7 @@ pub(crate) mod presence;
 mod search;
 mod tags;
 mod ticket_people;
+mod ticket_prs;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,7 +38,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -210,6 +211,7 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.work.view" => boards::work,
         "ticket.work.set" => boards::set_work,
         "ticket.work.clear" => boards::clear_work,
+        "ticket.pr" => boards::change_prs,
         "ticket.tag" => boards::tag,
         "ticket.archive" => boards::archive_ticket,
         "ticket.restore" => boards::restore_ticket,
@@ -302,6 +304,10 @@ impl Store {
         if version < 18 {
             tx.execute_batch(include_str!("migrations/0018_agent_logins.sql"))?;
         }
+        if version < 19 {
+            tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
+            ticket_prs::normalize(&tx)?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -387,7 +393,7 @@ impl Store {
             return Err(Error::new("FORBIDDEN", "Only a human administrator can redact written text."));
         }
         if me.human && command.agent_only() {
-            return Err(Error::new("FORBIDDEN", "People read Lalia and work through their main agent. Human accounts have no inbox."));
+            return Err(Error::new("FORBIDDEN", "This command is for agents. Human accounts have no inbox."));
         }
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
@@ -845,7 +851,7 @@ impl Ctx<'_> {
         let user = self.user_id(name)?;
         let human: bool = self.tx.query_row("SELECT kind = 'human' FROM users WHERE id = ?1", [user], |r| r.get(0))?;
         if human {
-            return Err(invalid(format!("@{} is a person and cannot be assigned tickets. Tell the person through your main agent.", name.trim_start_matches('@'))));
+            return Err(invalid(format!("@{} is a person and cannot be assigned tickets.", name.trim_start_matches('@'))));
         }
         Ok(user)
     }
@@ -883,7 +889,7 @@ impl Ctx<'_> {
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,
-                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
+                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted."),
             )?;
         }
         Ok(())
@@ -1037,7 +1043,7 @@ impl Ctx<'_> {
         }
         if !failures.human.is_empty() {
             map.insert("undeliverable_mentions".into(), json!(failures.human));
-            map.insert("delivery_hint".into(), json!("People have no inbox. Tell the person through your main agent."));
+            map.insert("delivery_hint".into(), json!("People have no inbox."));
         }
         Ok(result)
     }

@@ -19,7 +19,7 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     if let Some(author) = args.opt("author") {
         filter.and("d.author_id = ?", ctx.user_id(author)?);
     }
-    let ticket_scope = ["board", "ticket", "column", "assignee", "reviewer", "tags", "finished"].iter().any(|name| args.0.contains_key(*name));
+    let ticket_scope = ["board", "ticket", "column", "assignee", "reviewer", "tags", "finished", "pr"].iter().any(|name| args.0.contains_key(*name));
     let channel = args.opt("channel").map(|name| ctx.container("channels", name)).transpose()?;
     if let Some(channel) = channel {
         if !ticket_scope { filter.raw("d.kind = 'message'"); }
@@ -43,6 +43,9 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     }
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("(d.kind = 'message' OR EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?))", tag.to_owned());
+    }
+    if let Some(pr) = args.opt("pr") {
+        filter.and("(d.kind = 'message' OR EXISTS (SELECT 1 FROM ticket_prs p WHERE p.ticket_id = t.id AND p.url = ?))", pr.to_owned());
     }
     filter.range(args, "d.item_id", "d.created_at");
     let full = args.flag("full");
@@ -111,6 +114,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if kind == "ticket" {
         ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
         ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [id])?;
+        ctx.tx.execute("DELETE FROM ticket_prs WHERE ticket_id = ?1", [id])?;
     }
     ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
 
@@ -162,11 +166,11 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
         )?;
         tx.execute(
             "UPDATE ticket_events SET data = '{\"added\":[],\"removed\":[]}'
-             WHERE ticket_id = ?1 AND type = 'tagged' AND created_at <= ?2",
+             WHERE ticket_id = ?1 AND type IN ('tagged', 'prs_changed') AND created_at <= ?2",
             params![id, until],
         )?;
         tx.execute(
-            "UPDATE ticket_events SET data = '{\"branch\":null,\"pr\":null}'
+            "UPDATE ticket_events SET data = '{\"branch\":null}'
              WHERE ticket_id = ?1 AND type = 'work_set' AND created_at <= ?2",
             params![id, until],
         )?;
@@ -200,7 +204,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
         let Some(fields) = result.as_object_mut() else { return false };
         for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])),
             ("undeliverable_mentions", json!([])), ("tags", json!([])),
-            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null)] {
+            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null), ("prs", json!([]))] {
             if let Some(value) = fields.get_mut(name) {
                 *value = erased;
             }

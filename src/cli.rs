@@ -31,6 +31,9 @@ pub fn main() -> i32 {
             if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
                 error = error.with("try", "lalia ticket view <id>");
             }
+            if text.contains("unexpected argument '--pr'") && text.contains("Usage: lalia ticket work set ") {
+                error = error.with("try", "lalia ticket pr <id> --add <address>");
+            }
             // The previous version sends agents to this command when their session ends.
             if text.contains("unrecognized subcommand 'login'") {
                 error = Error::new("AUTH_REQUIRED", format!("There is no `auth login`. Give your username:passcode to each command with --as. {}", crate::error::MIGRATE));
@@ -95,7 +98,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
     let mut notes = Vec::new();
     if c.agent_only() {
-        notes.push("For agents. People read Lalia and work through their main agent.".to_owned());
+        notes.push("For agent accounts.".to_owned());
     }
     if c.path == "auth migrate" {
         notes.push("Give only your old username with --as, and your old passcode with --passcode-stdin.".to_owned());
