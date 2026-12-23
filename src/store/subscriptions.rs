@@ -103,12 +103,24 @@ pub(super) fn queue(ctx: &Ctx, ticket: i64, kind: &str, event: i64) -> Res<()> {
     Ok(())
 }
 
-/// Claim changes in the same transaction that delivers the notification.
-pub(super) fn take(ctx: &Ctx, ticket: i64, user: i64) -> Res<Option<Value>> {
+pub(super) fn pending(ctx: &Ctx, ticket: i64, user: i64) -> Res<Option<Value>> {
     ctx.tx.query_row(
-        "DELETE FROM subscription_batches WHERE ticket_id = ?1 AND author_id = ?2 AND user_id = ?3 RETURNING event_ids",
+        "SELECT event_ids FROM subscription_batches WHERE ticket_id = ?1 AND author_id = ?2 AND user_id = ?3",
         params![ticket, ctx.me.id, user], |r| r.get::<_, String>(0),
     ).optional()?.map(|ids| serde_json::from_str(&ids).map_err(internal)).transpose()
+}
+
+pub(super) fn clear(ctx: &Ctx, ticket: i64, user: i64) -> Res<()> {
+    ctx.tx.execute("DELETE FROM subscription_batches WHERE ticket_id = ?1 AND author_id = ?2 AND user_id = ?3",
+        params![ticket, ctx.me.id, user])?;
+    Ok(())
+}
+
+pub(super) fn retry(ctx: &Ctx, ticket: i64, user: i64, seconds: i64) -> Res<()> {
+    let next = stamp(ctx.time + TimeDelta::seconds(seconds));
+    ctx.tx.execute("UPDATE subscription_batches SET due_at = ?1 WHERE ticket_id = ?2 AND author_id = ?3 AND user_id = ?4",
+        params![next, ticket, ctx.me.id, user])?;
+    Ok(())
 }
 
 impl Store {
@@ -136,7 +148,7 @@ impl Store {
                 ctx.deliver(json!({}), source, &content, vec![(user, "subscription")], MentionFailures::default())?;
                 events.extend(ctx.events);
             } else {
-                take(&ctx, ticket, user)?;
+                clear(&ctx, ticket, user)?;
             }
         }
         tx.commit()?;

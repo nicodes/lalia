@@ -911,7 +911,7 @@ impl Ctx<'_> {
             };
             let ticket = if source["kind"] == "ticket" { source["id"].as_i64() } else { source["ticket_id"].as_i64() };
             let changes = match ticket {
-                Some(ticket) => subscriptions::take(self, ticket, user)?,
+                Some(ticket) => subscriptions::pending(self, ticket, user)?.map(|changes| (ticket, changes)),
                 None => None,
             };
             if changes.is_some() && !reasons.contains(&"subscription") {
@@ -924,14 +924,21 @@ impl Ctx<'_> {
                 self.break_loop(user, &name)?;
             } else if reasons.contains(&"subscription") {
                 match self.break_loop(user, &name) {
-                    Err(error) if error.code == "RATE_LIMITED" => reasons.retain(|reason| *reason != "subscription"),
+                    Err(error) if error.code == "RATE_LIMITED" => {
+                        reasons.retain(|reason| *reason != "subscription");
+                        if let Some((ticket, _)) = &changes {
+                            let seconds = error.extra["retry_after_seconds"].as_i64().unwrap_or(60);
+                            subscriptions::retry(self, *ticket, user, seconds)?;
+                        }
+                    }
                     outcome => outcome?,
                 }
             }
             if reasons.is_empty() {
                 continue;
             }
-            if let Some(changes) = changes.filter(|_| reasons.contains(&"subscription")) {
+            if let Some((ticket, changes)) = changes.filter(|_| reasons.contains(&"subscription")) {
+                subscriptions::clear(self, ticket, user)?;
                 notice_source["change_ids"] = changes;
             }
             self.tx.execute(

@@ -471,6 +471,21 @@ fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
 }
 
 #[test]
+fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
+    let w = World::new("subscription-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    hermes.ok("channel.subscribe", json!({ "channel": "general" }));
+    atlas.send("First update");
+    atlas.send("Second update");
+    assert_eq!(w.count("messages"), 2, "passive subscription does not block a normal post");
+    assert_eq!(hermes.inbox().len(), 1);
+    let err = atlas.err("message.send", json!({ "channel": "general", "body": "@hermes Explicit mention" }));
+    assert_eq!(err.code, "RATE_LIMITED");
+    assert_eq!(w.count("messages"), 2);
+}
+
+#[test]
 fn a_ticket_comment_carries_all_pending_changes_once_even_after_reopen() {
     let w = World::new("subscription-batches");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
