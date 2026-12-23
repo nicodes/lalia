@@ -161,6 +161,7 @@ fn overdue_subscription_batches_deliver_after_daemon_restart() {
 #[test]
 fn subscription_limit_gives_a_working_catch_up_command_for_messages_and_comments() {
     let w = World::new("subscription-overflow");
+    w.ok(&["init", "owner"]);
     w.team(&["atlas-1", "hermes-1", "iris-1"]);
     w.ok(&["--as", "hermes-1", "channel", "subscribe", "lobby"]);
     w.ok(&["--as", "iris-1", "board", "create", "Tasks"]);
@@ -170,7 +171,7 @@ fn subscription_limit_gives_a_working_catch_up_command_for_messages_and_comments
         w.send("atlas-1", &format!("Message {index}"));
         w.ok(&["--as", "iris-1", "ticket", "comment", "1", &format!("Comment {index}")]);
     }
-    for (author, label) in [("atlas-1", "Message"), ("iris-1", "Comment")] {
+    for (author, label, kind) in [("atlas-1", "Message", "message"), ("iris-1", "Comment", "comment")] {
         let list = w.ok(&["--as", "hermes-1", "inbox", "list", "--type", "subscription", "--author", author, "--limit", "100", "--full"]);
         let notices = list["data"].as_array().unwrap();
         assert_eq!(notices.len(), 21);
@@ -184,6 +185,20 @@ fn subscription_limit_gives_a_working_catch_up_command_for_messages_and_comments
         assert_eq!(items.len(), 5);
         assert_eq!(items[0]["body"], format!("{label} 21"));
         assert_eq!(items[4]["body"], format!("{label} 25"));
+        let source_id = notices[0]["source"]["id"].to_string();
+        w.ok(&["--as", "owner", "admin", "redact", kind, &source_id]);
+        if kind == "message" {
+            w.send(author, "Message 26");
+        } else {
+            w.ok(&["--as", author, "ticket", "comment", "1", "Comment 26"]);
+        }
+        let current = w.ok(&["--as", "hermes-1", "inbox", "list", "--type", "subscription", "--author", author, "--limit", "100", "--full"]);
+        assert_eq!(current["data"].as_array().unwrap().len(), 21);
+        assert_eq!(current["data"][0]["content"], content);
+        assert_eq!(current["data"][0]["source_state"], "redacted");
+        let caught_up = w.ok(&arguments);
+        assert_eq!(caught_up["data"][0]["body"], "[redacted by an administrator]");
+        assert_eq!(caught_up["data"][5]["body"], format!("{label} 26"));
     }
 }
 

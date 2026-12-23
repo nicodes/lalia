@@ -107,9 +107,11 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
 
+    // A subscription catch-up notice contains a list command and no copied text.
     let copies: Vec<i64> = ctx
         .tx
-        .prepare("UPDATE notifications SET content = ?1 WHERE source_kind = ?2 AND source_id = ?3 RETURNING id")?
+        .prepare("UPDATE notifications SET content = ?1 WHERE source_kind = ?2 AND source_id = ?3
+                  AND json_extract(source, '$.subscription_overflow') IS NULL RETURNING id")?
         .query_map(params![ERASED, kind, id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for copy in &copies {
@@ -178,7 +180,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
         _ => op.split('.').next().unwrap_or_default(),
     };
     if holds == "inbox" {
-        if result["source"]["kind"] != kind || result["source"]["id"] != id {
+        if result["source"]["kind"] != kind || result["source"]["id"] != id || result["source"]["subscription_overflow"] == true {
             return false;
         }
         result["content"] = ERASED.into();
