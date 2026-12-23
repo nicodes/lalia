@@ -5,7 +5,7 @@ import { toMessage } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
-import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Fyi, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
 import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
@@ -204,6 +204,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
           </Show>
           <Show when={!m().deleted_at || m().redacted_at} fallback={<p class="gone">This message was deleted.</p>}>
             <Markdown text={m().body || (m().redacted_at ? "[redacted by an administrator]" : "")} />
+            <Show when={m().fyi}><Fyi /></Show>
             <Files files={m().files} />
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
             <Reactions reactions={m().reactions} />

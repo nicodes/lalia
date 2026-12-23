@@ -9,7 +9,7 @@ import { Reactions } from "./reactions";
 import { live } from "./live";
 import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
-import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 export function TicketPage() {
   const params = useParams<{ id: string; comment?: string }>();
@@ -43,7 +43,7 @@ export function TicketPage() {
   const Entry = (c: Comment) => (
     <li class="message" id={`comment-${c.id}`}>
       <Avatar name={c.author} />
-      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
+      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Show when={c.fyi}><Fyi /></Show><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
       <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
     </li>
   );

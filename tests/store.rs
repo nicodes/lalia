@@ -1,5 +1,6 @@
 //! The promises the store makes, checked directly against SQLite.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -43,9 +44,13 @@ impl World {
         let store = Arc::new(Store::open(&dir.join("lalia.db")).unwrap());
         Self { store, dir }
     }
-    /// Before an upgrade, a test puts back the tables that differ. All need this for format 28.
+    /// Before an upgrade, a test puts back the tables that differ. All need this for formats 28 and 29.
     fn reopen(self) -> Self {
         let version: i64 = self.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        if version < 30 {
+            self.sql("DROP TRIGGER message_fyi_permanent; DROP TRIGGER comment_fyi_permanent;
+                ALTER TABLE messages DROP COLUMN fyi; ALTER TABLE comments DROP COLUMN fyi;");
+        }
         if version < 29 {
             self.sql("DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction;");
         }
@@ -1373,7 +1378,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 29);
+    assert_eq!(version, 30);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2637,7 +2642,7 @@ fn upgrading_from_format_27_adds_direct_messages() {
     w.sql("DROP TABLE direct_messages; PRAGMA user_version = 27;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 29);
+    assert_eq!(version, 30);
     let (ada, hermes) = (User(&w, ada), User(&w, hermes));
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
@@ -2721,10 +2726,53 @@ fn upgrading_from_format_28_keeps_comments_and_adds_corrections() {
     w.sql("PRAGMA user_version = 28;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 29);
+    assert_eq!(version, 30);
     let atlas = User(&w, atlas);
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 })), before);
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "After", "correction": true }));
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["corrections"][0]["body"], "After");
     assert!(w.store.db().execute("UPDATE comments SET body = 'x'", []).is_err());
+}
+
+#[test]
+fn a_text_sent_for_information_shows_it_and_old_text_only_with_proof() {
+    let w = World::new("fyi-mark");
+    let (admin, atlas, hermes) = (w.admin("ada"), w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Count the parts" }));
+    let send = |body: &str, fyi: bool| atlas.ok("message.send", json!({ "channel": "lobby", "body": body, "fyi": fyi }));
+    assert_eq!(send("@hermes done", true)["fyi"], true);
+    assert!(send("@hermes help", false).get("fyi").is_none());
+    send("Nobody hears this", true);
+    hermes.ok("message.reply", json!({ "id": 2, "body": "Yes", "fyi": true }));
+    // The note of a move or an assignment is a comment. The assignment itself has no mark in the inbox.
+    atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes", "note": "All yours", "fyi": true }));
+    assert_eq!(atlas.ok("ticket.move", json!({ "id": 1, "column": "Done", "note": "Ready", "fyi": true }))["fyi"], true);
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "Look" }));
+
+    fn marks(who: &User) -> (BTreeSet<i64>, BTreeSet<i64>) {
+        let marked = |list: &Value| list.as_array().unwrap().iter().filter(|item| item["fyi"] == true).map(|item| item["id"].as_i64().unwrap()).collect::<BTreeSet<_>>();
+        let (messages, comments) = (who.ok("message.list", json!({ "channel": "lobby" })), who.ok("ticket.comments", json!({ "id": 1 })));
+        for (op, list) in [("message.view", &messages), ("comment.view", &comments)] {
+            assert!(list["data"].as_array().unwrap().iter().all(|item| who.ok(op, json!({ "id": item["id"] })).get("fyi") == item.get("fyi")));
+        }
+        assert_eq!(marked(&who.ok("ticket.view", json!({ "id": 1 }))["comments"]), marked(&comments["data"]));
+        (marked(&messages["data"]), marked(&comments["data"]))
+    }
+    assert_eq!(marks(&hermes), ([1, 3, 4].into(), [1, 2].into()));
+    for change in ["UPDATE messages SET fyi = 0 WHERE id = 1", "UPDATE messages SET fyi = 1 WHERE id = 2", "UPDATE comments SET fyi = 0 WHERE id = 1"] {
+        assert!(w.store.db().execute(change, []).is_err(), "{change}");
+    }
+    admin.ok("admin.redact", json!({ "kind": "message", "id": 1 }));
+    assert_eq!(marks(&hermes).0, [1, 3, 4].into(), "a redaction erases the text, not how it was sent");
+
+    // Before format 30 only the notifications had it. Message 3 notified nobody, and comment 1 gave the ticket to its agent.
+    let hermes = hermes.1;
+    w.sql("PRAGMA user_version = 29;");
+    let w = w.reopen();
+    let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 30);
+    assert_eq!(marks(&User(&w, hermes)), ([1, 4].into(), [2].into()));
+    assert!(w.store.db().execute("UPDATE messages SET fyi = 1 WHERE id = 3", []).is_err());
 }

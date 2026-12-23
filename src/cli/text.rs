@@ -121,7 +121,7 @@ fn batch(out: &mut String, answer: &Value) {
 fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
     match kind {
         "message" => {
-            head(out, &[format!("message {} in #{}", item["id"], word(&item["channel"])), word(&item["author"]), time(&item["created_at"])]);
+            head(out, &[format!("message {} in #{}", item["id"], word(&item["channel"])), word(&item["author"]), time(&item["created_at"]), fyi(item)]);
             let quote = &item["reply_to"];
             if quote.is_object() {
                 let _ = writeln!(out, "reply to message {} of {}:", quote["id"], word(&quote["author"]));
@@ -131,7 +131,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
             foreign(out, &item["body"]);
         }
         "comment" => {
-            head(out, &[format!("comment {} on ticket {}", item["id"], item["ticket_id"]), word(&item["author"]), time(&item["created_at"]), if item["correction"] == true { "correction".into() } else { String::new() }]);
+            head(out, &[format!("comment {} on ticket {}", item["id"], item["ticket_id"]), word(&item["author"]), time(&item["created_at"]), if item["correction"] == true { "correction".into() } else { String::new() }, fyi(item)]);
             foreign(out, &item["body"]);
         }
         "direct_message" => {
@@ -157,9 +157,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
             if item["source_state"] != "available" {
                 parts.push(word(&item["source_state"]));
             }
-            if item["fyi"] == true {
-                parts.push("for information".into());
-            }
+            parts.push(fyi(item));
             if item["read_at"].is_string() {
                 parts.push("read".into());
             }
@@ -289,6 +287,11 @@ fn activity(item: &Value) -> String {
 /// What a channel, a board or a column is for. One item alone shows the whole text later.
 fn about_it(item: &Value, field: &str, alone: bool) -> String {
     match item[field].as_str().filter(|text| !alone && !text.is_empty()) { Some(text) => quoted(&short(text, 100)), None => String::new() }
+}
+
+/// The sign of a text that was sent with `--fyi`.
+fn fyi(item: &Value) -> String {
+    if item["fyi"] == true { "for information".into() } else { String::new() }
 }
 
 fn mark(item: &Value, field: &str, name: &str) -> String {
