@@ -41,8 +41,12 @@ pub(super) struct Reading {
 pub(crate) struct Observation {
     reading: Reading,
     while_listening: Option<Reading>,
+    /// Only a listener that connected after this time counts for `while_listening`.
+    listener_after: Option<DateTime<Utc>>,
     /// Idle OpenCode sessions can outlive the client that was using them.
     pub inactive_after: Option<DateTime<Utc>>,
+    commands: usize,
+    agents: usize,
 }
 
 impl Observation {
@@ -50,7 +54,10 @@ impl Observation {
         Self {
             reading: Reading { state, since: at, waiting_for: None, is_guess: false },
             while_listening: None,
+            listener_after: None,
             inactive_after: None,
+            commands: 0,
+            agents: 0,
         }
     }
 
@@ -63,27 +70,73 @@ impl Observation {
         if commands == 0 && agents == 0 {
             return Self::new(State::Idle, at);
         }
-        let count = |n, one, many| (n != 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
         let mut observation = Self::new(State::Waiting, at);
-        observation.reading.waiting_for = Some([
-            count(commands, "background command", "background commands"),
-            count(agents, "subagent", "subagents"),
-        ].into_iter().flatten().collect::<Vec<_>>().join(", "));
+        (observation.commands, observation.agents) = (commands, agents);
+        observation.reading.waiting_for = Some(observation.waiting_for(None));
         observation
     }
 
-    pub fn closed_child(at: DateTime<Utc>, commands: usize, agents: usize) -> Self {
+    fn waiting_for(&self, names: Option<&str>) -> String {
+        let count = |n, one, many| (n != 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+        let agents = count(self.agents, "subagent", "subagents")
+            .map(|text| names.map_or_else(|| text.clone(), |names| format!("{text} ({names})")));
+        [count(self.commands, "background command", "background commands"), agents]
+            .into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
+    /// The turn is open since `at`, but this is what the agent does. If it depends on a
+    /// listener, the agent works until that listener connects.
+    pub fn blocks(self, at: DateTime<Utc>, listener_after: Option<DateTime<Utc>>) -> Self {
+        if listener_after.is_none() {
+            return self;
+        }
         Self {
-            while_listening: Some(Self::resting(at, commands, agents).reading),
+            while_listening: Some(self.reading),
+            listener_after,
+            commands: self.commands,
+            agents: self.agents,
+            ..Self::new(State::Working, at)
+        }
+    }
+
+    pub fn works(&self, listening_since: Option<DateTime<Utc>>) -> bool {
+        matches!(self.resolve(Utc::now(), listening_since).state, State::Working | State::Waiting)
+    }
+
+    /// Name the subagents only when an account is known for each of them.
+    pub fn name_agents(&mut self, names: &[String]) {
+        if self.agents == 0 || names.len() != self.agents {
+            return;
+        }
+        let text = self.waiting_for(Some(&names.join(", ")));
+        for reading in [Some(&mut self.reading), self.while_listening.as_mut()].into_iter().flatten() {
+            if reading.state == State::Waiting {
+                reading.waiting_for = Some(text.clone());
+            }
+        }
+    }
+
+    pub fn closed_child(at: DateTime<Utc>, commands: usize, agents: usize) -> Self {
+        let resting = Self::resting(at, commands, agents);
+        Self {
+            while_listening: Some(resting.reading),
+            commands,
+            agents,
             ..Self::new(State::Offline, at)
         }
     }
 
-    fn resolve(&self, now: DateTime<Utc>, listening: bool) -> Reading {
-        if listening && let Some(reading) = &self.while_listening {
-            return reading.clone();
+    fn resolve(&self, now: DateTime<Utc>, listening_since: Option<DateTime<Utc>>) -> Reading {
+        if let Some(since) = listening_since && let Some(reading) = &self.while_listening
+            && self.listener_after.is_none_or(|after| since > after)
+        {
+            let mut reading = reading.clone();
+            if self.listener_after.is_some() {
+                reading.since = reading.since.max(since);
+            }
+            return reading;
         }
-        if !listening && let Some(deadline) = self.inactive_after && now >= deadline {
+        if listening_since.is_none() && let Some(deadline) = self.inactive_after && now >= deadline {
             return Self::new(State::Offline, deadline).guess().reading;
         }
         self.reading.clone()
@@ -101,6 +154,18 @@ impl Store {
         self.announce(&mut live);
     }
 
+    /// The accounts that listen for notifications, and since when.
+    pub(crate) fn listening(&self) -> HashMap<i64, DateTime<Utc>> {
+        let mut result = HashMap::new();
+        for session in self.live().sessions.values() {
+            if let Some(since) = session.listening_since() {
+                let latest = result.entry(session.user).or_insert(since);
+                *latest = since.max(*latest);
+            }
+        }
+        result
+    }
+
     pub(super) fn reading(&self, user: i64) -> Option<Reading> {
         self.live().announced.get(&user).cloned()
     }
@@ -113,9 +178,9 @@ impl Store {
         let now = Utc::now();
         let mut signals = HashMap::new();
         for session in live.sessions.values() {
-            let (connected, listening, command): &mut (bool, bool, Option<_>) = signals.entry(session.user).or_default();
+            let (connected, listening, command): &mut (bool, Option<_>, Option<_>) = signals.entry(session.user).or_default();
             *connected |= session.connections > 0;
-            *listening |= session.listeners > 0;
+            *listening = (*listening).max(session.listening_since());
             if !session.web {
                 *command = (*command).max(session.command);
             }
