@@ -92,6 +92,47 @@ impl Drop for World {
     }
 }
 
+#[test]
+fn local_links_open_exact_items_and_survive_a_channel_rename() {
+    let world = World::new("item-links");
+    world.team(&["atlas-1"]);
+    let cli = |args: &[&str]| world.ok(&[&["--as", "atlas-1"], args].concat());
+    let origin = world.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    world.send("atlas-1", "Older");
+    let body = "Full body. ".repeat(60);
+    let message = world.send("atlas-1", &body);
+    assert_eq!(message["url"], format!("{origin}/c/general/2"));
+    let original = message["url"].as_str().unwrap();
+    cli(&["channel", "update", "general", "--name", "work"]);
+    let reply = cli(&["message", "reply", original, "Newer"]);
+    assert_eq!(reply["url"], format!("{origin}/c/work/3"));
+    let opened = cli(&["open", &original.replace("127.0.0.1", "localhost")]);
+    assert_eq!(opened["url"], format!("{origin}/c/work/2"));
+    assert_eq!(opened["item"]["body"], body);
+    assert_eq!(opened["before"]["body"], "Older");
+    assert_eq!(opened["after"]["body"], "Newer");
+    assert!(cli(&["message", "list", "work"])["data"][0].get("url").is_none());
+
+    cli(&["board", "create", "Tasks"]);
+    let ticket = cli(&["ticket", "create", "Tasks", "--title", "First", "--description", &body]);
+    assert_eq!(ticket["url"], format!("{origin}/t/1"));
+    assert_eq!(cli(&["open", "/t/1"])["item"]["description"], body);
+    let comment = cli(&["ticket", "comment", "/t/1", "A comment"]);
+    assert_eq!(comment["url"], format!("{origin}/t/1/1"));
+    cli(&["ticket", "comment", "/t/1", "A later comment"]);
+    let opened = cli(&["open", "/t/999/1"]);
+    assert_eq!(opened["url"], comment["url"]);
+    assert_eq!(opened["after"]["body"], "A later comment");
+    assert_eq!(cli(&["comment", "view", "/t/999/1", "--fields", "url"])["url"], comment["url"]);
+
+    let wrong_port = if origin.ends_with(":1") { "2" } else { "1" };
+    for url in [format!("http://127.0.0.1:{wrong_port}/c/work/2"), "https://example.com/c/work/2".into(), "/t/1/1".into()] {
+        let refused = world.run(&["--as", "atlas-1", "message", "reply", &url, "Nothing posted"]);
+        assert_eq!(refused.err["error"]["code"], "INVALID_INPUT");
+    }
+    assert_eq!(cli(&["message", "list", "work"])["data"].as_array().unwrap().len(), 3);
+}
+
 struct Listener {
     child: Child,
     lines: Receiver<Value>,

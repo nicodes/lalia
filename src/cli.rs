@@ -14,6 +14,8 @@ use crate::error::{Error, Res, internal, invalid};
 use crate::files::{self, Home};
 use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
 
+mod links;
+
 const WAIT_BYTES: usize = 8 * 1024;
 
 pub fn main() -> i32 {
@@ -165,14 +167,33 @@ fn run(root: &ArgMatches) -> Res<()> {
     Client::configured_url()?;
     let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")), pretty, timeout: Duration::from_secs(limit) };
     call.check_fields()?;
-    let input = call.input()?;
+    let mut input = call.input()?;
     if command.effect == Effect::Local {
         return call.local(registry::validate(command, input)?.args);
+    }
+    let mut link_origins = Vec::new();
+    for param in &command.params {
+        if param.kind != Kind::Id {
+            continue;
+        }
+        let Some(kind) = links::argument_kind(command.path, param.name, &input) else { continue };
+        let Some(text) = input[param.name].as_str().filter(|text| text.contains('/')) else { continue };
+        let link = links::Link::parse(text)?;
+        if link.kind != kind {
+            return Err(invalid(format!("`{}` needs a {kind} ID or link.", param.name)));
+        }
+        link_origins.extend(link.origin.map(str::to_owned));
+        input[param.name] = link.id.into();
     }
     // Checked here too, so a mistake costs nothing and never starts a daemon.
     registry::validate(command, input.clone())?;
     let client = call.client()?;
     let identity = Identity::resolve(&client.home, call.profile)?;
+    let daemon = client.start()?;
+    let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
+    for other in &link_origins {
+        links::check_origin(other, origin)?;
+    }
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input.get("opencode_session").is_none()
         && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
@@ -193,7 +214,7 @@ fn run(root: &ArgMatches) -> Res<()> {
         input.as_object_mut().expect("validated arguments are an object").remove("full");
     }
     let op = command.op();
-    let request = |args: &Value| client.call(&op, Some(&identity.token), args);
+    let request = |args: &Value| client.call_at(origin, &op, Some(&identity.token), args);
     let mut result = if command.path == "ticket comments" && input["order"].is_null() {
         let mut descending = input.clone();
         descending["order"] = "desc".into();
@@ -210,6 +231,10 @@ fn run(root: &ArgMatches) -> Res<()> {
         result["warning"] = format!("The session ended, but the local copy could not be removed: {}", error.message).into();
     }
     call.preview_text(&mut result, full);
+    let kind = command.returns.split(" & ").next().unwrap_or_default();
+    if result["dry_run"] != true {
+        links::add_url(&mut result, kind, origin);
+    }
     call.print(&mut result)
 }
 
@@ -440,6 +465,16 @@ impl Call<'_> {
             }
             "stop" => self.stop()?,
             "ui" => self.ui(args.flag("no_open"))?,
+            "open" => {
+                let link = links::Link::parse(args.str("link"))?;
+                let client = self.client()?;
+                let identity = Identity::resolve(&client.home, self.profile)?;
+                let daemon = client.start()?;
+                let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
+                link.check_origin(origin)?;
+                links::open(&link, origin, |op, args| client.call_at(origin, op, Some(&identity.token), args))
+                    .map_err(|e| identity.explain(e))?
+            }
             "init" => self.init(args.str("username"))?,
             "recover-admin" => {
                 let client = self.client()?;
