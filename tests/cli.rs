@@ -158,7 +158,7 @@ fn tokens_are_reported_from_the_command_line() {
     assert_eq!(call(&["report", "1", "--input", "-30", "--output=-1"]).out["tokens"]["total"], -31);
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["tokens"]["sum"]["total"], 5);
     assert_eq!(call(&["list", "--ticket", "1", "--fields", "id"]).out["data"], json!([{ "id": 2 }, { "id": 1 }]));
-    assert_eq!(call(&["unreported", "Tasks"]).out["data"], json!([{ "username": "atlas-1", "model": null, "state": "unavailable", "tokens": null }]));
+    assert_eq!(call(&["unreported", "Tasks"]).out["data"], json!([{ "username": "atlas-1", "model": "unknown", "state": "unavailable", "tokens": null }]));
 }
 
 #[test]
