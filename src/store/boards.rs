@@ -590,6 +590,9 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
         return Ok(ticket.json);
     }
     ticket.require_active_board()?;
+    if archived {
+        subscriptions::flush_before_archive(ctx, ticket.id, &ticket.source())?;
+    }
     // Active and archived tickets each have their own contiguous positions.
     let end: i64 = ctx.tx.query_row(
         "SELECT count(*) FROM tickets WHERE column_id = ?1 AND (archived_at IS NOT NULL) = ?2",

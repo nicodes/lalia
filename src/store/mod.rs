@@ -825,14 +825,15 @@ impl Ctx<'_> {
     }
 
     /// Stop two agents answering each other for ever.
-    fn break_loop(&self, user: i64, name: &str) -> Res<()> {
+    fn break_loop(&self, user: i64, name: &str, subscription: bool) -> Res<()> {
         for (count, minutes) in self.store.limits.pair {
             self.window(
                 "SELECT created_at FROM notifications
                  WHERE user_id = ?1 AND from_id = ?2 AND (source_kind IN ('message', 'comment')
                     OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value IN ('here', 'subscription')))
+                   AND (?4 OR reasons <> '[\"subscription\"]')
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
-                &[&user, &self.me.id, &(count - 1)],
+                &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,
                 || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
             )?;
@@ -921,9 +922,9 @@ impl Ctx<'_> {
             let protected_direct = direct && (source["kind"] != "ticket" || reasons.contains(&"here"));
             let mut notice_source = source.clone();
             if protected_direct {
-                self.break_loop(user, &name)?;
-            } else if reasons.contains(&"subscription") {
-                match self.break_loop(user, &name) {
+                self.break_loop(user, &name, false)?;
+            } else if !direct {
+                match self.break_loop(user, &name, true) {
                     Err(error) if error.code == "RATE_LIMITED" => {
                         reasons.retain(|reason| *reason != "subscription");
                         if let Some((ticket, _)) = &changes {

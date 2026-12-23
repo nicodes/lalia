@@ -480,9 +480,11 @@ fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
     atlas.send("Second update");
     assert_eq!(w.count("messages"), 2, "passive subscription does not block a normal post");
     assert_eq!(hermes.inbox().len(), 1);
-    let err = atlas.err("message.send", json!({ "channel": "general", "body": "@hermes Explicit mention" }));
+    atlas.send("@hermes Explicit mention");
+    assert_eq!(hermes.inbox()[1]["reasons"], json!(["mention", "subscription"]));
+    let err = atlas.err("message.send", json!({ "channel": "general", "body": "@hermes Another mention" }));
     assert_eq!(err.code, "RATE_LIMITED");
-    assert_eq!(w.count("messages"), 2);
+    assert_eq!(w.count("messages"), 3);
 }
 
 #[test]
@@ -511,6 +513,25 @@ fn a_ticket_comment_carries_all_pending_changes_once_even_after_reopen() {
     let inbox = hermes.inbox();
     assert_eq!(inbox.len(), 2);
     assert_eq!(hermes.ok("inbox.view", json!({ "id": inbox[1]["id"] }))["changes"][0]["type"], "archived");
+    let page = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc" }));
+    let next = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc", "cursor": page["next_cursor"], "full": true }));
+    assert_eq!(next["data"][0]["changes"][0]["type"], "archived");
+}
+
+#[test]
+fn archiving_flushes_another_authors_pending_ticket_change() {
+    let w = World::new("subscription-archive");
+    let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
+    iris.ok("ticket.archive", json!({ "id": 1 }));
+    let inbox = hermes.ok("inbox.list", json!({ "order": "asc", "full": true }));
+    assert_eq!(inbox["data"][0]["from"], "atlas");
+    assert_eq!(inbox["data"][0]["changes"][0]["type"], "moved");
+    assert_eq!(inbox["data"][1]["from"], "iris");
+    assert_eq!(inbox["data"][1]["changes"][0]["type"], "archived");
 }
 
 #[test]

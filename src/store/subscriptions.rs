@@ -123,6 +123,25 @@ pub(super) fn retry(ctx: &Ctx, ticket: i64, user: i64, seconds: i64) -> Res<()> 
     Ok(())
 }
 
+pub(super) fn flush_before_archive(ctx: &mut Ctx, ticket: i64, source: &Value) -> Res<()> {
+    let pending: Vec<(i64, i64)> = ctx.tx.prepare_cached(
+        "SELECT author_id, user_id FROM subscription_batches WHERE ticket_id = ?1 AND author_id <> ?2",
+    )?.query_map(params![ticket, ctx.me.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    for (author, user) in pending {
+        let events = deliver_batch(ctx.store, ctx.tx, ctx.time, author, user, source.clone())?;
+        ctx.events.extend(events);
+    }
+    Ok(())
+}
+
+fn deliver_batch(store: &Store, tx: &Transaction, time: DateTime<Utc>, author: i64, user: i64, source: Value) -> Res<Vec<Event>> {
+    let me = Actor { id: author, name: String::new(), human: false, admin: false, session: 0 };
+    let mut ctx = Ctx { tx, store, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: "" };
+    let content = format!("Ticket #{} changed.", source["id"]);
+    ctx.deliver(json!({}), source, &content, vec![(user, "subscription")], MentionFailures::default())?;
+    Ok(ctx.events)
+}
+
 impl Store {
     pub(crate) fn flush_subscriptions(&self, time: DateTime<Utc>) -> Res<()> {
         let mut db = self.db();
@@ -131,25 +150,16 @@ impl Store {
             return Ok(());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let due: Vec<(i64, i64, i64, String, bool)> = tx.prepare_cached(
-            "SELECT p.ticket_id, p.author_id, p.user_id, b.name,
-                    t.archived_at IS NULL AND b.archived_at IS NULL
+        let due: Vec<(i64, i64, i64, String)> = tx.prepare_cached(
+            "SELECT p.ticket_id, p.author_id, p.user_id, b.name
              FROM subscription_batches p JOIN tickets t ON t.id = p.ticket_id JOIN boards b ON b.id = t.board_id
              WHERE p.due_at <= ?1 ORDER BY p.due_at LIMIT 100",
-        )?.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        )?.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let mut events = Vec::new();
-        for (ticket, author, user, board, active) in due {
-            let me = Actor { id: author, name: String::new(), human: false, admin: false, session: 0 };
-            let mut ctx = Ctx { tx: &tx, store: self, me, now: now.clone(), time, events: Vec::new(), scrub: false, command: "" };
-            if active {
-                let source = json!({ "kind": "ticket", "id": ticket, "board": board });
-                let content = format!("Ticket #{ticket} changed.");
-                ctx.deliver(json!({}), source, &content, vec![(user, "subscription")], MentionFailures::default())?;
-                events.extend(ctx.events);
-            } else {
-                clear(&ctx, ticket, user)?;
-            }
+        for (ticket, author, user, board) in due {
+            let source = json!({ "kind": "ticket", "id": ticket, "board": board });
+            events.extend(deliver_batch(self, &tx, time, author, user, source)?);
         }
         tx.commit()?;
         for event in events {
