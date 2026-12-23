@@ -12,6 +12,7 @@ mod inbox;
 mod messages;
 mod subscriptions;
 pub(crate) mod presence;
+mod reactions;
 mod search;
 mod tags;
 mod ticket_people;
@@ -38,7 +39,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -204,6 +205,7 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.work.set" => boards::set_work,
         "ticket.work.clear" => boards::clear_work,
         "ticket.pr" => boards::change_prs,
+        "message.react" | "ticket.react" | "comment.react" => reactions::react,
         "ticket.tag" => boards::tag,
         "ticket.archive" => boards::archive_ticket,
         "ticket.restore" => boards::restore_ticket,
@@ -295,6 +297,9 @@ impl Store {
         }
         if version < 19 {
             tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
+        }
+        if version < 20 {
+            tx.execute_batch(include_str!("migrations/0020_reactions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

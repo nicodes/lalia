@@ -111,6 +111,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         return Err(not_found(format!("The {kind} {id}")));
     }
     let files_redacted = attachments::redact_post(ctx, kind, id)?;
+    reactions::erase(ctx, kind, id)?;
     if kind == "ticket" {
         ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
         ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [id])?;
@@ -204,7 +205,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
         let Some(fields) = result.as_object_mut() else { return false };
         for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])),
             ("undeliverable_mentions", json!([])), ("tags", json!([])),
-            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null), ("prs", json!([]))] {
+            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null), ("prs", json!([])), ("reactions", json!([]))] {
             if let Some(value) = fields.get_mut(name) {
                 *value = erased;
             }
