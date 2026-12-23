@@ -55,9 +55,9 @@ impl Error {
     pub fn to_json(&self) -> Value {
         let mut body = Map::new();
         body.insert("code".into(), json!(self.code));
-        body.insert("message".into(), json!(self.message));
+        body.insert("message".into(), json!(crate::transcripts::hide_agent_passcodes(&self.message)));
         body.insert("retryable".into(), json!(self.row().3));
-        body.extend(self.extra.clone());
+        body.extend(self.extra.iter().map(|(key, value)| (crate::transcripts::hide_agent_passcodes(key), redact_error_value(value))));
         json!({ "error": body })
     }
 
@@ -73,6 +73,22 @@ impl Error {
         Some(Self { code, message, extra })
     }
 }
+
+fn redact_error_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(crate::transcripts::hide_agent_passcodes(text)),
+        Value::Array(values) => Value::Array(values.iter().map(redact_error_value).collect()),
+        Value::Object(values) => Value::Object(values.iter().map(|(key, value)| {
+            (crate::transcripts::hide_agent_passcodes(key), redact_error_value(value))
+        }).collect()),
+        value => value.clone(),
+    }
+}
+
+/// For an agent from before the upgrade. It says nothing about the state of any account.
+pub const MIGRATE: &str = "If you registered before logins had to be given with each command, run \
+    `lalia auth migrate --as <username> --passcode-stdin` one time, with your old passcode as standard input. \
+    It gives you a new login and keeps your account.";
 
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::new("INVALID_INPUT", message)
