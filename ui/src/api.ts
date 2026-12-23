@@ -1,5 +1,6 @@
 /** The daemon's operations, the same ones the CLI uses. */
 import { createSignal } from "solid-js";
+import { turns } from "./turns";
 
 export type AgentState = "working" | "waiting" | "idle" | "offline";
 export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null; state: AgentState | null; state_since: string | null; waiting_for: string | null; state_is_guess: boolean; started_by: string | null; model: string | null }
@@ -74,13 +75,25 @@ export async function call<T>(op: string, args: object = {}): Promise<T> {
   throw new ApiError(error.code, error.message);
 }
 
+// The daemon sends 3 files at a time, to everybody together, and refuses more.
+const transfer = turns(2);
+
 /** The bytes of a file. A link cannot send the session, so the page has to ask for them itself. */
-export async function content(file: number): Promise<ArrayBuffer> {
-  const response = await fetch(`/api/v1/files/${file}`, { headers: { authorization: `Bearer ${token()}` } }).catch(() => undefined);
-  if (!response) throw new ApiError("CONNECTION_FAILED", "Lalia is not answering.");
-  if (!response.ok) throw new ApiError("INTERNAL", response.status === 404 ? "This file is no longer here." : `The daemon answered ${response.status}.`);
-  return response.arrayBuffer();
-}
+export const content = (file: number, options: { first?: boolean; signal?: AbortSignal } = {}) => transfer(async () => {
+  for (let refused = 0; ; refused++) {
+    let response: Response;
+    try {
+      response = await fetch(`/api/v1/files/${file}`, { headers: { authorization: `Bearer ${token()}` }, signal: options.signal });
+      if (response.ok) return await response.arrayBuffer();
+    } catch {
+      throw new ApiError("CONNECTION_FAILED", "Lalia is not answering.");
+    }
+    // Another tab or an agent has the places. They are free again soon.
+    if (response.status !== 429) throw new ApiError("INTERNAL", response.status === 404 ? "This file is no longer here." : `The daemon answered ${response.status}.`);
+    if (refused === 30) throw new ApiError("RATE_LIMITED", "Lalia is busy with other files. Try again.");
+    await new Promise((done) => setTimeout(done, Math.min(200 * 2 ** refused, 2000)));
+  }
+}, options);
 
 /** Every page of a list that is known to stay small. */
 export async function all<T>(op: string, args: object = {}): Promise<T[]> {
