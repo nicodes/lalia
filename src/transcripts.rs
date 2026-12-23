@@ -67,11 +67,41 @@ pub(crate) struct Outline<'a> {
     pub hidden: Option<Repeats>,
 }
 
+/// What is known about calls and their results, by tool ID.
+#[derive(Default)]
+struct Pairs {
+    /// The call sends or repeats feedback, or the result says that it was sent.
+    hidden: HashSet<String>,
+    /// The result repeats feedback.
+    repeats: HashSet<String>,
+    /// Another agent wrote the result.
+    others: HashSet<String>,
+}
+
+impl Pairs {
+    fn hides(&self, id: &String) -> bool {
+        self.hidden.contains(id) || self.repeats.contains(id) && !self.others.contains(id)
+    }
+
+    /// Add what was found. False means that nothing is new.
+    fn extend(&mut self, found: Self) -> bool {
+        [(&mut self.hidden, found.hidden), (&mut self.repeats, found.repeats), (&mut self.others, found.others)].into_iter()
+            .fold(false, |new, (known, found)| {
+                let before = known.len();
+                known.extend(found);
+                new || known.len() > before
+            })
+    }
+}
+
 impl Outline<'_> {
     /// Hide an entry that sends or repeats feedback, or that belongs to a hidden call.
-    fn visible(&self, entry: Entry, tools: &HashSet<String>) -> Entry {
+    fn visible(&self, mut entry: Entry, tools: &Pairs) -> Entry {
+        if entry.kind == "result" && entry.tool_id.as_ref().is_some_and(|id| tools.others.contains(id)) {
+            entry.others = true;
+        }
         match &self.hidden {
-            Some(feedback) if feedback.hides(&entry) || entry.tool_id.as_ref().is_some_and(|id| tools.contains(id)) =>
+            Some(feedback) if feedback.hides(&entry) || entry.tool_id.as_ref().is_some_and(|id| tools.hides(id)) =>
                 Entry { id: entry.id, ..Entry::new(entry.at, "hidden", "This entry is hidden.".into()) },
             _ => entry,
         }
@@ -80,15 +110,22 @@ impl Outline<'_> {
     /// The tool IDs of hidden entries, from a cursor over a number of entries and some more
     /// on each side. A call and its result are hidden together, because one of them can name
     /// the subject of the other, for example in the path of a draft.
-    fn hidden_tools(&self, log: &mut dyn Log, from: &str, count: usize, more: usize) -> Res<HashSet<String>> {
-        let mut tools = HashSet::new();
+    fn hidden_tools(&self, log: &mut dyn Log, from: &str, count: usize, more: usize) -> Res<Pairs> {
+        let mut tools = Pairs::default();
         let Some(feedback) = &self.hidden else { return Ok(tools) };
         for (direction, mut left) in [(Direction::Newer, count + more), (Direction::Older, more)] {
             let mut at = from.to_owned();
             while left > 0 {
                 let walked = log.walk(Some(&at), direction, &mut |entry| {
-                    if feedback.hides(&entry) {
-                        tools.extend(entry.tool_id);
+                    if let Some(id) = entry.tool_id.clone() {
+                        if entry.kind == "call" && entry.others {
+                            tools.others.insert(id.clone());
+                        }
+                        if entry.kind != "result" && feedback.hides(&entry) || feedback.sends(&entry) {
+                            tools.hidden.insert(id);
+                        } else if feedback.hides(&entry) {
+                            tools.repeats.insert(id);
+                        }
                     }
                     left -= 1;
                     if left == 0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
@@ -102,7 +139,7 @@ impl Outline<'_> {
         Ok(tools)
     }
 
-    fn preview(&self, entry: Entry, tools: &HashSet<String>) -> Option<Value> {
+    fn preview(&self, entry: Entry, tools: &Pairs) -> Option<Value> {
         let entry = self.visible(entry, tools);
         if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) {
             return None;
@@ -154,7 +191,7 @@ fn page(log: &mut dyn Log, from: Option<&str>, direction: Direction, limit: usiz
     if limit == 0 && let Some(from) = from {
         return Ok(Page { data: vec![], older: Some(from.into()), newer: from.into() });
     }
-    let mut tools = HashSet::new();
+    let mut tools = Pairs::default();
     let mut more = PAIR_ENTRIES;
     loop {
         let mut data: Vec<Value> = Vec::new();
@@ -167,8 +204,7 @@ fn page(log: &mut dyn Log, from: Option<&str>, direction: Direction, limit: usiz
         // Only now it is known which part of the log to search for hidden calls. Hiding more
         // can make the page longer, so go on until nothing new is found.
         let found = outline.hidden_tools(log, if direction == Direction::Older { &to } else { &start }, count, more)?;
-        if !found.is_subset(&tools) {
-            tools.extend(found);
+        if tools.extend(found) {
             more *= 2;
             continue;
         }
@@ -211,7 +247,7 @@ pub(crate) fn around(log: &mut dyn Log, anchor: &Anchor, outline: &Outline<'_>) 
 pub(crate) fn entry(log: &mut dyn Log, outline: &Outline<'_>) -> Res<Value> {
     let id = outline.args.str("id");
     let entry = log.entry(id)?;
-    let tools = if entry.tool_id.is_some() { outline.hidden_tools(log, id, 1, PAIR_ENTRIES)? } else { HashSet::new() };
+    let tools = if entry.tool_id.is_some() { outline.hidden_tools(log, id, 1, PAIR_ENTRIES)? } else { Pairs::default() };
     let clean = Clean::new(outline.visible(entry, &tools));
     let entry = &clean.0;
     let start = outline.args.opt_int("offset").unwrap_or(0) as usize;
@@ -308,6 +344,48 @@ mod tests {
         let took = started.elapsed();
         println!("searched {} bytes in {took:?}", log.len());
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_guess_of_another_agent_is_not_hidden_in_the_log_of_the_author() {
+        let path = std::env::temp_dir().join(format!("lalia-guess-{}", secret()));
+        let text = "Finds zeppelin errors early";
+        let mut repeats = Repeats::default();
+        repeats.add(&Repeats::fingerprint(text));
+        let record = |role: &str, block: Value| json!({ "type": role, "timestamp": stamp(Utc::now()), "message": { "content": [block] } }).to_string() + "\n";
+        let from = |origin: Value, text: &str| json!({ "type": "user", "timestamp": stamp(Utc::now()), "origin": origin, "message": { "content": text } }).to_string() + "\n";
+        let pair = |id: &str, name: &str, command: &str, result: &str| record("assistant", json!({ "type": "tool_use", "id": id, "name": name, "input": { "command": command } }))
+            + &record("user", json!({ "type": "tool_result", "tool_use_id": id, "content": result }));
+        // Each case: the records, and which of their entries are hidden.
+        let cases = [
+            ("a message of another agent", from(json!({ "kind": "peer", "body": text }), text), &[false][..]),
+            ("a message of the main agent", from(json!({ "kind": "coordinator" }), text), &[false]),
+            ("the report of a subagent in a notice", from(json!({ "kind": "task-notification" }), &format!("<task-notification><summary>Done</summary><result>{text}</result></task-notification>")), &[false]),
+            ("the notice about a command of the author", from(json!({ "kind": "task-notification" }), &format!("<task-notification><summary>{text}</summary></task-notification>")), &[true]),
+            ("the report of a subagent", pair("a", "Agent", "look", text), &[false, false]),
+            ("a message that the author reads", pair("b", "Bash", "lalia --login-stdin inbox view 7 < login", text), &[false, false]),
+            ("a file that the author reads", pair("c", "Bash", "cat draft.md", text), &[true, true]),
+            ("a call of the author with the text", pair("d", "Bash", &format!("lalia search '{text}'"), "nothing"), &[true, true]),
+            ("sending it", pair("e", "Bash", "lalia feedback send hermes-1 --body-file draft.md", r#"{"feedback":"stored"}"#), &[true, true]),
+            ("the author says it", record("assistant", json!({ "type": "text", "text": text })), &[true]),
+        ];
+        for (case, records, hidden) in cases {
+            fs::write(&path, records).unwrap();
+            let mut log = claude_log(File::open(&path).unwrap());
+            let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link", hidden: Some(repeats.clone()) };
+            let kinds = |answer: &Value| answer["data"].as_array().unwrap().iter().map(|entry| entry["kind"] == "hidden").collect::<Vec<_>>();
+            let (all, one) = (Args::default(), Args([("limit".into(), json!(1))].into()));
+            let whole = read(log.as_mut(), &outline(&all)).unwrap();
+            assert_eq!(kinds(&whole), hidden, "{case}");
+            // The call can be outside the page, and an entry can be read alone.
+            let last = read(log.as_mut(), &outline(&one)).unwrap();
+            assert_eq!(kinds(&last), hidden[hidden.len() - 1..], "{case}");
+            let id = Args([("id".into(), last["data"][0]["id"].clone())].into());
+            let outline = Outline { args: &id, username: "atlas-1", link_id: "test-link", hidden: Some(repeats.clone()) };
+            let alone = entry(log.as_mut(), &outline).unwrap();
+            assert_eq!(alone["kind"] == "hidden", hidden[hidden.len() - 1], "{case}");
+        }
         fs::remove_file(path).unwrap();
     }
 

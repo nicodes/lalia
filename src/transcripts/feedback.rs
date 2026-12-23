@@ -111,13 +111,19 @@ impl Repeats {
         }
     }
 
-    /// Whether an entry, before any secret is replaced, sends feedback or repeats it.
+    /// Whether an entry sends feedback, or says that it was sent.
+    pub(super) fn sends(&self, entry: &Entry) -> bool {
+        entry.kind == "call" && SEND.is_match(&entry.text) || entry.kind == "result" && STORED.is_match(&entry.text)
+    }
+
+    /// Whether an entry, before any secret is replaced, sends feedback or repeats it. A text of
+    /// another agent is not compared: it can be a guess, and a hidden entry would confirm it.
     pub(super) fn hides(&self, entry: &Entry) -> bool {
-        match entry.kind {
-            "call" if SEND.is_match(&entry.text) => return true,
-            "result" if STORED.is_match(&entry.text) => return true,
-            _ if self.0.is_empty() => return false,
-            _ => {}
+        if self.sends(entry) {
+            return true;
+        }
+        if self.0.is_empty() || entry.others && entry.kind != "call" {
+            return false;
         }
         // Without a time, an entry counts as new.
         let at = entry.at.unwrap_or(DateTime::<Utc>::MAX_UTC);
