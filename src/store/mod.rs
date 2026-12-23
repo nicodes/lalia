@@ -41,7 +41,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -328,6 +328,9 @@ impl Store {
         }
         if version < 23 {
             tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
+        }
+        if version < 24 {
+            tx.execute_batch(include_str!("migrations/0024_session_authors.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

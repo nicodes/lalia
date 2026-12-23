@@ -48,14 +48,26 @@ impl Program for OpenCode {
         Server::local(&self.home).and_then(|server| server.session(session)).is_some()
     }
 
+    fn origins(&self, session: &Session) -> Vec<String> {
+        let Some(server) = Server::local(&self.home) else { return vec![] };
+        let mut found = Vec::new();
+        let mut next = Some(session.id.clone());
+        while let Some(id) = next.take().filter(|_| found.len() < 16) {
+            next = server.session(&id).and_then(|info| info["fork"]["sessionID"].as_str().filter(|id| opencode_id(id) && !found.iter().any(|known| known == id)).map(str::to_owned));
+            found.extend(next.clone());
+        }
+        found
+    }
+
     fn watch(&self) -> Box<dyn Watch> {
         Box::new(Watcher { home: self.home.clone() })
     }
 
     fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
         let server = Server::local(&self.home).ok_or_else(|| log::no_answer().message)?;
+        let started = server.registered_at - TimeDelta::seconds(5);
         match server.log(&format!("/api/session/{}", session.id)) {
-            Ok(_) => Ok(Box::new(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone() })),
+            Ok(_) => Ok(Box::new(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone(), started })),
             Err(Some(404)) => Err("OpenCode does not have this session any more.".into()),
             Err(_) => Err(log::no_answer().message),
         }

@@ -58,10 +58,6 @@ enum Linked {
     Taken,
 }
 
-fn hidden_feedback(store: &Store, reader: &Actor, link: &Link) -> Res<Option<transcripts::Repeats>> {
-    (!reader.human).then(|| feedback::repeats(&store.db(), &link.program, &link.session)).transpose()
-}
-
 pub(crate) struct Sessions {
     programs: Vec<Box<dyn Program>>,
     pending: Mutex<HashMap<i64, Pending>>,
@@ -88,6 +84,14 @@ impl Sessions {
         json!({ "id": link.id, "program": program.map_or(link.program.as_str(), |program| program.name()),
             "session": transcripts::safe_label(&session), "subagent": subagent.as_deref().map(transcripts::safe_label),
             "linked_at": link.linked_at })
+    }
+
+    fn hidden_feedback(&self, store: &Store, reader: &Actor, link: &Link) -> Res<Option<transcripts::Repeats>> {
+        if reader.human {
+            return Ok(None);
+        }
+        let origins = self.program(&link.program).map_or_else(Vec::new, |program| program.origins(&link.session));
+        feedback::repeats(&store.db(), &link.program, &link.session, &origins).map(Some)
     }
 
     /// The log of a link, or one line that says why it is not available.
@@ -170,7 +174,7 @@ impl Sessions {
         }
         let link = list(store, user, Some(link_id))?.pop().ok_or_else(changed)?;
         let mut log = self.open(&link).map_err(unavailable)?;
-        let outline = Outline { args: &args, username, link_id: &link.id, hidden: hidden_feedback(store, &actor, &link)? };
+        let outline = Outline { args: &args, username, link_id: &link.id, hidden: self.hidden_feedback(store, &actor, &link)? };
         let answer = match op {
             "session.read" => transcripts::read(log.as_mut(), &outline),
             "session.entry" => transcripts::entry(log.as_mut(), &outline),
@@ -278,7 +282,7 @@ impl Sessions {
         let selected = unique_match.or_else(|| (covering.len() == 1 && problem.is_none()).then(|| &covering[0]));
         if let Some((link, anchor)) = selected {
             let mut log = self.open(link).map_err(unavailable)?;
-            let outline = Outline { args, username: &moment.username, link_id: &link.id, hidden: hidden_feedback(store, actor, link)? };
+            let outline = Outline { args, username: &moment.username, link_id: &link.id, hidden: self.hidden_feedback(store, actor, link)? };
             let page = transcripts::around(log.as_mut(), anchor, &outline)?;
             if list(store, moment.user, Some(&link.id))?.is_empty() {
                 return Err(changed());
@@ -349,7 +353,10 @@ impl Sessions {
 /// Save a link while the login that asked for it is valid. False means that it was not
 /// saved, because the login ended or because another account has the session.
 fn save(store: &Store, user: i64, login: Option<i64>, program: &str, session: &Session, at: DateTime<Utc>) -> Res<bool> {
-    Ok(store.db().execute(
+    let db = store.db();
+    // The account ran here, also if it gets no link.
+    db.execute("INSERT OR IGNORE INTO session_authors (user_id, program, session, file) VALUES (?1, ?2, ?3, ?4)", params![user, program, session.id, session.file])?;
+    Ok(db.execute(
         "INSERT INTO session_links (user_id, link_id, program, session, file, linked_at)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
           WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1 AND suspended_at IS NULL)
@@ -466,10 +473,61 @@ mod tests {
             ("opencode", session("ses_one", None), true), ("opencode", session("ses_two", None), false), ("claude", session("ses_one", None), false),
             ("claude", session("demo/one", Some("1:2")), true), ("claude", session("demo/one", Some("1:3")), false),
         ] {
-            assert_eq!(!feedback::repeats(&store.db(), program, &session).unwrap().is_empty(), found, "{program} {session:?}");
+            assert_eq!(!feedback::repeats(&store.db(), program, &session, &[]).unwrap().is_empty(), found, "{program} {session:?}");
         }
         drop(store);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_draft_is_hidden_in_a_fork_and_in_the_log_of_a_subagent() {
+        let home = std::env::temp_dir().join(format!("lalia-drafts-{}", secret()));
+        let project = home.join(".claude/projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        let store = Store::open(&home.join("store.db")).unwrap();
+        let sessions = Sessions::new(Some(&home));
+        let text = "Hermes never runs the program before it reports that the work is done.";
+        let mut start = |name: &str, log: &str, from: Option<&str>| {
+            let registration = store.register(name, false).unwrap();
+            let user = registration.user["id"].as_i64().unwrap();
+            let record = |at: &str, copied: bool| json!({ "type": "user", "timestamp": at, "message": { "content": text },
+                "forkedFrom": from.filter(|_| copied).map(|from| json!({ "sessionId": from, "messageUuid": "one" })) });
+            let path = project.join(format!("{log}.jsonl"));
+            fs::write(&path, format!("{}\n{}\n", record("2026-01-01T00:00:00Z", true), record("2026-01-03T00:00:00Z", false))).unwrap();
+            let file = Some(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap()))
+                .map(|inode| format!("{}:{inode}", std::os::unix::fs::MetadataExt::dev(&fs::metadata(&path).unwrap())));
+            save(&store, user, None, "claude", &Session { id: format!("demo/{log}"), file }, Utc::now()).unwrap();
+            (user, registration.token)
+        };
+        let (author, _) = start("atlas", "author", None);
+        let (second, _) = start("echo", "author", None);
+        let (_, reader) = start("iris", "reader", None);
+        let (child, _) = start("maker", "child", None);
+        let (subject, _) = start("hermes", "fork", Some("author"));
+        start("nova", "second", Some("fork"));
+        store.db().execute("UPDATE users SET started_by = ?1 WHERE id IN (?2, ?3)", params![author, child, subject]).unwrap();
+        store.db().execute("INSERT INTO feedback (subject_id, author_id, body, created_at, fingerprint) VALUES (?1, ?2, '', '2026-01-02T00:00:00.000Z', ?3)",
+            params![subject, author, transcripts::Repeats::fingerprint(text)]).unwrap();
+        let hidden = |name: &str| {
+            let link = sessions.call(&store, Some(&reader), "session.view", json!({ "username": name })).unwrap()["link"]["id"].clone();
+            let page = sessions.call(&store, Some(&reader), "session.read", json!({ "username": name, "link_id": link })).unwrap();
+            page["data"].as_array().unwrap().iter().map(|entry| entry["kind"] == "hidden").collect::<Vec<_>>()
+        };
+        assert_eq!(hidden("atlas"), [true, true], "the author");
+        assert_eq!(hidden("maker"), [true, false], "a subagent of the author");
+        assert_eq!(hidden("hermes"), [true, false], "a fork that the feedback is about: only the copied entry");
+        assert_eq!(hidden("nova"), [true, false], "a fork of a fork");
+        assert_eq!(hidden("iris"), [false, false], "another agent can only guess");
+        // An account without a link of its own ran in the session too.
+        assert!(list(&store, second, None).unwrap().is_empty());
+        store.db().execute_batch("DROP TRIGGER feedback_immutable").unwrap();
+        store.db().execute("UPDATE feedback SET author_id = ?1", [second]).unwrap();
+        assert_eq!(hidden("atlas"), [true, true]);
+        store.db().execute("DELETE FROM session_links WHERE user_id = ?1", [author]).unwrap();
+        store.db().execute("UPDATE feedback SET author_id = ?1", [author]).unwrap();
+        assert_eq!(hidden("nova"), [true, false], "an author without its old link");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
