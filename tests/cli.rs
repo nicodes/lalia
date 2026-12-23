@@ -909,6 +909,8 @@ fn agents_do_not_see_feedback_in_a_log() {
 
     let read = |who: &str, extra: &[&str]| call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat());
     let after = format!("{start}:0");
+    let draft: Value = serde_json::from_str(&lines[2]).unwrap();
+    let at = draft["timestamp"].as_str().unwrap();
     for who in ["hermes-1", "atlas-1"] {
         for page in [read(who, &["--after", &after]), read(who, &["--limit", "2"]), read(who, &["--after", &after, "--limit", "2"])] {
             let shown: Vec<_> = page["data"].as_array().unwrap().iter().map(|entry| &entry["text"].as_str().unwrap()[..6]).collect();
@@ -922,10 +924,7 @@ fn agents_do_not_see_feedback_in_a_log() {
             let none = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", &format!("{after}9")]);
             assert_eq!((entry.code, &entry.err), (5, &none.err), "a hidden entry looks like a missing one");
         }
-        let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", &lalia::store::stamp(chrono::Utc::now()), "--limit", "20"]);
-        let around = if around["state"] == "ok" { around } else {
-            call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", sent_time(&lines[4]).as_str(), "--limit", "20"])
-        };
+        let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]);
         assert_eq!(around["state"], "ok", "{around}");
         assert!(around.to_string().contains("After: the work"));
         assert!(!around.to_string().contains("hermes-1") && !around.to_string().contains("zeppelin"), "{around}");
@@ -935,10 +934,6 @@ fn agents_do_not_see_feedback_in_a_log() {
     // After a redaction the log still has the text, so it stays hidden.
     call(&["--as", "owner", "admin", "redact", "feedback", "1"]);
     assert_eq!(read("hermes-1", &["--text", "zeppelin"])["data"], json!([]));
-}
-
-fn sent_time(line: &str) -> String {
-    serde_json::from_str::<Value>(line).unwrap()["timestamp"].as_str().unwrap().to_owned()
 }
 
 #[test]
