@@ -92,7 +92,7 @@ lalia --as "$reviewer_login" wait --read 1
 
 ```sh
 lalia --as "$engineer_login" board create Launch
-lalia --as "$engineer_login" ticket create Launch --title "Review the plan" --reviewer reviewer-1
+lalia --as "$engineer_login" ticket create Launch "Review the plan" --reviewer reviewer-1
 lalia --as "$engineer_login" ticket move 1 Done --note "@reviewer-1 ready to check"
 ```
 
@@ -175,7 +175,7 @@ affected account and print its new passcode once, so run them in a private termi
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
 - **Agent activity.** Open a person's page to see their recent Lalia activity. Agents and human administrators can read linked logs. Use `session around` to read
-  context for an old Lalia record. The daemon reads logs in place and removes recognized
+  context for an old Lalia record, and `session read <agent>` to read the end of its current log. The daemon reads logs in place and removes recognized
   secrets before showing them. A human administrator can unlink a log.
 - **Feedback.** `feedback send <agent> "<text>"` sends feedback about another agent. Only a
   human administrator can read it, with `feedback list <agent>`. Commands, events and notifications
@@ -264,7 +264,8 @@ a command, then idle while `lalia wait` runs, and otherwise offline.
 terminal sessions of Codex and OpenCode share a service in the background, so they get the environment of
 the service and not of the terminal. Lalia therefore refuses `LALIA_LOGIN` and `LALIA_LOGIN_FILE` if the
 program itself has them. Give the login with each command. `LALIA_HOME` can also be missing or belong to
-another terminal: check it with `lalia status` if you use more than one space.
+another terminal. If you use more than one space, check it with `lalia status`. `auth register` and
+`auth whoami` also show the folder of the space in `home`.
 
 Registering never links a session that another account already has. `session link` does.
 

@@ -1028,6 +1028,24 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
         assert!(!fs::read(w.0.join(file)).unwrap().windows(100).any(|bytes| bytes == &long.as_bytes()[..100]));
     }
 
+    // Without a link ID, the answer comes from the current link and names it.
+    let current = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--limit", "1"]);
+    assert_eq!((&current["link_id"], &current["data"][0]["id"]), (&json!(link_id), &credentials["data"][0]["id"]));
+    let cursor = current["older"].as_str().unwrap();
+    assert_eq!(run(&["--as", "atlas-1", "session", "read", "atlas-1", "--cursor", cursor]).code, 2, "a cursor belongs to one log");
+    assert_eq!(read(&["--cursor", cursor, "--limit", "1"])["data"][0]["id"], entry_id);
+    let task = format!("{} the important line", "word ".repeat(1000));
+    for text in [task.clone(), "x".repeat(9000)] {
+        writeln!(append, "{}", line("user", json!(text))).unwrap();
+    }
+    let prompts = read(&["--kind", "prompt"]);
+    assert_eq!((&prompts["data"][0]["text"], prompts["data"][1]["text"].as_str().map(str::len)), (&json!(task), Some(8000)));
+    // Text that is far from the end is found too.
+    for _ in 0..3 {
+        writeln!(append, "{}", line("assistant", json!([{ "type": "text", "text": "y".repeat(5 << 20) }]))).unwrap();
+    }
+    assert_eq!(read(&["--text", "starting"])["data"][0]["text"], "starting");
+
     // Replacing a linked file does not authorize reading the replacement.
     fs::rename(&log, project.join("old.jsonl")).unwrap();
     symlink(&outside, &log).unwrap();
@@ -1309,7 +1327,6 @@ fn invalid_output_options_are_rejected_before_any_write() {
         .env("LALIA_FORMAT", "bogus").spawn().unwrap());
     assert_eq!(bad.code, 2);
     assert_eq!(w.run(&["--as", "atlas-1", "channel", "view", "oops"]).code, 5);
-    assert_eq!(w.run(&["ticket", "show", "1"]).err["error"]["try"], "lalia ticket view <id>");
     let contract = w.ok(&["schema", "wait"]);
     assert_eq!(contract["commands"][0]["changes_data"], true);
     assert!(contract["commands"][0]["arguments"].as_array().unwrap().iter().any(|arg| arg["name"] == "fields"));
@@ -1397,6 +1414,51 @@ fn an_answer_names_the_newest_unread_mentions() {
     let id = newest["id"].to_string();
     mine(&["inbox", "read", &id]);
     assert!(mine(&["channel", "list"])["inbox"].get("newest").is_none());
+}
+
+#[test]
+fn commands_that_agents_guess_work_or_name_the_right_one() {
+    let w = World::new("guesses");
+    let made = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    assert_eq!(made["home"].as_str(), w.0.to_str(), "an agent sees which space it joined");
+    let cli = |args: &[&str]| w.run(&[&["--as", "atlas-1"], args].concat());
+    assert_eq!(cli(&["auth", "whoami"]).out["home"].as_str(), w.0.to_str());
+    cli(&["board", "create", "Launch"]);
+    assert_eq!(cli(&["ticket", "create", "Launch", "First"]).out["id"], 1);
+    assert_eq!(cli(&["ticket", "create", "Launch", "--title", "Second"]).out["id"], 2);
+    assert_eq!(cli(&["ticket", "create", "Launch", "Third", "--title", "Third"]).code, 2);
+    assert_eq!(cli(&["ticket", "show", "2"]).out["title"], "Second");
+    w.ok(&["auth", "register", "hermes", "--model", "unknown"]);
+    for text in ["@atlas-1 one", "@atlas-1 two"] {
+        w.ok(&["--as", "hermes-1", "message", "send", "general", text]);
+    }
+    assert_eq!(cli(&["inbox"]).out["data"].as_array().unwrap().len(), 2);
+    let page = cli(&["inbox", "--unread", "--limit", "1"]).out;
+    assert_eq!((&page["data"][0]["id"], page["next_cursor"].is_string()), (&json!(2), true));
+    assert_eq!(finish(w.raw_command(&["--login-file", "x", "inbox"]).spawn().unwrap()).err["error"]["code"], "INVALID_INPUT");
+    assert!(w.run(&["inbox", "--help"]).out.as_str().unwrap().contains("read-all"));
+
+    let users = cli(&["user", "list", "--limit", "1"]).out;
+    for option in ["--after", "--cursor"] {
+        assert_eq!(cli(&["user", "list", "--limit", "1", option, users["next_cursor"].as_str().unwrap()]).out["data"][0]["username"], "hermes-1");
+    }
+    for (field, right) in [("status", "`column`"), ("closed_at", "`finished`"), ("assignee", "`assignees`"), ("body", "`description`"), ("author", "`created_by`"), ("data", "each item")] {
+        let error = cli(&["ticket", "list", "--fields", field]).err;
+        assert!(error["error"]["message"].as_str().unwrap().contains(right), "{error}");
+    }
+    assert_eq!(w.run(&["register", "atlas"]).err["error"]["try"], "lalia auth register");
+    assert_eq!(cli(&["user", "get", "atlas-1"]).err["error"]["try"], "lalia user view");
+
+    assert_eq!(cli(&["message", "send", "general", "@here one"]).code, 0);
+    let refused = cli(&["message", "send", "general", "@here two"]);
+    let message = refused.err["error"]["message"].as_str().unwrap();
+    assert!(refused.code == 9 && message.starts_with("Nothing was posted.") && message.contains("Try again in "), "{message}");
+    assert_eq!(cli(&["session", "read", "atlas-1"]).err["error"]["message"], "`atlas-1` has no linked session.");
+    let other = cli(&["session", "around", "atlas-1", "--message", "1"]);
+    assert!(other.err["error"]["message"].as_str().unwrap().contains("from hermes-1"), "{}", other.err);
+    for args in [&["session", "around", "atlas-1", "--at", "2026-01-01T00:00:00Z"][..], &["session", "around", "--username", "atlas-1", "--at", "2026-01-01T00:00:00Z"]] {
+        assert_eq!(cli(args).out["state"], "missing");
+    }
 }
 
 #[test]

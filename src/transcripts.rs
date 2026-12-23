@@ -9,6 +9,7 @@ pub(crate) use feedback::Repeats;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -139,7 +140,8 @@ impl Outline<'_> {
         Ok(tools)
     }
 
-    fn preview(&self, entry: Entry, tools: &Pairs) -> Option<Value> {
+    /// `prompts` is how many bytes the prompts of this page can still have.
+    fn preview(&self, entry: Entry, tools: &Pairs, prompts: &mut usize) -> Option<Value> {
         let entry = self.visible(entry, tools);
         if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) {
             return None;
@@ -152,12 +154,17 @@ impl Outline<'_> {
         let budget = match entry.kind {
             "call" => 240,
             "result" => 180,
-            "thinking" | "prompt" | "command" | "notice" => 400,
+            // The task of the agent. Its most important line can be anywhere.
+            "prompt" => (*prompts).clamp(400, 8000),
+            "thinking" | "command" | "notice" => 400,
             _ => 1600,
         };
         let mut end = entry.text.floor_char_boundary(entry.text.len().min(budget));
         if entry.kind == "call" {
             end = entry.text[..end].find(['\r', '\n']).unwrap_or(end);
+        }
+        if entry.kind == "prompt" {
+            *prompts = prompts.saturating_sub(end);
         }
         let cut = (end < entry.text.len()).then_some(end);
         Some(clean.json(&entry.text[..end], cut, cut.map(|_| self.command(&entry.id, None))))
@@ -186,6 +193,10 @@ impl Page {
 
 /// How far apart a call and its result can be.
 const PAIR_ENTRIES: usize = 500;
+/// How much text the prompts of one page can have together.
+const PROMPT_BYTES: usize = 16_000;
+/// How long a filtered read goes on through parts of a log without a match.
+const LOOK_FOR: Duration = Duration::from_secs(2);
 
 fn page(log: &mut dyn Log, from: Option<&str>, direction: Direction, limit: usize, outline: &Outline<'_>) -> Res<Page> {
     if limit == 0 && let Some(from) = from {
@@ -195,10 +206,10 @@ fn page(log: &mut dyn Log, from: Option<&str>, direction: Direction, limit: usiz
     let mut more = PAIR_ENTRIES;
     loop {
         let mut data: Vec<Value> = Vec::new();
-        let mut count = 0;
+        let (mut count, mut prompts) = (0, PROMPT_BYTES);
         let Walked { from: start, to, end } = log.walk(from, direction, &mut |entry| {
             count += 1;
-            data.extend(outline.preview(entry, &tools));
+            data.extend(outline.preview(entry, &tools, &mut prompts));
             if data.len() == limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         })?;
         // Only now it is known which part of the log to search for hidden calls. Hiding more
@@ -221,10 +232,24 @@ pub(crate) fn read(log: &mut dyn Log, outline: &Outline<'_>) -> Res<Value> {
     let limit = outline.args.opt_int("limit").unwrap_or(12) as usize;
     let page = match (outline.args.opt("before"), outline.args.opt("after")) {
         (Some(_), Some(_)) => return Err(invalid("Use either before or after, not both.")),
-        (before, None) => page(log, before, Direction::Older, limit, outline),
-        (None, after) => page(log, after, Direction::Newer, limit, outline),
+        (before, None) => {
+            let started = Instant::now();
+            let mut found = page(log, before, Direction::Older, limit, outline)?;
+            let newer = found.newer.clone();
+            while found.data.is_empty() && let Some(older) = found.older.clone() && started.elapsed() < LOOK_FOR {
+                found = page(log, Some(&older), Direction::Older, limit, outline)?;
+            }
+            Page { newer, ..found }
+        }
+        (None, after) => page(log, after, Direction::Newer, limit, outline)?,
     };
-    Ok(page?.json())
+    let unfinished = page.data.is_empty() && page.older.is_some() && outline.args.opt("after").is_none();
+    let mut answer = page.json();
+    if unfinished {
+        answer["note"] = format!("Nothing matches in the part of the log that Lalia read, but there are older entries. To go on, add --link-id {} --before {}.",
+            outline.link_id, answer["older"].as_str().unwrap_or_default()).into();
+    }
+    Ok(answer)
 }
 
 pub(crate) fn around(log: &mut dyn Log, anchor: &Anchor, outline: &Outline<'_>) -> Res<Value> {
@@ -408,5 +433,30 @@ mod tests {
         let after_unpublished = Moment { at: now + chrono::TimeDelta::minutes(1), ..moment };
         assert!(locate(log.as_mut(), &after_unpublished).unwrap().is_none());
         fs::remove_file(path).unwrap();
+    }
+
+    /// A log without an end in reach, in which nothing matches.
+    struct Endless;
+
+    impl Log for Endless {
+        fn walk(&mut self, from: Option<&str>, _: Direction, _: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
+            std::thread::sleep(Duration::from_millis(50));
+            let from = from.unwrap_or("9000").to_owned();
+            Ok(Walked { to: (from.parse::<u32>().unwrap() - 1).to_string(), from, end: false })
+        }
+        fn entry(&mut self, _: &str) -> Res<Entry> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn an_empty_page_says_that_older_entries_exist() {
+        let args = Args::default();
+        let outline = Outline { args: &args, username: "atlas", link_id: "demo", hidden: None };
+        let answer = read(&mut Endless, &outline).unwrap();
+        let older = answer["older"].as_str().unwrap();
+        assert!(older.parse::<u32>().unwrap() < 8990, "it looks further before it gives up");
+        assert_eq!((&answer["newer"], &answer["data"]), (&json!("9000"), &json!([])));
+        assert!(answer["note"].as_str().unwrap().ends_with(&format!("--link-id demo --before {older}.")));
     }
 }

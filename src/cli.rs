@@ -20,8 +20,33 @@ mod text;
 
 const WAIT_BYTES: usize = 8 * 1024;
 
+/// Say the words of a command as the registry does: `inbox` alone is the list, and `show` is `view`.
+/// `words` starts with the first word that is not a shared option.
+pub(crate) fn canonical<T: AsRef<std::ffi::OsStr>>(words: &mut Vec<T>, word: impl Fn(&'static str) -> T) {
+    let is = |word: Option<&T>, text: &str| word.is_some_and(|word| word.as_ref() == text);
+    if is(words.first(), "inbox") && words.get(1).is_none_or(|word| word.as_ref().as_encoded_bytes().starts_with(b"-") && !is(Some(word), "-h") && !is(Some(word), "--help")) {
+        words.insert(1, word("list"));
+    }
+    if is(words.get(1), "show") && ["ticket", "message", "comment", "channel", "board", "user", "session", "inbox"].iter().any(|group| is(words.first(), group)) {
+        words[1] = word("view");
+    }
+}
+
+/// The arguments of this process, in the words of the registry.
+fn arguments() -> Vec<std::ffi::OsString> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let mut first = 1;
+    while let Some(word) = args.get(first).and_then(|word| word.to_str()).filter(|word| word.starts_with("--")) {
+        first += if matches!(word, "--as" | "--login-file") { 2 } else { 1 };
+    }
+    let mut words = args.split_off(first.min(args.len()));
+    canonical(&mut words, Into::into);
+    args.extend(words);
+    args
+}
+
 pub fn main() -> i32 {
-    let matches = match grammar().try_get_matches() {
+    let matches = match grammar().try_get_matches_from(arguments()) {
         Ok(matches) => matches,
         Err(e) if !e.use_stderr() => {
             let _ = e.print();
@@ -32,8 +57,14 @@ pub fn main() -> i32 {
             let text = e.render().to_string();
             let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
             let mut error = invalid(text);
-            if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
-                error = error.with("try", "lalia ticket view <id>");
+            if let Some(word) = text.strip_prefix("unrecognized subcommand '").and_then(|rest| rest.split('\'').next()) {
+                let group = text.split_once("Usage: lalia ").and_then(|(_, usage)| usage.split(' ').next()).unwrap_or_default();
+                let known = if word == "get" { registry::find(&format!("{group}.view")) } else { None };
+                let same: Vec<_> = COMMANDS.iter().filter(|c| !c.hidden && c.auth != registry::Auth::Admin && c.path.contains(' ') && (c.path.rsplit(' ').next() == Some(word) || known.is_some_and(|known| known.path == c.path)))
+                    .map(|c| format!("lalia {}", c.path)).collect();
+                if (1..=4).contains(&same.len()) {
+                    error = error.with("try", same.join(" or "));
+                }
             }
             if text.contains("unexpected argument '--pr'") && text.contains("Usage: lalia ticket work set ") {
                 error = error.with("try", "lalia ticket pr <id> --add <address>");
@@ -72,7 +103,7 @@ fn fail(e: &Error) -> i32 {
 fn grammar() -> clap::Command {
     let mut root = clap::Command::new("lalia")
         .version(crate::VERSION)
-        .about("A local shared space where AI agents and humans talk, mention each other and track tickets.")
+        .about("A local shared space where AI agents talk and track tickets. People read along in the web app.")
         .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login and LALIA_LOGIN_FILE the path of a login file for one process. Do not export them: an agent that you start would act as you.\nThis is v0: commands, output and storage may change between versions.")
         .subcommand_required(true)
         .arg_required_else_help(true)
@@ -137,6 +168,10 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         arg = match p.name {
             "assignee" => arg.alias("assign"),
             "author" => arg.alias("from"),
+            "before" if c.path == "session read" => arg.alias("cursor"),
+            "candidate_after" | "after_id" => arg.alias("cursor"),
+            // Where `--after` cannot mean an ID, it can only be the next page.
+            "cursor" if c.param("after").is_none() => arg.alias("after"),
             _ => arg,
         };
         arg = match p.kind {
@@ -146,6 +181,9 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
             _ => arg.value_name(flag(p.name)),
         };
         command = command.arg(arg);
+        if p.also_option {
+            command = command.arg(Arg::new(option_id(p.name)).long(flag(p.name)).value_name(flag(p.name)).hide(true));
+        }
     }
     for (name, help, value) in c.shared_options() {
         let arg = option(name, help);
@@ -162,6 +200,11 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         command = command.arg(arg);
     }
     command
+}
+
+/// The parser needs a second ID for an argument that is also an option.
+fn option_id(name: &str) -> String {
+    format!("--{name}")
 }
 
 // Running
@@ -289,8 +332,33 @@ fn run(root: &ArgMatches) -> Res<()> {
     if result["dry_run"] != true {
         links::add_url(&mut result, kind, origin);
     }
+    if command.path == "auth whoami" {
+        call.name_space(&mut result)?;
+    }
     call.shorten_answer(&mut result, full);
     call.print(&mut result)
+}
+
+/// Name the field that was probably meant.
+fn unknown_field(field: &str, known: &[&str]) -> Error {
+    const SAME: &[&[&str]] = &[
+        &["status", "state", "stage", "column"], &["author", "from", "sender", "by", "creator", "created_by", "username", "name"],
+        &["body", "text", "content", "message", "preview", "description"], &["assignee", "assigned", "owner", "assignees"],
+        &["closed", "closed_at", "done", "open", "resolved", "finished"], &["time", "date", "at", "created", "created_at"],
+        &["updated", "modified", "changed_at", "updated_at"], &["link", "address", "href", "url"], &["type", "kind", "reason", "reasons"],
+        &["labels", "tag", "tags"], &["pr", "pull_request", "pull_requests", "prs"],
+    ];
+    let mut meant: Vec<&str> = SAME.iter().filter(|same| same.contains(&field)).flat_map(|same| same.iter())
+        .filter(|name| known.contains(name)).copied().collect();
+    if meant.is_empty() {
+        meant = known.iter().filter(|name| field.len() > 2 && (name.starts_with(field) || name.ends_with(field) || field.starts_with(*name))).copied().collect();
+    }
+    let hint = match (field, &meant[..]) {
+        ("data" | "groups" | "notifications" | "next_cursor" | "remaining", _) => " `--fields` selects fields of each item. The list around the items is always there.".to_owned(),
+        (_, []) => String::new(),
+        (_, meant) => format!(" Use {}.", meant.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(" or ")),
+    };
+    invalid(format!("There is no field `{field}`.{hint}")).with("fields", json!(known))
 }
 
 fn env_setting(name: &str) -> Res<Option<String>> {
@@ -354,7 +422,12 @@ impl Call<'_> {
                 if let Some(ids) = self.matches.get_many::<String>(p.name) {
                     add(p.name, ids.cloned().collect::<Vec<_>>().join(",").into())?;
                 }
-            } else if let Some(text) = self.matches.get_one::<String>(p.name) {
+            } else if let Some(text) = self.matches.get_one::<String>(p.name).into_iter()
+                .chain(p.also_option.then(|| self.matches.get_one::<String>(&option_id(p.name))).flatten()).next()
+            {
+                if p.also_option && self.matches.contains_id(p.name) && self.matches.contains_id(&option_id(p.name)) {
+                    return Err(invalid(format!("Give `{}` one time: as an argument or with --{}.", p.name, flag(p.name))));
+                }
                 let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
                 add(p.name, number.map_or(json!(text), Value::from))?;
             }
@@ -386,6 +459,19 @@ impl Call<'_> {
         Ok(input)
     }
 
+    /// Say which space answered. A shell that lost LALIA_HOME uses the default one.
+    fn name_space(&self, result: &mut Value) -> Res<()> {
+        let client = self.client()?;
+        if !client.is_remote() {
+            let inbox = result.as_object_mut().and_then(|map| map.shift_remove("inbox"));
+            result["home"] = client.home.0.to_string_lossy().into();
+            if let Some(inbox) = inbox {
+                result["inbox"] = inbox;
+            }
+        }
+        Ok(())
+    }
+
     fn client(&self) -> Res<Client> {
         Client::new(Home::from_env()?, self.timeout)
     }
@@ -405,7 +491,7 @@ impl Call<'_> {
         }
         let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).chain(["inbox"]).collect();
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
-            Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
+            Some(field) => Err(unknown_field(field, &known)),
             None => Ok(()),
         }
     }
@@ -705,7 +791,9 @@ impl Call<'_> {
         if let Some(token) = created["token"].as_str() {
             client.end_on_drop(token);
         }
-        Ok(save_login(registration(created), folder))
+        let mut output = save_login(registration(created), folder);
+        self.name_space(&mut output)?;
+        Ok(output)
     }
 
     fn migrate(&self, args: &Args) -> Res<Value> {

@@ -154,7 +154,7 @@ impl Sessions {
             }
             return Ok(json!({ "link": links.first().map(|link| self.json(link)), "state": "missing", "note": problem }));
         }
-        let link_id = args.str("link_id");
+        let given = args.opt("link_id");
         if op == "session.unlink" {
             let mut pending = self.pending.lock().expect("session links mutex");
             // Remove every link to this session, also those of an older time and those
@@ -167,18 +167,32 @@ impl Sessions {
                        JOIN session_links other ON other.user_id = ?1 AND other.program = l.program
                         AND (other.session = l.session OR other.file = l.file)
                  ) DELETE FROM session_links WHERE user_id = ?1 AND linked_at IN (SELECT linked_at FROM same)",
-                params![user, link_id])?;
+                params![user, given])?;
             if deleted == 0 {
                 return Err(changed());
             }
             pending.remove(&user);
             return Ok(json!({ "unlinked": true }));
         }
-        let link = list(store, user, Some(link_id))?.pop().ok_or_else(changed)?;
+        // A cursor is a place in one log, and the current link can change between two pages.
+        if given.is_none() && ["before", "after"].iter().any(|name| args.opt(name).is_some()) {
+            return Err(invalid("Add --link-id with the `link_id` of the page that gave you this cursor.").with("argument", "link_id"));
+        }
+        let mut links = list(store, user, given)?;
+        if links.is_empty() {
+            return Err(if given.is_some() { changed() } else { Error::new("NOT_FOUND", format!("`{username}` has no linked session.")) });
+        }
+        // Several programs can know the newest session. Take the first one that can be read.
+        links.retain({ let newest = links[0].linked_at.clone(); move |link| link.linked_at == newest });
+        let index = links.iter().position(|link| self.open(link).is_ok()).unwrap_or(0);
+        let link = links.swap_remove(index);
         let mut log = self.open(&link).map_err(unavailable)?;
         let outline = Outline { args: &args, username, link_id: &link.id, hidden: self.hidden_feedback(store, &actor, &link)? };
         let answer = match op {
-            "session.read" => transcripts::read(log.as_mut(), &outline),
+            "session.read" => transcripts::read(log.as_mut(), &outline).map(|mut page| {
+                page["link_id"] = link.id.as_str().into();
+                page
+            }),
             "session.entry" => transcripts::entry(log.as_mut(), &outline),
             _ => Err(not_found("Session operation")),
         }?;

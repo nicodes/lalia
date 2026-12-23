@@ -57,6 +57,8 @@ pub struct Param {
     pub name: &'static str,
     pub kind: Kind,
     pub positional: bool,
+    /// A positional argument that the CLI also accepts as an option with this name.
+    pub also_option: bool,
     pub required: bool,
     pub help: &'static str,
 }
@@ -103,7 +105,7 @@ impl Command {
     /// what the write changed, and what the next step needs. Fields that are not here stay out.
     pub fn short_answer(&self) -> Option<Vec<&'static str>> {
         if self.path.starts_with("auth ") && self.returns.starts_with("registration") {
-            return Some(vec!["username", "login", "login_file", "passcode", "warning", "linked", "note", "link_code", "notice", "next", "removed"]);
+            return Some(vec!["username", "home", "login", "login_file", "passcode", "warning", "linked", "note", "link_code", "notice", "next", "removed"]);
         }
         if self.effect != Effect::Write {
             return None;
@@ -220,13 +222,13 @@ pub fn flag(name: &str) -> String {
 }
 
 fn pos(name: &'static str, kind: Kind, help: &'static str) -> Param {
-    Param { name, kind, positional: true, required: true, help }
+    Param { name, kind, positional: true, also_option: false, required: true, help }
 }
 fn need(name: &'static str, kind: Kind, help: &'static str) -> Param {
-    Param { name, kind, positional: false, required: true, help }
+    Param { name, kind, positional: false, also_option: false, required: true, help }
 }
 fn opt(name: &'static str, kind: Kind, help: &'static str) -> Param {
-    Param { name, kind, positional: false, required: false, help }
+    Param { name, kind, positional: false, also_option: false, required: false, help }
 }
 fn name(what: &'static str, help: &'static str) -> Param {
     pos(what, Kind::Line(80), help)
@@ -373,11 +375,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         ], "link_code", "Link your agent account to the program session whose shell runs this command"),
         cmd("session view", User, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's latest linked session"),
         cmd("session around", User, Read, vec![
+            Param { required: false, also_option: true, ..name("username", "Agent username; with --at, or to check who wrote the record") },
             opt("message", Id, "Channel message ID or link"),
             opt("comment", Id, "Ticket comment ID or link"),
             opt("event", Int(1, i64::MAX), "Ticket history event ID"),
-            opt("username", Line(33), "Agent username; use with --at instead of a record ID"),
-            opt("at", Line(64), "Time in RFC 3339; use with --username"),
+            opt("at", Line(64), "Time in RFC 3339; use with a username"),
             opt("link_id", Line(80), "Choose a link from the candidates"),
             opt("candidate_after", Line(80), "Next page of candidates; use next_candidate"),
             opt("limit", Int(1, 16), "Entries per page (default 8)"),
@@ -385,8 +387,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("text", Line(200), "Only entries containing this exact text (case-sensitive)"),
         ], "session_context", "Read an outline of the author's transcript around a record or time"),
         cmd("session read", User, Read, vec![
-            name("username", "Agent username"), need("link_id", Line(80), "Link ID from session view or session around"),
-            opt("before", Line(80), "Older cursor"), opt("after", Line(80), "Newer cursor"),
+            name("username", "Agent username"), opt("link_id", Line(80), "Link ID (default: the current link); necessary with a cursor"),
+            opt("before", Line(80), "Go on with older entries: the `older` cursor of a page; --cursor also works"), opt("after", Line(80), "Newer cursor"),
             opt("limit", Int(1, 100), "Entries per page (default 12)"),
             opt("kind", Choice(&["prompt", "command", "notice", "text", "thinking", "call", "result"]), "Only this kind of transcript entry"),
             opt("text", Line(200), "Only entries containing this exact text (case-sensitive)"),
@@ -452,7 +454,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Column name or ID on the same board; required when tickets remain")], "board", "Remove a column other than the last (board creator or administrator)"),
         // Tickets
         cmd("ticket create", User, Write, vec![
-            board(), need("title", Line(200), "Short summary"), opt("description", Text, "Markdown"),
+            board(), Param { also_option: true, ..pos("title", Line(200), "Short summary; --title also works") }, opt("description", Text, "Markdown"),
             opt("assignee", Csv, "Comma-separated assignees"), opt("reviewer", Csv, "Comma-separated reviewers"),
             opt("column", Line(80), "Column name or ID (default: the first)"),
             opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
@@ -588,12 +590,12 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("link", "session_link?"), ("page", "session_context_page?"), ("candidates", "[session_link]"), ("reason", "string?"), ("next_candidate", "string?")]),
     ("session_context_page", &[("data", "[session_entry]"), ("older", "string?"), ("newer", "string"),
         ("anchor", "string"), ("confirmed", "boolean")]),
-    ("session_page", &[("data", "[session_entry]"), ("older", "string?"), ("newer", "string")]),
+    ("session_page", &[("link_id", "string"), ("data", "[session_entry]"), ("older", "string?"), ("newer", "string"), ("note", "string~")]),
     ("session_entry", &[("id", "string"), ("at", "time?"), ("kind", "prompt|command|notice|text|thinking|call|result"), ("text", "string"),
         ("truncated", "boolean"), ("size", "integer"), ("next_offset", "integer?"), ("command", "string?"),
         ("tool", "string?"), ("tool_id", "string?"), ("error", "boolean"), ("source_clipped", "boolean")]),
     ("session_unlinked", &[("unlinked", "boolean")]),
-    ("whoami", &[("user", "user"), ("session_id", "integer")]),
+    ("whoami", &[("user", "user"), ("session_id", "integer"), ("home", "string~")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?"), ("warning", "string~")]),
     ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string?"), ("message_count", "integer"), ("last_message_at", "time?"),
         ("created_at", "time"), ("archived_at", "time?"), ("built_in", "boolean"), ("members", "[string]~"), ("member_states", "[channel_member]~"),
@@ -695,7 +697,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("login_file", "string~"), ("notice", "channel_notice~"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("home", "string~"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("login_file", "string~"), ("notice", "channel_notice~"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("migration_cleanup", &[("removed", "integer")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
@@ -1050,6 +1052,9 @@ fn describe(c: &Command) -> Value {
         };
         let mut v = json!({ "name": p.name, "cli": if p.positional { format!("<{}>", flag(p.name)) } else { format!("--{}", flag(p.name)) },
             "type": ty, "required": p.required, "about": p.help });
+        if p.also_option {
+            v["also"] = format!("--{}", flag(p.name)).into();
+        }
         v.as_object_mut().unwrap().extend(limits.as_object().unwrap().clone());
         v
     }).collect();

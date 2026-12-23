@@ -15,7 +15,8 @@ pub(crate) enum Source {
 
 pub(crate) fn moment(store: &Store, args: &Args) -> Res<Moment> {
     let (message, comment, event) = (args.opt_int("message"), args.opt_int("comment"), args.opt_int("event"));
-    let row = match (message, comment, event, args.opt("username"), args.opt("at")) {
+    let name = args.opt("username").map(|name| name.trim_start_matches('@'));
+    let row = match (message, comment, event, name.filter(|_| args.opt("at").is_some()), args.opt("at")) {
         (Some(id), None, None, None, None) => record(store, "messages", id, Source::Message(id))?,
         (None, Some(id), None, None, None) => record(store, "comments", id, Source::Comment(id))?,
         (None, None, Some(id), None, None) => store.db().query_row(
@@ -33,12 +34,15 @@ pub(crate) fn moment(store: &Store, args: &Args) -> Res<Moment> {
         ).optional()?,
         (None, None, None, Some(name), Some(at)) => {
             parse_at(at)?;
-            store.db().query_row("SELECT id, name FROM users WHERE name = ?1", [name.trim_start_matches('@')],
+            store.db().query_row("SELECT id, name FROM users WHERE name = ?1", [name],
                 |r| Ok((r.get(0)?, r.get(1)?, at.to_owned(), None))).optional()?
         }
-        _ => return Err(invalid("Use one of --message, --comment, --event, or --username with --at.")),
+        _ => return Err(invalid("Use one of --message, --comment, --event, or a username with --at.")),
     };
     let (user, username, at, source) = row.ok_or_else(|| not_found("Activity or user"))?;
+    if let Some(name) = name.filter(|name| *name != username) {
+        return Err(invalid(format!("This record is from {username}, not from {name}.")).with("argument", "username"));
+    }
     Ok(Moment { user, username, at: parse_at(&at)?, source })
 }
 

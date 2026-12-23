@@ -35,7 +35,7 @@ impl Ctx<'_> {
                 "SELECT sent_at FROM here_cooldowns WHERE scope = ?1 AND scope_id = ?2 AND author_id = ?3",
                 &[&kind, &id, &self.me.id],
                 1,
-                || format!("You can notify this {kind} with @here once a minute. Nothing was posted."),
+                || format!("Nothing was posted. You can use @here once a minute in the same {kind}."),
             )?;
             self.tx.execute(
                 "INSERT INTO here_cooldowns VALUES (?1, ?2, ?3, ?4)

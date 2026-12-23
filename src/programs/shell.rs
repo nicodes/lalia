@@ -127,6 +127,7 @@ pub(super) fn reads_lalia(command: &str) -> bool {
                 return false;
             }
         }
+        crate::cli::canonical(&mut path, |word| word);
         (1..=path.len()).any(|length| {
             let path = path[..length].join(" ");
             COMMANDS.iter().any(|command| command.path == path && command.auth != Auth::Admin
@@ -154,11 +155,11 @@ mod tests {
     #[test]
     fn only_a_plain_command_that_reads_with_lalia_counts() {
         for command in ["lalia --login-stdin inbox view 7 < login", "lalia --as atlas-1:x wait --read 1,2", "LALIA_HOME=/tmp/a /usr/bin/lalia message view 3 2>&1 | head -c 400",
-            "lalia ticket view 4 --full; lalia search 'two words'", "lalia wait; codex queue --thread 1 --message \"Read your Lalia inbox\""] {
+            "lalia ticket view 4 --full; lalia search 'two words'", "lalia wait; codex queue --thread 1 --message \"Read your Lalia inbox\"", "lalia --as atlas-1:x inbox", "lalia inbox --unread | head -5", "lalia ticket show 4 --full"] {
             assert!(reads_lalia(command), "{command}");
         }
         for command in ["cat draft.md", "lalia inbox view 7; cat draft.md", "lalia inbox view 7 | head draft.md", "lalia inbox view 7 | cat - draft.md", "lalia inbox view $(cat draft.md)",
-            "lalia message send general hi", "lalia feedback list atlas-1", "lalia feedback send atlas-1 'inbox view'", "lalia --body-file inbox view", "echo lalia wait", "lalia", "",
+            "lalia message send general hi", "lalia feedback list atlas-1", "lalia feedback send atlas-1 'inbox view'", "lalia --body-file inbox view", "lalia inbox; cat draft.md", "lalia show", "echo lalia wait", "lalia", "",
             "lalia message send general 'x; lalia wait'"] {
             assert!(!reads_lalia(command), "{command}");
         }
