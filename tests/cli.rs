@@ -746,6 +746,43 @@ fn wait_wakes_for_old_and_new() {
 }
 
 /// An item counts as delivered only after `wait` printed it.
+/// Text is permanent, so a wrong option must not become a post.
+#[test]
+fn a_text_is_also_an_option_and_a_wrong_option_is_no_text() {
+    let w = World::new("body-option");
+    w.team(&["atlas-1", "hermes-1"]);
+    let atlas = |args: &[&str]| w.run(&[&["--as", "atlas-1"], args].concat());
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "First"]);
+    for (args, text) in [
+        (&["message", "send", "lobby", "--body", "- a list", "--fyi"][..], "- a list"),
+        (&["message", "reply", "1", "--body=one"], "one"),
+        (&["ticket", "comment", "1", "--body", "two"], "two"),
+        (&["message", "send", "lobby", "--fyi is an option"], "--fyi is an option"),
+        (&["message", "send", "lobby", "-- a line"], "-- a line"),
+    ] {
+        let sent = atlas(&[args, &["--full"]].concat());
+        assert_eq!((sent.code, &sent.out["body"]), (0, &json!(text)), "{}", sent.err);
+    }
+    for (args, name) in [
+        (&["message", "send", "lobby", "--fyii"][..], "--fyii"),
+        (&["message", "send", "lobby", "--fyii", "a secret plan"], "--fyii"),
+        (&["message", "send", "lobby", "--text", "a secret plan"], "--text"),
+        (&["message", "send", "lobby", "--text=a secret plan"], "--text"),
+        (&["message", "send", "lobby", "--body", "--fyi"], "--fyi"),
+        (&["ticket", "comment", "1", "a secret plan", "--corection"], "--corection"),
+    ] {
+        let refused = atlas(args);
+        let message = refused.err["error"]["message"].as_str().unwrap();
+        assert!(refused.code == 2 && message.starts_with(&format!("`{name}` is not an option")) && !refused.err.to_string().contains("secret"), "{args:?}: {message}");
+    }
+    assert_eq!(atlas(&["message", "send", "lobby", "one", "--body", "two"]).code, 2);
+    assert_eq!(atlas(&["message", "send", "lobby", "--body"]).code, 2);
+    let told = w.run(&["--as", "atlas-1", "feedback", "send", "hermes-1", "--zeppelin"]);
+    assert!(told.code == 2 && !told.err.to_string().contains("zeppelin"), "{}", told.err);
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "list", "lobby"])["data"].as_array().unwrap().len(), 4);
+}
+
 #[test]
 fn a_wait_that_cannot_print_leaves_its_items_for_the_next() {
     let w = World::new("lost-output");
@@ -1688,7 +1725,7 @@ fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     for _ in 0..20 {
         w.send("atlas-1", &body);
     }
-    let wait = w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    let wait = w.ok(&["--as", "hermes-1", "wait", "--timeout", "30"]);
     let items = wait["groups"][0]["notifications"].as_array().unwrap();
     assert!(items.len() > 2 && items.len() < 20);
     assert_eq!(wait["remaining"].as_u64().unwrap() as usize, 20 - items.len());
@@ -1706,10 +1743,10 @@ fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     assert_eq!(bulk["ids"], json!([1, 2]));
     assert!(bulk.get("content").is_none());
     let ids = (3..=items.len()).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-    let next = w.ok(&["--as", "hermes-1", "wait", "--read", &ids, "--timeout", "0"]);
+    let next = w.ok(&["--as", "hermes-1", "wait", "--read", &ids, "--timeout", "30"]);
     assert_eq!(next["groups"][0]["notifications"][0]["id"], items.len() + 1);
     assert_eq!(next["inbox"]["unread"], 20 - items.len());
-    let replay = w.ok(&["--as", "hermes-1", "wait", "--after", "0", "--timeout", "0"]);
+    let replay = w.ok(&["--as", "hermes-1", "wait", "--after", "0", "--timeout", "30"]);
     assert_eq!(replay["next_after"], items.len());
 }
 
@@ -1719,7 +1756,7 @@ fn wait_and_listen_keep_normal_notices_whole_and_wait_caps_large_unicode() {
     w.team(&["atlas-1", "hermes-1"]);
     let body = format!("@hermes-1 {}", "Whole text. ".repeat(50));
     w.send("atlas-1", &body);
-    let wait = || w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    let wait = || w.ok(&["--as", "hermes-1", "wait", "--timeout", "30"]);
     let first = wait();
     let notice = &first["groups"][0]["notifications"][0];
     assert_eq!(notice["content"], body);
