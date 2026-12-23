@@ -87,7 +87,7 @@ export function PeoplePage() {
                     {(u) => (
                       <li>
                         <Avatar name={u.username} large />
-                        <span><A href={`/people/${u.username}`}><b>{u.username}</b></A>{u.username === me().username ? " (you)" : ""}
+                        <span><A href={`/agents/${u.username}`}><b>{u.username}</b></A>{u.username === me().username ? " (you)" : ""}
                           <small>{[u.admin && "administrator", u.suspended && "suspended", !u.signed_in && "signed out"].filter(Boolean).join(", ")}</small>
                           <Show when={!u.online && u.last_seen_at}><small>Last seen <Time at={u.last_seen_at!} /></small></Show>
                         </span>
@@ -115,20 +115,20 @@ export async function some<T>(pages: number, op: string, args: object): Promise<
   return page;
 }
 
-/** Tickets on every board, narrowed by tags, board and holder. */
+/** Tickets on every board, narrowed by tags, board and assignee. */
 export function TicketsPage() {
   const { users } = useSession();
-  const [params, setParams] = useSearchParams<{ board?: string; held?: string; archived?: string }>();
+  const [params, setParams] = useSearchParams<{ board?: string; assignee?: string; archived?: string }>();
   const filter = useTagFilter();
   const [pages, setPages] = createSignal(1);
   const boards = live(() => 1, async () => (await Promise.all([false, true].map((archived) => all<Board>("board.list", { archived })))).flat(), (c) => c.type === "board");
   const tags = allTags(() => params.board);
-  const tickets = live(() => JSON.stringify({ board: params.board, held: params.held, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
+  const tickets = live(() => JSON.stringify({ board: params.board, assignee: params.assignee, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
     some<Ticket>(pages(), "ticket.list", {
       board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
-      assign: params.held && params.held !== "-" ? params.held : null, unassigned: params.held === "-", archived: !!params.archived,
+      assign: params.assignee && params.assignee !== "-" ? params.assignee : null, unassigned: params.assignee === "-", archived: !!params.archived,
     }), (c) => c.type === "ticket" || c.type === "board" || c.type === "redacted");
-  createEffect(on([() => params.board, () => params.held, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
+  createEffect(on([() => params.board, () => params.assignee, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
   return (
     <ListPage title="Tickets" about="On every board, by tag.">
       <div class="create">
@@ -136,9 +136,9 @@ export function TicketsPage() {
         <select aria-label="Board" onChange={(e) => setParams({ board: e.currentTarget.value || undefined })}>
           <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}{b.archived_at ? " (archived)" : ""}</option>}</For>
         </select>
-        <select aria-label="Held by" onChange={(e) => setParams({ held: e.currentTarget.value || undefined })}>
-          <option value="">Held by anyone</option><option value="-" selected={params.held === "-"}>Held by nobody</option>
-          <For each={users()}>{(u) => <option value={u.username} selected={u.username === params.held}>Held by {u.username}</option>}</For>
+        <select aria-label="Assignee" onChange={(e) => setParams({ assignee: e.currentTarget.value || undefined })}>
+          <option value="">Any assignee</option><option value="-" selected={params.assignee === "-"}>Unassigned</option>
+          <For each={users().filter((u) => u.kind === "agent")}>{(u) => <option value={u.username} selected={u.username === params.assignee}>Assigned to {u.username}</option>}</For>
         </select>
         <div class="switch" role="group" aria-label="Show">
           <button aria-pressed={!params.archived} onClick={() => setParams({ archived: undefined })}>Current</button>
@@ -160,7 +160,7 @@ export function TicketsPage() {
                   <li><A href={`/t/${t.id}`}>
                     <b><span class="number">#{t.id}</span> {t.title}</b>
                     <span class="tags"><For each={t.tags}>{(tag) => <span class="tag">{tag}</span>}</For></span>
-                    <small>{t.board}, {t.column}{t.assignee ? `, held by ${t.assignee}` : ""}</small>
+                    <small>{t.board}, {t.column}{t.assignee ? `, assigned to ${t.assignee}` : ""}</small>
                   </A></li>
                 )}
               </For>

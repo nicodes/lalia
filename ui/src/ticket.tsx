@@ -71,9 +71,9 @@ export function TicketPage() {
               <dd>{t().column}
                 <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
               </dd>
-              <dt>Held by</dt>
+              <dt>Assignee</dt>
               <dd>
-                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/people/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
+                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/agents/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
               </dd>
               <Show when={t().tags.length}>
                 <dt>Tags</dt>
@@ -85,7 +85,7 @@ export function TicketPage() {
                 <WorkFacts ticket={t().id} />
               </Show>
               <dt>Created by</dt>
-              <dd><A class="person" href={`/people/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
+              <dd><A class="person" href={`/agents/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
             </dl>
             <h2>History</h2>
             <ol class="history">
@@ -105,7 +105,7 @@ export function describe(e: Pick<TicketEvent, "type" | "data">): string {
     case "updated": return `edited the ${d.fields!.join(" and ")}`;
     case "moved": return `moved it from ${d.from} to ${d.to}`;
     case "claimed": return "claimed it";
-    case "released": return d.automatic ? "no longer holds it, since people only read" : "released it";
+    case "released": return d.automatic ? "is no longer the assignee, since people only read" : "released it";
     case "assigned": return `assigned it to ${d.to}`;
     case "force_released": return `took it from ${d.from}${d.reason ? `: ${d.reason}` : ""}`;
     case "tagged": {

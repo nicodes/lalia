@@ -274,7 +274,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         ], "ticket & delivery", "Create a ticket"),
         cmd("ticket list", User, Read, paged(vec![
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
-            opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets nobody holds"),
+            opt("assign", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets with no assignee"),
             opt("tags", Tags, "Only tickets with all of these tags"),
             opt("archived", Flag, "Only individually archived tickets"),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
@@ -291,14 +291,14 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("note", Text, "Post this Markdown as a comment with the move"),
         ], "ticket & move_note", "Move a ticket to a column or position, optionally with a comment"),
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
-        cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket you hold"),
-        cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "Who should hold it")], "ticket & delivery", "Assign an unassigned ticket, or hand over one you hold"),
+        cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket assigned to you"),
+        cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "The new assignee")], "ticket & delivery", "Assign an unassigned ticket, or hand over one assigned to you"),
         cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignee"),
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID")]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
-        cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify the holder if it is someone else"),
+        cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify the assignee if it is someone else"),
         cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
@@ -342,7 +342,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
             "Erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
-        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous holder and in the history")], "ticket & delivery", "Take a stuck ticket away from its holder"),
+        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous assignee and in the history")], "ticket & delivery", "Take a stuck ticket away from its assignee"),
         cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
     ]
 });

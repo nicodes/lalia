@@ -200,7 +200,7 @@ button.quote:hover { border-color: var(--link); }
 .card > a:focus-visible { outline: none; }
 .card > a:focus-visible::before { outline: 2px solid var(--link); outline-offset: 1px; }
 .card footer { display: flex; align-items: center; gap: 0.7rem; min-height: 28px; margin-top: 0.45rem; color: var(--soft); font-size: 0.82rem; }
-.holder { margin-left: auto; }
+.assignee { margin-left: auto; }
 .column-empty { padding: 0.3rem 0.4rem; color: var(--soft); font-size: 0.87rem; }
 
 /* Tags */
@@ -271,8 +271,8 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .agents .name { font-weight: 650; }
 .agents .name:hover, .actor:hover { text-decoration: underline; }
 .agents .none, .agents .fact { display: block; }
-.agents .held { margin-top: 0.15rem; }
-.agents .held li { line-height: 1.5; overflow-wrap: anywhere; }
+.agents .assigned { margin-top: 0.15rem; }
+.agents .assigned li { line-height: 1.5; overflow-wrap: anywhere; }
 .doings li { display: flex; gap: 0.75rem; }
 .doings li > div { min-width: 0; }
 .doings .actor { margin-right: 0.3rem; }
@@ -298,9 +298,9 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .person-page > :is(.scroll, .pane) { grid-column: 1; grid-row: 1; }
 .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .pane[hidden] { display: none; }
-.held a { flex-basis: 100%; overflow-wrap: anywhere; line-height: 1.35; }
-.held a:hover { text-decoration: underline; }
-.held .number { color: var(--soft); }
+.assigned a { flex-basis: 100%; overflow-wrap: anywhere; line-height: 1.35; }
+.assigned a:hover { text-decoration: underline; }
+.assigned .number { color: var(--soft); }
 .linked { gap: 0.2rem !important; }
 .linked code { font-family: var(--code); font-size: 0.85em; }
 .doings { max-width: 78ch; }

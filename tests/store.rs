@@ -212,7 +212,7 @@ fn tickets_notify_the_people_involved() {
     assert_eq!(hermes.ok("ticket.comment", json!({ "id": t["id"], "body": "answer" }))["notified"], json!([]));
     assert_eq!(hermes.ok("ticket.comment", json!({ "id": t["id"], "body": "@atlas answer" }))["notified"], json!(["atlas"]));
     assert_eq!(atlas.inbox()[0]["reasons"], json!(["mention"]));
-    // A creator who holds the ticket is notified as its assignee.
+    // A creator who is assigned the ticket is notified as its assignee.
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Mine" }));
     atlas.ok("ticket.claim", json!({ "id": 2 }));
     assert_eq!(iris.ok("ticket.comment", json!({ "id": 2, "body": "hello" }))["notified"], json!(["atlas"]));
