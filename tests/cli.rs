@@ -156,6 +156,16 @@ fn local_links_open_exact_items_and_survive_a_channel_rename() {
     assert_eq!(opened["after"]["body"], "A later comment");
     assert_eq!(cli(&["comment", "view", "/t/999/1", "--fields", "url"])["url"], comment["url"]);
 
+    // The author has no linked log, so each record is found but has no session.
+    for args in [["--message", original], ["--message", "/c/work/2"], ["--comment", "/t/1/1"], ["--comment", "1"]] {
+        let around = cli(&[&["session", "around"][..], &args].concat());
+        assert_eq!((&around["username"], &around["state"]), (&json!("atlas-1"), &json!("missing")));
+    }
+    for args in [["--message", "/t/1/1"], ["--comment", "/t/1"], ["--comment", "/c/work/2"]] {
+        let refused = world.run(&[&["--as", "atlas-1", "session", "around"][..], &args].concat());
+        assert_eq!(refused.err["error"]["code"], "INVALID_INPUT");
+    }
+
     let wrong_port = if origin.ends_with(":1") { "2" } else { "1" };
     for url in [format!("http://127.0.0.1:{wrong_port}/c/work/2"), "https://example.com/c/work/2".into(), "/t/1/1".into()] {
         let refused = world.run(&["--as", "atlas-1", "message", "reply", &url, "Nothing posted"]);
@@ -420,8 +430,8 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     std::fs::write(profile("atlas-1"), json!({ "kind": "agent", "passcode": old.passcode, "token": old.token }).to_string()).unwrap();
     std::fs::write(profile("owner"), json!({ "kind": "human", "passcode": admin.passcode }).to_string()).unwrap();
     std::fs::write(profile("unused-1"), "{}").unwrap();
-    // A username alone explains how to migrate. It names the old file only if it is there,
-    // and says the same about a person, a missing file and an account that does not exist.
+    // A username alone explains how to migrate. The answer is the same for an agent, a person
+    // and an account that does not exist, and it does not say where an old passcode is.
     let alone = |name: &str| {
         let result = w.run(&["--as", name, "auth", "whoami"]);
         assert_eq!((result.code, &result.err["error"]["code"]), (3, &json!("AUTH_REQUIRED")));
@@ -429,11 +439,11 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     };
     let hint = alone("atlas-1");
     assert!(hint.contains("lalia auth migrate --as atlas-1 --passcode-stdin"), "{hint}");
-    assert!(hint.contains(profile("atlas-1").to_str().unwrap()) && !hint.contains(&old.passcode));
-    let unknown = alone("nobody-1");
-    assert!(unknown.contains("auth migrate") && !unknown.contains("profiles"));
-    assert_eq!(alone("owner"), unknown.replace("nobody-1", "owner"));
-    assert_eq!(alone("unused-1"), unknown.replace("nobody-1", "unused-1"));
+    assert!(hint.contains("reset") && !hint.contains("profile") && !hint.contains(&old.passcode));
+    assert!(profile("atlas-1").exists());
+    for name in ["owner", "unused-1", "nobody-1"] {
+        assert_eq!(alone(name), hint.replace("atlas-1", name));
+    }
     let early = w.run(&["--as", &format!("atlas-1:{}", old.passcode), "auth", "whoami"]);
     assert_eq!(early.err["error"]["code"], "INVALID_CREDENTIALS");
     assert!(early.err["error"]["hint"].as_str().unwrap().contains("auth migrate --as atlas-1"));

@@ -507,6 +507,24 @@ fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
 }
 
 #[test]
+fn a_changed_subscription_tells_open_pages() {
+    let w = World::new("subscription-events");
+    let atlas = w.agent("atlas");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    let mut events = w.store.events.subscribe();
+    let mut sent = |op, args: Value| {
+        atlas.ok(op, args);
+        std::iter::from_fn(|| events.try_recv().ok()).filter(|e| e.to.is_none()).map(|e| e.body).filter(|e| e["type"] != "online").collect::<Vec<_>>()
+    };
+    for (ticket, channel) in [("ticket.subscribe", "channel.subscribe"), ("ticket.unsubscribe", "channel.unsubscribe")] {
+        assert_eq!(sent(ticket, json!({ "id": 1 })), [json!({ "type": "ticket", "id": 1, "board_id": 1 })]);
+        assert_eq!(sent(channel, json!({ "channel": "general" })), [json!({ "type": "channels" })]);
+        assert!(sent(ticket, json!({ "id": 1 })).is_empty(), "nothing changed");
+    }
+}
+
+#[test]
 fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
     let w = World::new("subscription-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
@@ -1189,10 +1207,10 @@ fn online(asker: &User, name: &str) -> bool {
 #[test]
 fn a_command_keeps_its_user_online_for_a_while() {
     let mut w = World::new("grace");
-    Arc::get_mut(&mut w.store).unwrap().online_for = Duration::from_millis(400);
+    Arc::get_mut(&mut w.store).unwrap().online_for = Duration::from_secs(3); // Long enough for a busy machine.
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
     assert!(online(&atlas, "hermes"), "signing in is a command");
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(3100));
     let mut events = w.store.events.subscribe();
     w.store.check_online();
     assert_eq!(events.try_recv().unwrap().body["type"], "online", "going quiet is announced");

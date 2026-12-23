@@ -58,6 +58,8 @@ pub(super) fn argument_kind<'a>(command: &str, name: &str, input: &'a Value) -> 
     match (command, resource, name) {
         ("admin redact", _, "id") => input["kind"].as_str(),
         ("admin release", _, "id") | (_, _, "ticket") => Some("ticket"),
+        ("session around", _, "message") => Some("message"),
+        ("session around", _, "comment") => Some("comment"),
         (_, "ticket", "id") => Some("ticket"),
         (_, "message", "id" | "before" | "after") => Some("message"),
         (_, "comment", "id") | ("ticket comments", _, "before" | "after") => Some("comment"),

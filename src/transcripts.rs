@@ -296,7 +296,7 @@ pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(St
             let content = text(&block["content"]);
             for output in content.lines() {
                 let Ok(Value::Object(value)) = serde_json::from_str::<Value>(output.trim()) else { continue };
-                if value.len() == 1 && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35) {
+                if value.keys().all(|key| matches!(key.as_str(), "link_code" | "opencode" | "note")) && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35) {
                     found.push((code.into(), at));
                 }
             }
