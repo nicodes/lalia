@@ -32,11 +32,16 @@ pub(crate) fn hide_agent_passcodes(text: &str) -> String {
 
 pub(crate) fn contains_agent_passcode(value: &Value) -> bool {
     match value {
-        Value::String(text) => secrets::contains_agent_passcode(text),
+        Value::String(text) => secrets::contains_agent_passcode(text.as_bytes()),
         Value::Array(values) => values.iter().any(contains_agent_passcode),
-        Value::Object(values) => values.iter().any(|(key, value)| secrets::contains_agent_passcode(key) || contains_agent_passcode(value)),
+        Value::Object(values) => values.iter().any(|(key, value)| secrets::contains_agent_passcode(key.as_bytes()) || contains_agent_passcode(value)),
         _ => false,
     }
+}
+
+/// Checks the raw bytes, so a log or a dump needs no particular encoding or file type.
+pub(crate) fn file_contains_agent_passcode(name: &str, bytes: &[u8]) -> bool {
+    secrets::contains_agent_passcode(name.as_bytes()) || secrets::contains_agent_passcode(bytes)
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

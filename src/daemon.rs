@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::agent_sessions::Sessions;
@@ -28,6 +28,9 @@ use crate::store::{Actor, Event, Registration, Store, hash, secret};
 const DEFAULT_PORT: u16 = 7420;
 /// Keeps somebody connected across the moment between two long polls, or a page reload.
 const GRACE: Duration = Duration::from_millis(1500);
+const TRANSFER_SLOTS: usize = 3;
+const TRANSFER_DEADLINE: Duration = Duration::from_secs(20);
+const FILE_CHUNK: usize = 64 * 1024;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "ui/dist"]
@@ -41,6 +44,31 @@ struct App {
     control: Arc<str>,
     closing: watch::Sender<bool>,
     failed_logins: Arc<Mutex<(Instant, u32)>>,
+    transfers: Arc<Semaphore>,
+}
+
+impl App {
+    fn transfer(&self) -> Res<OwnedSemaphorePermit> {
+        self.transfers.clone().try_acquire_owned().map_err(|_| {
+            Error::new("RATE_LIMITED", "All file transfer slots are in use. Retry shortly.").with("retry_after_seconds", 1)
+        })
+    }
+
+    /// Slow down guessing. Only wrong logins count and only they are refused, so
+    /// one caller's mistakes never lock out an agent that gives the right login.
+    fn limit_guesses<T>(&self, result: Res<T>) -> Res<T> {
+        if result.as_ref().is_err_and(|error| error.code == "INVALID_CREDENTIALS") {
+            let mut attempts = self.failed_logins.lock().unwrap_or_else(|p| p.into_inner());
+            if attempts.0.elapsed() >= Duration::from_secs(30) {
+                *attempts = (Instant::now(), 0);
+            }
+            attempts.1 = attempts.1.saturating_add(1);
+            if attempts.1 > 10 {
+                return Err(Error::new("RATE_LIMITED", "Too many incorrect logins. Try again later.").with("retry_after_seconds", 30));
+            }
+        }
+        result
+    }
 }
 
 /// Run the daemon until it is told to stop.
@@ -62,7 +90,8 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     files::write_private(&home.control(), control.as_bytes())?;
     let url = format!("http://127.0.0.1:{port}");
     let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
-    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(), closing: watch::channel(false).0,
+    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(),
+        closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
         failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) };
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -157,6 +186,8 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/{op}", post(call))
+        .route("/api/v1/uploads/{op}", post(upload))
+        .route("/api/v1/files/{id}", get(download))
         .route("/api/events", get(events))
         .route("/control/{action}", post(control))
         .fallback(page)
@@ -193,8 +224,11 @@ async fn guard(State(app): State<App>, request: Request, next: Next) -> Response
     if !is_page && headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin" && v != "none") {
         return refuse("Requests from other websites are refused.");
     }
-    if request.method() == Method::POST && text(header::CONTENT_TYPE).is_none_or(|t| t.split(';').next() != Some("application/json")) {
-        return invalid("Send application/json.").into_response();
+    if request.method() == Method::POST {
+        let expected = if path.starts_with("/api/v1/uploads/") { crate::attachments::CONTENT_TYPE } else { "application/json" };
+        if text(header::CONTENT_TYPE).is_none_or(|t| t.split(';').next() != Some(expected)) {
+            return invalid(format!("Send {expected}.")).into_response();
+        }
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -203,7 +237,7 @@ async fn guard(State(app): State<App>, request: Request, next: Next) -> Response
     set(header::REFERRER_POLICY, "no-referrer");
     set(
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     );
     if !is_page {
         set(header::CACHE_CONTROL, "no-store");
@@ -227,6 +261,70 @@ fn login(headers: &HeaderMap) -> Option<String> {
     (!name.is_empty() && !passcode.is_empty()).then_some(login)
 }
 
+/// An agent's login or a person's session token.
+fn credential(headers: &HeaderMap) -> Option<String> {
+    login(headers).or_else(|| token(headers))
+}
+
+async fn upload(State(app): State<App>, Path(op): Path<String>, request: Request) -> Res<Json<Value>> {
+    let command = crate::registry::find(&op).filter(|command| command.accepts_files())
+        .ok_or_else(|| not_found("Upload operation"))?;
+    let token = credential(request.headers());
+    let (store, credential) = (app.store.clone(), token.clone());
+    let actor = app.limit_guesses(blocking(move || store.authenticate(credential.as_deref())).await)?;
+    if actor.human && command.agent_only() {
+        return Err(Error::new("FORBIDDEN", "Only agents can attach files to posts."));
+    }
+    let transfer = app.transfer()?;
+    let bytes = tokio::time::timeout(TRANSFER_DEADLINE, to_bytes(request.into_body(), crate::attachments::REQUEST_LIMIT))
+        .await.map_err(|_| Error::new("TIMEOUT", "The file upload did not finish in time."))?
+        .map_err(|_| invalid("The upload is incomplete or exceeds the 25 MiB file limit for one post."))?;
+    blocking(move || {
+        let _transfer = transfer;
+        let (input, uploads) = crate::attachments::decode(&bytes)?;
+        app.store.call_uploaded(&op, token.as_deref(), input, uploads).map(Json)
+    }).await
+}
+
+async fn download(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap) -> Res<Response> {
+    let token = credential(&headers);
+    let (store, credential) = (app.store.clone(), token.clone());
+    app.limit_guesses(blocking(move || store.authenticate(credential.as_deref())).await)?;
+    let transfer = app.transfer()?;
+    let ((name, kind, bytes), transfer) = blocking(move || {
+        Ok((app.store.download(token.as_deref(), id)?, transfer))
+    }).await?;
+    let media = match kind.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let disposition = HeaderValue::from_str(&crate::attachments::disposition(&name)).map_err(internal)?;
+    let length = HeaderValue::from(bytes.len());
+    let body = download_body(bytes, transfer, TRANSFER_DEADLINE);
+    Ok(([(header::CONTENT_TYPE, HeaderValue::from_static(media)), (header::CONTENT_DISPOSITION, disposition),
+        (header::CONTENT_LENGTH, length)], body).into_response())
+}
+
+fn download_body(bytes: Vec<u8>, transfer: OwnedSemaphorePermit, deadline: Duration) -> Body {
+    let (send, receive) = mpsc::channel(2);
+    tokio::spawn(async move {
+        let _transfer = transfer;
+        let _ = tokio::time::timeout(deadline, async {
+            for chunk in bytes.chunks(FILE_CHUNK) {
+                if send.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        }).await;
+    });
+    Body::from_stream(futures_util::stream::unfold(receive, |mut receive| async {
+        receive.recv().await.map(|chunk| (Ok::<_, Infallible>(chunk), receive))
+    }))
+}
+
 fn parse(body: Result<Bytes, BytesRejection>) -> Res<Value> {
     let body = body.map_err(|_| invalid("The request is too large."))?;
     serde_json::from_slice(&body).map_err(|e| invalid(format!("The request is not valid JSON: {e}")))
@@ -241,27 +339,12 @@ fn credentials(r: Registration) -> Value {
 }
 
 async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Json<Value>> {
-    let result = call_inner(&app, op, headers, body).await;
-    if result.as_ref().is_err_and(|error| error.code == "INVALID_CREDENTIALS") {
-        let limited = {
-            let mut attempts = app.failed_logins.lock().unwrap_or_else(|p| p.into_inner());
-            if attempts.0.elapsed() >= Duration::from_secs(30) {
-                *attempts = (Instant::now(), 0);
-            }
-            attempts.1 = attempts.1.saturating_add(1);
-            attempts.1 > 10
-        };
-        if limited {
-            return Err(Error::new("RATE_LIMITED", "Too many incorrect logins. Try again later.")
-                .with("retry_after_seconds", 30));
-        }
-    }
-    result.map(Json)
+    app.limit_guesses(call_inner(&app, op, headers, body).await).map(Json)
 }
 
 async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Value> {
     let input = parse(body)?;
-    let token = login(&headers).or_else(|| token(&headers));
+    let token = credential(&headers);
     if op == "inbox.next" {
         return next(app.clone(), token, input).await;
     }
@@ -483,7 +566,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut store = Store::open(&dir.join("lalia.db")).unwrap();
             store.online_for = online_for;
-            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(), closing: watch::channel(false).0,
+            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(),
+                closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
                 failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) }, dir)
         }
         fn join(&self, name: &str) -> String {
@@ -512,6 +596,18 @@ mod tests {
             stream.next().await.unwrap().unwrap();
             stream
         }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_releases_its_transfer_slot() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let body = download_body(vec![0; FILE_CHUNK * 4], permit, Duration::from_millis(25));
+        assert!(semaphore.try_acquire().is_err(), "a blocked download occupies its slot");
+        let permit = tokio::time::timeout(Duration::from_secs(2), semaphore.acquire()).await.unwrap().unwrap();
+        let queued = to_bytes(body, FILE_CHUNK * 4).await.unwrap();
+        assert_eq!(queued.len(), FILE_CHUNK * 2, "only the bounded queue survives the deadline");
+        drop(permit);
     }
 
     impl Drop for World {

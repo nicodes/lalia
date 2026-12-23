@@ -115,9 +115,6 @@ impl Server {
         if commands != 0 || children != 0 {
             return Observation::resting(at, commands, children);
         }
-        if session["parentID"].is_string() && millis(&time["idle"]).is_some() {
-            return Observation::new(State::Offline, at);
-        }
         let mut idle = Observation::new(State::Idle, at);
         let updated = millis(&time["updated"]).unwrap_or(at);
         idle.inactive_after = Some(updated.max(at) + TimeDelta::minutes(30));
@@ -140,4 +137,44 @@ fn encode(text: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use serde_json::json;
+
+    #[test]
+    fn an_opencode_child_stays_idle_until_inactive() {
+        let now = Utc::now();
+        let mut server = Server {
+            url: "http://127.0.0.1:0".into(),
+            credentials: String::new(),
+            client: ureq::Agent::config_builder().proxy(None)
+                .timeout_global(Some(Duration::from_millis(100))).build().into(),
+            registered_at: now,
+            shells: HashMap::new(),
+        };
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let agent = store.register("atlas", false).unwrap();
+        let actor = store.authenticate(Some(&agent.token)).unwrap();
+        let mut session = json!({
+            "id": "ses_child", "parentID": "ses_parent",
+            "time": { "idle": now.timestamp_millis() }
+        });
+        let mut check = |session: &Value, projected, expected| {
+            let observed = server.observe(session, projected, now);
+            store.observe_harnesses(HashMap::from([(actor.id, observed)]));
+            let user = store.call("user.view", Some(&agent.token), json!({ "username": "atlas" })).unwrap();
+            assert_eq!(user["state"], expected);
+        };
+        check(&session, (0, 0), "idle");
+        session["time"]["idle"] = json!((now - TimeDelta::minutes(31)).timestamp_millis());
+        check(&session, (0, 0), "offline");
+        check(&session, (1, 0), "waiting");
+        check(&session, (0, 1), "waiting");
+        session["time"]["archived"] = json!(now.timestamp_millis());
+        check(&session, (1, 1), "offline");
+    }
 }

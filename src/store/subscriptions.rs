@@ -215,7 +215,7 @@ pub(super) fn flush_on_archive(ctx: &mut Ctx, scope: ArchiveScope) -> Res<()> {
 
 fn deliver_batch(store: &Store, tx: &Transaction, time: DateTime<Utc>, author: i64, user: i64, source: Value) -> Res<Vec<Event>> {
     let me = Actor { id: author, name: String::new(), human: false, admin: false, session: 0 };
-    let mut ctx = Ctx { tx, store, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: "" };
+    let mut ctx = Ctx { tx, store, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: "", uploads: Vec::new() };
     let content = format!("Ticket #{} changed.", source["id"]);
     ctx.deliver(json!({}), source, &content, vec![(user, "subscription")], MentionFailures::default())?;
     Ok(ctx.events)

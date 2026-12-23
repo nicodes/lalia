@@ -13,11 +13,13 @@ static PRIVATE_KEY: LazyLock<Regex> =
 // when adjacent to other letters: this format is specific enough on its own.
 static LALIA_CREDENTIAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9a-hjkmnp-tv-z]{8}(?:-[0-9a-hjkmnp-tv-z]{8}){3}").unwrap());
-static AGENT_PASSCODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"lp_[0-9a-hjkmnp-tv-z]{20}").unwrap());
+const AGENT_PASSCODE_FORM: &str = "lp_[0-9a-hjkmnp-tv-z]{20}";
+static AGENT_PASSCODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(AGENT_PASSCODE_FORM).unwrap());
+static AGENT_PASSCODE_BYTES: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(AGENT_PASSCODE_FORM).unwrap());
 
-pub(super) fn contains_agent_passcode(text: &str) -> bool {
-    AGENT_PASSCODE.is_match(text)
+pub(super) fn contains_agent_passcode(text: &[u8]) -> bool {
+    AGENT_PASSCODE_BYTES.is_match(text)
 }
 
 pub(super) fn hide_agent_passcodes(text: &str) -> String {

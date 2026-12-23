@@ -127,6 +127,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
             None => arg.action(ArgAction::SetTrue),
         };
         let arg = match name {
+            "file" => arg.action(ArgAction::Append),
             "format" => arg.value_parser(["json", "pretty"]),
             "timeout" => arg.value_parser(clap::value_parser!(u64).range(1..=31_536_000)),
             _ => arg,
@@ -192,11 +193,6 @@ fn run(root: &ArgMatches) -> Res<()> {
     registry::validate(command, input.clone())?;
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
-    let daemon = client.start()?;
-    let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
-    for other in &link_origins {
-        links::check_origin(other, origin)?;
-    }
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input.get("opencode_session").is_none()
         && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
@@ -217,7 +213,20 @@ fn run(root: &ArgMatches) -> Res<()> {
         input.as_object_mut().expect("validated arguments are an object").remove("full");
     }
     let op = command.op();
-    let request = |args: &Value| client.call_at(origin, &op, Some(&identity.token), args);
+    let files: Vec<String> = matches.try_get_many::<String>("file").ok().flatten().into_iter().flatten().cloned().collect();
+    let upload = (!files.is_empty()).then(|| crate::attachments::encode(&input, &files)).transpose()?;
+    let daemon = client.start()?;
+    let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
+    for other in &link_origins {
+        links::check_origin(other, origin)?;
+    }
+    let request = |args: &Value| {
+        if let Some(bytes) = &upload {
+            client.upload_at(origin, &op, &identity.token, args, bytes)
+        } else {
+            client.call_at(origin, &op, Some(&identity.token), args)
+        }
+    };
     let mut result = if command.path == "ticket comments" && input["order"].is_null() {
         let mut descending = input.clone();
         descending["order"] = "desc".into();
@@ -455,6 +464,14 @@ impl Call<'_> {
             "serve" => return crate::daemon::serve(&Home::from_env()?, args.opt_int("port").map(|p| p as u16)),
             "listen" => return self.listen(&args),
             "version" => json!({ "version": crate::VERSION, "schema": crate::VERSION, "stable": false }),
+            "file save" => {
+                let mut client = self.client()?;
+                let who = Identity::resolve(&mut client, self)?;
+                let path = std::path::absolute(args.str("path"))?;
+                let bytes = client.download(&who.token, args.id()).map_err(|error| who.explain(error))?;
+                crate::attachments::save(&path, &bytes, args.flag("overwrite"))?;
+                json!({ "id": args.id(), "path": path.to_string_lossy(), "size": bytes.len() })
+            }
             "status" => self.status()?,
             "start" => {
                 self.client()?.start()?;
@@ -606,6 +623,9 @@ impl Call<'_> {
         }
         let name = self.profile.map(|name| name.trim_start_matches('@'))
             .filter(|name| valid_login_name(name)).ok_or_else(|| invalid("Give only your old username with --as."))?;
+        if client.call("auth.human", None, &json!({ "username": name }))?["human"] == true {
+            return Err(invalid("People keep their passcode, so there is nothing to migrate. Use --as with your username and type the passcode."));
+        }
         let passcode = if args.flag("passcode_stdin") { stdin()? } else { hidden_passcode("Old passcode: ")? };
         let created = client.call("auth.migrate", None, &json!({ "username": name, "passcode": passcode.trim() }))?;
         let mut output = registration(created);
