@@ -682,7 +682,7 @@ fn connection_failures_are_reported() {
 #[test]
 fn invalid_output_options_are_rejected_before_any_write() {
     let w = World::new("preflight-output");
-    assert_eq!(w.run(&["auth", "register", "tester", "--fields", "nope"]).code, 2);
+    assert_eq!(w.run(&["auth", "register", "tester", "--model", "unknown", "--fields", "nope"]).code, 2);
     assert!(!w.0.exists(), "invalid registration never starts a daemon");
     w.team(&["atlas-1"]);
     let bad = finish(w.command(&["--as", "atlas-1", "channel", "create", "oops"])
@@ -702,7 +702,7 @@ fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
 
     let w = World::new("lost-response");
     for (op, args, keyed) in [
-        ("/api/v1/auth.register", vec!["auth", "register", "demo"], false),
+        ("/api/v1/auth.register", vec!["auth", "register", "demo", "--model", "unknown"], false),
         ("/api/v1/channel.create", vec!["channel", "create", "demo", "--idempotency-key", "fixture"], true),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -809,7 +809,7 @@ fn wait_and_listen_keep_normal_notices_whole_and_wait_caps_large_unicode() {
 #[test]
 fn byte_budgets_are_opt_in_for_api_pages() {
     let w = World::new("page-budgets");
-    w.team(&["atlas-1"]);
+    w.team(&["atlas-1", "hermes-1"]);
     for _ in 0..3 {
         w.send("atlas-1", &"a".repeat(8000));
     }
@@ -825,6 +825,10 @@ fn byte_budgets_are_opt_in_for_api_pages() {
     let api: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
     assert_eq!(api["data"].as_array().unwrap().len(), 3);
     assert!(api.get("remaining").is_none());
+    let users = w.ok(&["--as", "atlas-1", "user", "list", "--limit", "1", "--fields", "username,state,model"]);
+    assert_eq!(users["remaining"], 1);
+    assert_eq!(users["data"][0]["model"], "unknown");
+    assert!(users["data"][0]["state"].is_string());
 }
 
 #[test]
