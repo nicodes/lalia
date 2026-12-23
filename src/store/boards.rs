@@ -596,7 +596,7 @@ fn with_note(mut result: Value, note: Option<Value>) -> Value {
     if let Some(mut comment) = note {
         result["comment_id"] = comment["id"].take();
         result["comment_files"] = comment["files"].take();
-        for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint", "here", "mention_hint"] {
+        for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint", "here", "mention_hint", "fyi"] {
             if let Some(value) = comment.get_mut(field) {
                 result[field] = value.take();
             }

@@ -39,7 +39,7 @@ pub(super) fn render(kind: &str, answer: &Value) -> String {
         None => item(&mut out, kind, answer, true),
     }
     let inbox = &answer["inbox"];
-    if kind != "wait_batch" && inbox["unread"].as_i64().is_some_and(|unread| unread > 0) {
+    if kind != "wait_batch" && (inbox["unread"].as_i64().is_some_and(|unread| unread > 0) || inbox["listening"] == false) {
         let _ = writeln!(out, "inbox of {}: {} unread{}", word(&inbox["user"]), inbox["unread"],
             if inbox["listening"] == true { "" } else { ", and you are not listening" });
         for newest in list(&inbox["newest"]) {
@@ -59,6 +59,10 @@ fn batch(out: &mut String, answer: &Value) {
     }
     if let Some(left) = answer["remaining"].as_i64().filter(|left| *left > 0) {
         let _ = writeln!(out, "{left} more to deliver");
+    }
+    let unhandled = list(&answer["unhandled"]);
+    if !unhandled.is_empty() {
+        let _ = writeln!(out, "you have these already, and they are still unread: {}", unhandled.iter().map(Value::to_string).collect::<Vec<_>>().join(","));
     }
     if let Some(after) = answer["next_after"].as_i64() {
         let _ = writeln!(out, "to go on: wait --after {after}");
@@ -93,6 +97,9 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
             let mut parts = vec![format!("notification {}", item["id"]), words(&item["reasons"]), place, word(&item["from"]), time(&item["created_at"])];
             if item["source_state"] != "available" {
                 parts.push(word(&item["source_state"]));
+            }
+            if item["fyi"] == true {
+                parts.push("for information".into());
             }
             if item["read_at"].is_string() {
                 parts.push("read".into());
