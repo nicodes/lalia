@@ -2,6 +2,7 @@ use super::*;
 use history::{ColumnIndex, Columns, Facts, Metric, People};
 
 const MIN_TREND_TICKETS: usize = 5;
+const MAX_POINTS: usize = 200;
 
 struct Drilldown<'a> {
     key: Option<&'a str>,
@@ -208,15 +209,15 @@ pub(super) struct Report<'a> {
 
 impl<'a> Report<'a> {
     pub fn new(options: &'a Options, columns: &'a Columns, people: &'a People,
-        key: Option<&'a str>, after: Option<i64>, limit: Option<i64>) -> Self {
-        Self {
+        key: Option<&'a str>, after: Option<i64>, limit: Option<i64>) -> Res<Self> {
+        Ok(Self {
             options, columns, people, count: 0, summary: Summary::new("board"),
             visits: columns.list.iter().map(|column| Measure::new(format!("{}:time_in_column", column.key))).collect(),
             waiting: columns.list.iter().map(|column| Measure::new(format!("{}:waiting", column.key))).collect(),
             open: Vec::new(), agents: BTreeMap::new(), models: BTreeMap::new(), roles: BTreeMap::new(), tags: BTreeMap::new(),
-            series: Series::new(options, columns),
+            series: Series::new(options, columns)?,
             drilldown: Drilldown { key, after: after.unwrap_or(0), limit: limit.unwrap_or(50) as usize, ids: Vec::new() },
-        }
+        })
     }
 
     pub fn add(&mut self, facts: Facts) {
@@ -324,6 +325,7 @@ impl<'a> Report<'a> {
         }).collect::<Vec<_>>().into();
         result["bottleneck_column_key"] = json!(bottleneck.map(|(_, key)| key));
         result["bucket"] = json!(self.series.unit);
+        result["timezone"] = json!(self.options.timezone.name());
         result["series"] = if self.count >= MIN_TREND_TICKETS { self.series.json(order, self.columns, finished) } else { json!([]) };
         let until = self.options.period.until;
         self.open.sort_by_key(|ticket| (ticket.created, ticket.id));
@@ -377,20 +379,28 @@ struct Series {
 }
 
 impl Series {
-    fn new(options: &Options, columns: &Columns) -> Self {
+    fn new(options: &Options, columns: &Columns) -> Res<Self> {
         let Period { since, until } = options.period;
+        // "The last 3 days" can be a little longer when the request arrives.
+        let hourly = until - since <= TimeDelta::hours(73);
         let days = (until - since).num_days();
-        let (unit, months) = match days {
-            0..=58 => ("day", 0),
-            59..=405 => ("week", 0),
-            406..=1740 => ("month", 1),
+        let (unit, months) = match (options.interval, days) {
+            (Some("hour"), _) => ("hour", 0),
+            (None, _) if hourly => ("hour", 0),
+            (Some("day"), _) | (None, 0..=58) => ("day", 0),
+            (Some("week"), _) | (None, 59..=405) => ("week", 0),
+            (Some(_), _) | (None, 406..=1740) => ("month", 1),
             _ => ("year", 12 * ((until.year() - since.year()).max(1) as u32).div_ceil(58)),
         };
         let mut buckets = Vec::new();
         if options.detailed {
             let mut start = since;
             while start < until {
-                let end = boundary_after(start, unit, months).min(until);
+                let end = boundary_after(start, unit, months, options.timezone).min(until);
+                if buckets.len() == MAX_POINTS {
+                    return Err(invalid(format!("This period has more than {MAX_POINTS} points of one {unit}. Use a longer interval or a shorter period."))
+                        .with("argument", "interval"));
+                }
                 let key = format!("series:{}", buckets.len());
                 buckets.push(Bucket {
                     since: start, until: end,
@@ -401,7 +411,7 @@ impl Series {
                 start = end;
             }
         }
-        Self { unit, buckets }
+        Ok(Self { unit, buckets })
     }
 
     fn add(&mut self, facts: &Facts, columns: &Columns, period: &Period, drilldown: &mut Drilldown) {
@@ -438,13 +448,82 @@ impl Series {
     }
 }
 
-fn boundary_after(at: Time, unit: &str, months: u32) -> Time {
-    let day = at.date_naive();
+/// The end of the point that holds `at`: the next full hour, or the next midnight that
+/// starts a day, week, month or year on the clock of the time zone.
+fn boundary_after(at: Time, unit: &str, months: u32, zone: Tz) -> Time {
+    let local = at.with_timezone(&zone);
+    let day = local.date_naive();
     let next = match unit {
+        "hour" => {
+            let past = TimeDelta::seconds(i64::from(local.minute() * 60 + local.second())) + TimeDelta::nanoseconds(i64::from(local.nanosecond()));
+            // A clock change can start a day between two full hours.
+            return (at + TimeDelta::hours(1) - past).min(boundary_after(at, "day", 0, zone));
+        }
         "day" => day.checked_add_days(Days::new(1)),
         "week" => day.checked_add_days(Days::new(7 - u64::from(day.weekday().num_days_from_monday()))),
         "month" => day.with_day(1).and_then(|day| day.checked_add_months(Months::new(months))),
         _ => day.with_ordinal(1).and_then(|day| day.checked_add_months(Months::new(months))),
     };
-    next.map_or(Time::MAX_UTC, |day| day.and_hms_opt(0, 0, 0).unwrap().and_utc())
+    next.map_or(Time::MAX_UTC, |day| start_of(day, zone))
+}
+
+/// The first moment of a day. A clock change can skip midnight, or even the whole day.
+fn start_of(day: NaiveDate, zone: Tz) -> Time {
+    let midnight = day.and_hms_opt(0, 0, 0).unwrap();
+    (0..=48 * 4).find_map(|quarter| match zone.from_local_datetime(&(midnight + TimeDelta::minutes(15 * quarter))) {
+        MappedLocalTime::Single(at) | MappedLocalTime::Ambiguous(at, _) => Some(at.to_utc()),
+        MappedLocalTime::None => None,
+    }).unwrap_or_else(|| midnight.and_utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(zone: &str, unit: &str, since: &str, until: &str) -> Vec<Time> {
+        let (mut at, until) = (time(since).unwrap(), time(until).unwrap());
+        let mut found = vec![at];
+        while at < until {
+            let next = boundary_after(at, unit, 1, zone.parse().unwrap()).min(until);
+            assert!(next > at, "{zone} {unit} {at}");
+            at = next;
+            found.push(at);
+        }
+        found
+    }
+
+    #[test]
+    fn points_follow_the_clock_of_the_time_zone() {
+        // The clock goes forward on March 9 and back on November 2.
+        for (since, until, hours) in [
+            ("2025-03-08T08:00:00Z", "2025-03-09T08:00:00Z", 24),
+            ("2025-03-09T08:00:00Z", "2025-03-10T07:00:00Z", 23),
+            ("2025-11-02T07:00:00Z", "2025-11-03T08:00:00Z", 25),
+        ] {
+            assert_eq!(points("America/Los_Angeles", "day", since, until).len(), 2, "one day from {since}");
+            assert_eq!(points("America/Los_Angeles", "hour", since, until).len(), hours + 1);
+        }
+        let quarter = points("Asia/Kathmandu", "hour", "2025-01-01T00:00:00Z", "2025-01-01T02:00:00Z");
+        assert_eq!(quarter[1], time("2025-01-01T00:15:00Z").unwrap(), "a full hour there is not one in UTC");
+        assert_eq!(points("America/Los_Angeles", "week", "2025-03-05T12:00:00Z", "2025-03-12T12:00:00Z")[1], time("2025-03-10T07:00:00Z").unwrap());
+        assert_eq!(points("America/Los_Angeles", "month", "2025-03-05T12:00:00Z", "2025-04-05T12:00:00Z")[1], time("2025-04-01T07:00:00Z").unwrap());
+    }
+
+    #[test]
+    fn each_day_starts_on_an_hour_point_through_every_clock_change() {
+        for (zone, since, until) in [
+            ("America/Los_Angeles", "2025-03-07T10:20:30.456Z", "2025-03-12T00:00:00Z"),
+            ("America/Los_Angeles", "2025-10-31T10:20:30.456Z", "2025-11-04T00:00:00Z"),
+            ("Australia/Lord_Howe", "2025-04-04T00:00:00Z", "2025-04-08T00:00:00Z"),   // Back by 30 minutes.
+            ("Australia/Lord_Howe", "2025-10-03T00:00:00Z", "2025-10-07T00:00:00Z"),
+            ("Africa/Cairo", "2025-04-23T00:00:00Z", "2025-04-27T00:00:00Z"),          // No midnight.
+            ("America/Havana", "2025-10-31T00:00:00Z", "2025-11-04T00:00:00Z"),        // Midnight comes twice.
+            ("America/Sao_Paulo", "2018-02-16T00:00:00Z", "2018-02-20T00:00:00Z"),     // From midnight back to 23:00.
+            ("Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z"),          // A missing day.
+        ] {
+            let hours = points(zone, "hour", since, until);
+            assert!(points(zone, "day", since, until).iter().all(|day| hours.contains(day)), "{zone} {since}");
+            assert!(hours.windows(2).all(|pair| pair[1] - pair[0] <= TimeDelta::hours(1)));
+        }
+    }
 }
