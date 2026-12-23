@@ -138,6 +138,15 @@ export const ArchivedNote = (props: { what: string; at: string; children?: JSX.E
 /** A small menu of actions that closes when focus or the pointer leaves it. */
 export function Menu(props: { label: string; face?: JSX.Element; children: JSX.Element }) {
   let details!: HTMLDetailsElement;
+  const [up, setUp] = createSignal(false);
+  /** Upward if there is no room below on the screen, but above. */
+  const place = () => {
+    setUp(false);
+    if (!details.open) return;
+    const [button, items] = [details.querySelector("summary")!, details.querySelector(".menu-items")!].map((e) => e.getBoundingClientRect()) as [DOMRect, DOMRect];
+    const room = details.closest(".scroll")?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight };
+    setUp(items.bottom > room.bottom && button.top - items.height > room.top);
+  };
   const close = (e: Event) => details.open && !details.contains(e.target as Node) && (details.open = false);
   document.addEventListener("pointerdown", close);
   document.addEventListener("focusin", close);
@@ -146,7 +155,7 @@ export function Menu(props: { label: string; face?: JSX.Element; children: JSX.E
     document.removeEventListener("focusin", close);
   });
   return (
-    <details class="menu" ref={details} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
+    <details class="menu" classList={{ up: up() }} ref={details} onToggle={place} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
       <summary aria-label={props.label} title={props.label}>{props.face ?? "⋯"}</summary>
       {/* First, so that a dialog opened from here gives the focus back to the menu. */}
       <div class="menu-items" on:click={{ capture: true, handleEvent: () => { details.querySelector("summary")!.focus(); details.open = false; } }}>{props.children}</div>

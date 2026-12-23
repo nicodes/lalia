@@ -1,197 +1,83 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { ApiError, call, type Channel, type Message, type Page, type User } from "./api";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
 import { live, onChange } from "./live";
-import { extend, follow, holds, join, quotes, type Range } from "./range";
-import { Actions, ArchivedNote, attempt, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
-
-const PAGE = 50;
+import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
+import { type Part, View } from "./view";
 
 export function ChannelPage() {
   const params = useParams<{ name: string; message?: string }>();
   const [search] = useSearchParams<{ m?: string }>();
   const navigate = useNavigate();
-  /** What the address leads to. The message decides the channel, which may have another name by now. */
-  const [place, setPlace] = createSignal<{ name: string; message?: number; missing?: string }>();
-  const channel = live(() => place()?.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
-  const [range, setRange] = createSignal<Range>();
-  const messages = () => range()?.messages;
-  /** The message of the address, while the daemon could not say what it is. */
-  const [unknown, setUnknown] = createSignal<string>();
-  let scroller!: HTMLDivElement;
+  const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
+  const [part, setPart] = createSignal<Part>();
+  const [missing, setMissing] = createSignal<number>();
+  const [failed, setFailed] = createSignal(false);
+  let scroller: HTMLDivElement | undefined;
 
-  const id = createMemo(() => channel.value()?.id);
-  const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  const toEnd = () => queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight));
+  const atEnd = () => !scroller?.isConnected || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const toEnd = () => scroller && (scroller.scrollTop = scroller.scrollHeight);
   // A notice above takes room; keep the newest message in sight.
   const room = new ResizeObserver(() => atEnd() && toEnd());
   onCleanup(() => room.disconnect());
-  const list = (args: object) => call<Page<Message>>("message.list", { channel: String(id()), limit: PAGE, full: true, ...args });
 
-  // Answers can arrive late and in any order. Two rules keep them apart:
-  // an answer counts only in the view it was asked for, and it joins the range by message ID.
-  let turn = 0;
-  /** The view: a channel and an address. */
-  const view = () => `${turn}/${id()}`;
-  // Counts redactions, so that text fetched before one is never shown after it.
-  let redactions = 0;
-  const steady = async <T,>(fetch: () => Promise<T>, same: () => unknown = () => redactions): Promise<T> => {
-    for (;;) {
-      const before = same();
-      const found = await fetch();
-      if (before === same()) return found;
-    }
+  /** Run something that changes the list, and keep the first message in sight where it is. */
+  const still = (change: () => void) => {
+    const top = scroller?.getBoundingClientRect().top ?? 0;
+    const row = [...scroller?.querySelectorAll(".message") ?? []].find((e) => e.getBoundingClientRect().bottom > top);
+    const [id, was] = [row?.id, row?.getBoundingClientRect().top ?? 0];
+    change();
+    const now = id && document.getElementById(id)?.getBoundingClientRect().top;
+    if (now && scroller) scroller.scrollTop += now - was;
   };
-  /** For what every view needs: ask again if the view changed meanwhile. */
-  const current = <T,>(fetch: () => Promise<T>) => steady(fetch, () => `${redactions}/${view()}`);
-
-  /** What came live while an answer was on its way, which may be older. */
-  const fresh = new Map<number, Message>();
-  let asking = 0;
-  const meanwhile = async <T,>(work: () => Promise<T>) => {
-    asking++;
-    try {
-      return await work();
-    } finally {
-      if (!--asking) fresh.clear();
-    }
-  };
-  const put = (next: Range) => setRange(join(next, [...fresh.values()]));
-
-  /** Where the messages end that surely have no gap before them, until a catch-up succeeds. */
-  let resume: number | undefined;
-  let failed = false;
-  let loading: Promise<boolean> | undefined;
-  /** Show the newest messages, or the ones around a message somebody linked to. Says whether it did. */
-  const load = (around?: number) => (loading = meanwhile(async () => {
-    const mine = view();
-    const found = await attempt(() => steady(async () => {
-      const before = await list(around ? { before: around + 1 } : {});
-      const after = around ? await list({ after: around, order: "asc" }) : undefined;
-      return { messages: [...before.data.reverse(), ...(after?.data ?? [])], earlier: !!before.next_cursor, later: !!after?.next_cursor };
-    }));
-    if (mine !== view()) return false;
-    failed = !found;
-    if (!found) return false;
-    resume = undefined;
-    put(found);
-    return true;
-  }));
-
-  /** Bring the view to what its address says. */
-  const show = async () => {
-    const [to, mine] = [place(), view()];
-    if (!id() || !to) return;
-    if (!to.message) return void ((!range() || range()!.later) && await load() && mine === view() && toEnd());
-    if (!messages()?.some((m) => m.id === to.message) && !(await load(to.message))) return;
-    if (mine === view()) point(`message-${to.message}`);
-  };
-
-  const resolve = async () => {
-    const [name, message, mine] = [params.name, params.message, turn];
-    setUnknown(undefined);
-    const wanted = Number(message);
-    if (!message || messages()?.some((m) => m.id === wanted && m.channel === name)) return setPlace({ name, message: message ? wanted : undefined });
-    const found = await call<Message>("message.view", { id: wanted }).catch((e: ApiError) => e);
-    if (mine !== turn) return;
-    if (found instanceof ApiError) return found.code === "NOT_FOUND" || found.code === "INVALID_INPUT" ? setPlace({ name, missing: message }) : setUnknown(message);
-    if (found.channel !== name) return navigate(toMessage(found.channel, wanted), { replace: true });
-    setPlace({ name, message: wanted });
-  };
-
+  const view = new View(call, {
+    atEnd,
+    show: (next, to) => {
+      if (to === undefined) return still(() => setPart(next));
+      setPart(next);
+      if (to === "end") toEnd();
+      else point(`message-${to}`);
+    },
+    point: (id) => point(`message-${id}`),
+    missing: setMissing,
+    elsewhere: (name, id) => navigate(toMessage(name, id), { replace: true }),
+    failed: setFailed,
+  });
   createEffect(on(() => [params.name, params.message, search.m] as const, ([name, message, old]) => {
-    turn++;
-    failed = false;
     // The form of older links.
     if (!message && old) return navigate(toMessage(name, Number(old)), { replace: true });
-    void resolve();
+    setMissing(undefined);
+    view.go({ name, message: message ? Number(message) : undefined });
   }));
-  createEffect(on(() => [id(), place()] as const, ([now], before) => {
-    if (before?.[0] !== now) setRange(undefined);
-    void show();
-  }));
-
-  /** Fetch what is on screen again, quotes included, and what came after it, without moving anybody who is reading back. */
-  const catchUp = () => meanwhile(async () => {
-    const found = await current(async () => {
-      const now = range();
-      if (!id() || !now) return;
-      const shown: Message[] = [];
-      for (let before = (messages()!.at(-1)?.id ?? 0) + 1; before > (messages()![0]?.id ?? before);) {
-        const page = await list({ before });
-        shown.push(...page.data);
-        if (!page.next_cursor) break;
-        before = page.data.at(-1)!.id;
-      }
-      resume ??= messages()!.at(-1)?.id;
-      return { shown: shown.filter((m) => now.messages.some((n) => n.id === m.id)), newer: now.later ? undefined : await list({ ...(resume ? { after: resume } : {}), order: "asc" }) };
-    }).catch(() => undefined);
-    if (!found || !range()) return;
-    const [end, more] = [atEnd() && !place()?.message, !!found.newer?.next_cursor];
-    resume = undefined;
-    // Somebody who follows the channel wants its newest messages, not the ones they missed first.
-    if (more && end) return void (await load() && toEnd());
-    const joined = join(range()!, found.shown);
-    put(found.newer ? follow(joined, found.newer.data, more) : joined);
-    if (end) toEnd();
+  onChange((change) => {
+    if (change.type === "hello" || change.type === "redacted") view.changed("other");
+    // Until the channel is known, each message can be one of it.
+    else if (change.type === "message" && (!channel.value() || change.channel_id === channel.value()!.id)) view.changed("message");
   });
-
-  onChange(async (change) => {
-    if (change.type === "redacted") {
-      redactions++;
-      fresh.clear();
-      return catchUp();
-    }
-    if (change.type === "hello") {
-      if (unknown()) return resolve();
-      // What was asked before the connection was there can miss what was written in between.
-      await loading;
-      return failed ? show() : catchUp();
-    }
-    if (change.type !== "message" || change.channel_id !== id()) return;
-    const matters = () => asking || (range() && (holds(range()!, change.id!) || quotes(range()!, change.id!)));
-    if (!matters()) return;
-    const message = await current(() => call<Message>("message.view", { id: change.id })).catch(() => undefined);
-    if (!message || message.channel_id !== id()) return;
-    if (asking) fresh.set(message.id, message);
-    if (!range()) return;
-    const [end, last] = [atEnd(), messages()!.at(-1)?.id];
-    setRange(join(range()!, [message]));
-    if (end && messages()!.at(-1)?.id !== last) toEnd();
-  });
-
-  const loadEarlier = () => attempt(() => meanwhile(async () => {
-    const mine = view();
-    const page = await steady(() => list({ before: messages()![0]!.id }));
-    if (mine !== view()) return;
-    const height = scroller.scrollHeight - scroller.scrollTop;
-    put(extend(range()!, page.data, !!page.next_cursor));
-    queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight - height));
-  }));
 
   return (
-    <Show when={!channel.error()} fallback={<Failure error={channel.error()!} what="channel" retry={channel.refresh} />}>
+    <Show when={!channel.error() || part()} fallback={<Failure error={channel.error()!} what="channel" retry={() => { void channel.refresh(); view.changed("other"); }} />}>
       <header class="bar">
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
         <Show when={channel.value()?.members?.length || channel.value()?.subscribers?.length}><Members names={channel.value()!.members ?? []} subscribers={channel.value()!.subscribers ?? []} /></Show>
       </header>
-      <Show when={place()?.missing}>{(m) => <p class="notice archived-note">There is no message {m()}.</p>}</Show>
-      <Show when={unknown()}>{(m) => <p class="notice archived-note"><span>Message {m()} did not load. Lalia tries again when the connection is back.</span><button class="link" onClick={resolve}>Try again</button></p>}</Show>
+      <Show when={missing()}>{(id) => <p class="notice archived-note">There is no message {id()}.</p>}</Show>
+      <Show when={failed()}><p class="notice archived-note"><span>{params.message ? `Message ${params.message}` : "The channel"} did not load. Lalia tries again when the connection is back.</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
-        <Show when={range()?.earlier}><button class="link more" onClick={loadEarlier}>Show earlier messages</button></Show>
-        <Show when={messages()}>
-          {(all) => (
+        <Show when={part()?.earlier}><button class="link more" onClick={() => view.earlier()}>Show earlier messages</button></Show>
+        <Show when={part()}>
+          {(shown) => (
             <ol class="messages">
-              <For each={all()} fallback={<Empty title="Nothing here yet"></Empty>}>
-                {(m, i) => <Row message={m} previous={all()[i() - 1]} onJump={(target) => (params.message === String(target) ? void show() : navigate(toMessage(channel.value()!.name, target)))} />}
+              <For each={shown().messages} fallback={<Empty title="Nothing here yet"></Empty>}>
+                {(m, i) => <Row message={m} previous={shown().messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />}
               </For>
             </ol>
           )}
         </Show>
-        <Show when={range()?.later}><button class="link more" onClick={() => (params.message ? navigate(`/c/${params.name}`) : void show())}>Go to the newest messages</button></Show>
+        <Show when={part()?.later}><button class="link more" onClick={() => (params.message ? navigate(`/c/${params.name}`) : view.go({ name: params.name }))}>Go to the newest messages</button></Show>
       </div>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>

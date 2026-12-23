@@ -197,7 +197,7 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .menu summary { list-style: none; cursor: pointer; font-weight: 700; border-radius: var(--radius); }
 .menu summary::-webkit-details-marker { display: none; }
 .menu-items { position: absolute; z-index: 5; right: 0; top: 100%; display: grid; min-width: 10rem; padding: 0.3rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); box-shadow: 0 8px 24px rgb(0 0 0 / 0.2); }
-.message:last-child:not(:nth-child(-n + 4)) .menu-items { top: auto; bottom: 100%; }
+.menu.up .menu-items { top: auto; bottom: 100%; }
 .menu-items button { border: 0; background: none; padding: 0.38rem 0.6rem; text-align: left; font-size: 0.92rem; }
 .menu-items button:hover:not(:disabled), .menu-items a:hover { background: var(--wash); }
 .menu-items a { display: flex; align-items: center; gap: 0.55rem; padding: 0.3rem 0.6rem; border-radius: 5px; }
