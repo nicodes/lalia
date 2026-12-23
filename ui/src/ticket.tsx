@@ -87,13 +87,9 @@ export function TicketPage() {
 
           <aside class="facts">
             <dl>
-              <dt>Column</dt>
+              <dt>Status</dt>
               <dd>{t().column}
                 <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
-              </dd>
-              <dt>Assignee</dt>
-              <dd>
-                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/a/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
               </dd>
               <Show when={t().tags.length}>
                 <dt>Tags</dt>
@@ -101,6 +97,10 @@ export function TicketPage() {
                   <For each={t().tags}>{(tag) => <A class="tag" href={`${t().archived_at ? `/tickets?archived=1&board=${t().board_id}&` : `/b/${t().board_id}?`}tags=${encodeURIComponent(tag)}`} title="Show tickets with this tag">{tag}</A>}</For>
                 </dd>
               </Show>
+              <dt>Assignee</dt>
+              <dd>
+                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/a/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
+              </dd>
               <Show when={!t().redacted_at}>
                 <WorkFacts ticket={t().id} />
               </Show>
@@ -123,7 +123,7 @@ export function describe(e: Pick<TicketEvent, "type" | "data">): string {
   switch (e.type) {
     case "created": return d.assignee ? `created it for ${d.assignee}` : "created it";
     case "updated": return `edited the ${d.fields!.join(" and ")}`;
-    case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `moved it from ${d.from} to ${d.to}`;
+    case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`;
     case "claimed": return "claimed it";
     case "released": return d.automatic ? "is no longer the assignee, since people only read" : "released it";
     case "assigned": return `assigned it to ${d.to}`;
