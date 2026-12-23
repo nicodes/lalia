@@ -216,6 +216,27 @@ button.quote:hover { border-color: var(--link); }
 .suggestions li[aria-selected="true"] { background: var(--wash); }
 .suggestions small { margin-left: auto; }
 
+/* Attached files */
+.pictures, .files { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.pictures { margin-top: 0.5rem; }
+.files:not(:empty) { flex-direction: column; gap: 0.25rem; margin-top: 0.4rem; }
+.files li { display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.picture { display: grid; place-items: center; width: 200px; height: 126px; padding: 0; overflow: hidden; background: var(--wash); white-space: normal; }
+.single .picture { width: min(320px, 100%); height: 200px; }
+.pictures li { max-width: 100%; }
+.picture img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.file { display: flex; align-items: center; gap: 0.5rem; min-width: 0; max-width: 100%; padding: 0.15rem 0.5rem 0.15rem 0; border: 0; background: none; font-weight: 500; text-align: left; }
+.file .glyph { color: var(--soft); }
+.file-name { min-width: 0; overflow-wrap: anywhere; white-space: normal; color: var(--link); }
+.file:hover .file-name { text-decoration: underline; }
+.file small { flex: none; font-weight: 400; }
+dialog.wide { width: fit-content; max-width: min(78rem, calc(100vw - 2rem)); }
+.wide header { gap: 1rem; }
+.wide h2 { min-width: 0; overflow-wrap: anywhere; }
+.large { display: grid; place-items: center; min-width: min(30rem, 78vw); min-height: 12rem; border-radius: var(--radius); background: var(--wash); }
+.large img { display: block; max-width: 100%; max-height: calc(100dvh - 12rem); border-radius: var(--radius); }
+.picture-actions { align-items: center; margin-top: 0.8rem; }
+
 /* Boards */
 .board { flex: 1; display: flex; gap: 0.9rem; min-height: 0; padding: 1rem 1.4rem 0.6rem; overflow-x: auto; background: var(--ground); }
 /* Six of them fit beside the list on a usual screen. */
@@ -439,6 +460,8 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .scroll, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
   .members .menu summary span { display: none; }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .picture { width: 134px; height: 90px; }
+  .single .picture { height: 170px; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }
   .create select { flex: 1 1 9rem; }
