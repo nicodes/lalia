@@ -324,12 +324,14 @@ fn period_bounds_do_not_round_across_events() {
     count(&until["summary"]["created"], 0, 0);
     let since = board.stats(json!({ "since": at(1), "until": "2025-01-01T00:00:00.001Z" }));
     count(&since["summary"]["created"], 1, 1);
-    for name in ["since", "until"] {
-        let mut args = json!({ "board": "Workshop" });
-        args[name] = json!("2025-01-01T00:00:00.000500Z");
-        let error = board.store.call("board.stats", Some(&board.token), args).unwrap_err();
-        assert_eq!(error.code, "INVALID_INPUT");
-        assert_eq!(error.extra["argument"], name);
+    for bound in ["2025-01-01T00:00:00.000500Z", "2025-01-01T00:00:00.0000000001Z"] {
+        for name in ["since", "until"] {
+            let mut args = json!({ "board": "Workshop" });
+            args[name] = json!(bound);
+            let error = board.store.call("board.stats", Some(&board.token), args).unwrap_err();
+            assert_eq!(error.code, "INVALID_INPUT");
+            assert_eq!(error.extra["argument"], name);
+        }
     }
 }
 

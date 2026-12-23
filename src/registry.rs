@@ -767,14 +767,15 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         }
         Kind::Time | Kind::MillisecondTime => {
             let s = text.ok_or_else(|| bad("an RFC 3339 time"))?;
+            if param.kind == Kind::MillisecondTime && s.split_once('.').is_some_and(|(_, fraction)| {
+                fraction.bytes().take_while(u8::is_ascii_digit).skip(3).any(|digit| digit != b'0')
+            }) {
+                return Err(bad("a time with millisecond precision or less"));
+            }
             let time = chrono::DateTime::parse_from_rfc3339(s).map(|t| t.to_utc()).ok().or_else(|| {
                 chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|t| t.and_utc())
             });
-            let time = time.ok_or_else(|| bad("a time such as 2026-01-31T09:00:00Z or 2026-01-31"))?;
-            if param.kind == Kind::MillisecondTime && time.timestamp_subsec_nanos() % 1_000_000 != 0 {
-                return Err(bad("a time with millisecond precision or less"));
-            }
-            Ok(crate::store::stamp(time).into())
+            time.map(|t| crate::store::stamp(t).into()).ok_or_else(|| bad("a time such as 2026-01-31T09:00:00Z or 2026-01-31"))
         }
     }
 }
