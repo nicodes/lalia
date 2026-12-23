@@ -1685,6 +1685,8 @@ fn a_new_agent_sees_the_notice_of_general_when_it_registers() {
     w.ok(&["--as", "atlas-1", "channel", "notice", "general", "Use few parallel jobs."]);
     let second = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     assert_eq!((&second["notice"]["body"], &second["notice"]["author"]), (&json!("Use few parallel jobs."), &json!("atlas-1")));
+    let few = w.ok(&["auth", "register", "atlas", "--model", "unknown", "--fields", "username"]);
+    assert_eq!(few["notice"], second["notice"], "an agent sees it only now, like its login");
     w.ok(&["--as", "atlas-2", "channel", "notice", "general", "--clear"]);
     assert!(w.ok(&["auth", "register", "atlas", "--model", "unknown"]).get("notice").is_none());
 }

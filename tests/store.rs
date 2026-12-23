@@ -2281,6 +2281,7 @@ fn a_channel_has_one_notice_that_wakes_nobody() {
     let answers = [iris.ok("channel.notices", json!({ "channel": "general" })), atlas.ok("channel.notice", secret)];
     assert!(answers.iter().all(|answer| !answer.to_string().contains("zeppelin")), "{answers:?}");
     assert!(answers[0]["data"][0]["redacted_at"].is_string());
+    assert_eq!(answers[1]["notice"], Value::Null, "a repeated answer agrees with the channel");
     atlas.ok("channel.archive", lobby);
     assert_eq!(hermes.err("channel.notice", json!({ "channel": "lobby", "text": "late" })).code, "CONFLICT");
 }

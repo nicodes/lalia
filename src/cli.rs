@@ -447,6 +447,7 @@ impl Call<'_> {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
                     map.retain(|k, value| fields.contains(&k.as_str()) || k == "inbox"
+                        || (self.command.path == "auth register" && k == "notice")
                         || (matches!(self.command.path, "init" | "auth register" | "auth migrate" | "auth rotate")
                             && matches!(k.as_str(), "login" | "passcode") && value.is_string()));
                 }
