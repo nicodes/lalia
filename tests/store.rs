@@ -90,7 +90,7 @@ impl User<'_> {
 const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
-const DROP_TRANSCRIPT_LINKS: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor;";
+const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 
 fn counts(w: &World) -> Vec<i64> {
     TABLES.iter().map(|t| w.count(t)).collect()
@@ -241,6 +241,85 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     assert!(all.iter().any(|row| row["body"] == "Visible" && row["comment_id"] == 2));
     assert!(all.iter().any(|row| row["body"].is_null() && row["message_id"] == 1));
     assert!(all.iter().any(|row| row["body"].is_null() && row["comment_id"] == 1));
+}
+
+#[test]
+fn ticket_work_reads_the_common_git_dir_and_never_replays_a_commit() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let w = World::new("ticket-work");
+    let atlas = w.agent("atlas");
+    let owner = w.admin("owner");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    let checkout = w.dir.join("check out");
+    let common = checkout.join(".git");
+    let gitdir = common.join("worktrees/next");
+    let worktree = w.dir.join("next");
+    let loose = common.join("refs/heads/feature/topic");
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+    fs::write(&loose, format!("{first}\n")).unwrap();
+    let ticket = json!({ "id": 1 });
+    let view = || atlas.ok("ticket.work.view", ticket.clone());
+    assert!(view()["state"].is_null());
+    for invalid in [
+        json!({ "id": 1, "pr": "file:///etc/hosts" }),
+        json!({ "id": 1, "pr": "https://user:password@example.org/pull/1" }),
+        json!({ "id": 1, "repo": worktree, "branch": "../feature" }),
+    ] {
+        assert_eq!(atlas.err("ticket.work.set", invalid).code, "INVALID_INPUT");
+    }
+    let set = json!({ "id": 1, "repo": worktree, "branch": "feature/topic", "pr": "https://example.org/pull/1", "idempotency_key": "work" });
+    assert_eq!(owner.err("ticket.work.set", set.clone()).code, "FORBIDDEN");
+    let saved = atlas.ok("ticket.work.set", set.clone());
+    assert!(saved.get("commit").is_none());
+    assert_eq!(saved["repo"], json!(checkout));
+    assert_eq!(view()["commit"], first);
+
+    fs::remove_file(worktree.join(".git")).unwrap();
+    fs::remove_file(&loose).unwrap();
+    fs::write(common.join("packed-refs"), format!("# pack-refs\n{second} refs/heads/feature/topic\n")).unwrap();
+    assert_eq!(view()["commit"], second, "a removed worktree does not remove its common ref");
+    fs::write(&loose, "invalid\n").unwrap();
+    assert_eq!(view()["state"], "unresolved", "do not fall back to an older packed value");
+    assert!(view()["commit"].is_null());
+    fs::remove_file(&loose).unwrap();
+    fs::remove_file(common.join("packed-refs")).unwrap();
+    let outside = w.dir.join("outside");
+    fs::write(&outside, first).unwrap();
+    symlink(&outside, &loose).unwrap();
+    assert_eq!(view()["state"], "unresolved");
+    fs::remove_file(&loose).unwrap();
+    assert_eq!(view()["state"], "branch_missing");
+    fs::rename(&checkout, w.dir.join("moved")).unwrap();
+    assert_eq!(view()["state"], "repo_missing");
+    assert!(view()["commit"].is_null());
+
+    atlas.ok("ticket.archive", ticket.clone());
+    assert_eq!(atlas.err("ticket.work.clear", ticket.clone()).code, "CONFLICT");
+    atlas.ok("ticket.restore", ticket.clone());
+    let pr = atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/2" }));
+    assert_eq!(view()["pr"], pr["pr"]);
+    assert!(view()["state"].is_null());
+    atlas.ok("ticket.work.clear", ticket.clone());
+    assert!(view()["pr"].is_null());
+    atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/3" }));
+    owner.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
+    assert!(view()["pr"].is_null());
+    let replayed = atlas.ok("ticket.work.set", set);
+    assert!(replayed["repo"].is_null() && replayed["branch"].is_null() && replayed["pr"].is_null());
+    let history = atlas.ok("ticket.history", ticket);
+    for event in history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "work_set") {
+        assert_eq!(event["data"], json!({ "branch": null, "pr": null }));
+    }
 }
 
 /// A08
@@ -437,7 +516,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
-        db.execute_batch(DROP_TRANSCRIPT_LINKS).unwrap();
+        db.execute_batch(DROP_LATER_TABLES).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         assert_eq!(read(&db).1, before.1);
@@ -449,7 +528,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -907,7 +986,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
-    w.sql(DROP_TRANSCRIPT_LINKS);
+    w.sql(DROP_LATER_TABLES);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
         UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';
         UPDATE idempotency SET result = json_remove(result, '$.description', '$.archived_count') WHERE op = 'column.update';

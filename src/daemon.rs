@@ -229,6 +229,7 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
                 store.reset_passcode(token.as_deref(), args.str("username"))?
             }
             "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
+            "ticket.work" => store.call("ticket.work.view", token.as_deref(), input)?,
             _ => store.call(&op, token.as_deref(), input)?,
         })
     });

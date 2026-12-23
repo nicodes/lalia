@@ -4,6 +4,7 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod files;
+mod git_refs;
 pub mod mentions;
 pub mod registry;
 pub mod store;

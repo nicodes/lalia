@@ -1,10 +1,7 @@
 //! Read the Claude JSONL format in place. All file offsets refer to complete lines.
 
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -13,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid, not_found};
+use crate::files::open_at_read;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const LINK_SCAN_BYTES: u64 = 8 * 1024 * 1024;
@@ -46,29 +44,14 @@ impl Location {
     }
 }
 
-fn open_at(directory: &File, component: &std::ffi::OsStr, is_directory: bool) -> io::Result<File> {
-    let name = CString::new(component.as_bytes())?;
-    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    if is_directory {
-        flags |= libc::O_DIRECTORY;
-    }
-    // SAFETY: the directory and C string remain live for the call, and a successful
-    // open returns a new descriptor owned by this function.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
 fn open_under(home: &Path, relative: &Path) -> io::Result<File> {
     let mut directory = File::open(home)?;
     for part in [".claude", "projects"] {
-        directory = open_at(&directory, part.as_ref(), true)?;
+        directory = open_at_read(&directory, part.as_ref(), true)?;
     }
     let mut parts = relative.components().peekable();
     while let Some(Component::Normal(name)) = parts.next() {
-        let child = open_at(&directory, name, parts.peek().is_some())?;
+        let child = open_at_read(&directory, name, parts.peek().is_some())?;
         if parts.peek().is_none() {
             return Ok(child);
         }

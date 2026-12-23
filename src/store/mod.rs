@@ -29,7 +29,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -180,6 +180,9 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.comment" => boards::comment,
         "ticket.comments" => boards::comments,
         "ticket.history" => boards::history,
+        "ticket.work.view" => boards::work,
+        "ticket.work.set" => boards::set_work,
+        "ticket.work.clear" => boards::clear_work,
         "ticket.tag" => boards::tag,
         "ticket.archive" => boards::archive_ticket,
         "ticket.restore" => boards::restore_ticket,
@@ -232,6 +235,9 @@ impl Store {
         }
         if version < 6 {
             tx.execute_batch(include_str!("migrations/0006_transcript_links.sql"))?;
+        }
+        if version < 7 {
+            tx.execute_batch(include_str!("migrations/0007_ticket_work.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;

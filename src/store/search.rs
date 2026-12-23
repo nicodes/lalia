@@ -57,6 +57,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     if kind == "ticket" {
         ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
+        ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [id])?;
     }
     ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
 
@@ -109,6 +110,11 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
              WHERE ticket_id = ?1 AND type = 'tagged' AND created_at <= ?2",
             params![id, until],
         )?;
+        tx.execute(
+            "UPDATE ticket_events SET data = '{\"branch\":null,\"pr\":null}'
+             WHERE ticket_id = ?1 AND type = 'work_set' AND created_at <= ?2",
+            params![id, until],
+        )?;
     }
     Ok(())
 }
@@ -133,7 +139,8 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
     }
     if result["id"] == id {
         let Some(fields) = result.as_object_mut() else { return false };
-        for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])), ("tags", json!([]))] {
+        for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])), ("tags", json!([])),
+            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null)] {
             if let Some(value) = fields.get_mut(name) {
                 *value = erased;
             }

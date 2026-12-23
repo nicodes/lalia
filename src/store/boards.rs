@@ -395,6 +395,91 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(load(ctx, args.id())?.json)
 }
 
+pub fn work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    use crate::git_refs::{Commit, commit};
+
+    let ticket = load(ctx, args.id())?;
+    let Some((repo, common, device, inode, branch, pr)) = ctx.tx.query_row(
+        "SELECT repo, common_dir, device, inode, branch, pr FROM ticket_work WHERE ticket_id = ?1", [ticket.id],
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+    ).optional()? else {
+        return Ok(json!({ "repo": null, "branch": null, "pr": null, "commit": null, "state": null }));
+    };
+    let (current, state) = match (&common, device, inode, &branch) {
+        (Some(common), Some(device), Some(inode), Some(branch)) => match commit(Path::new(common), device, inode, branch) {
+            Commit::Current(id) => (Some(id), Some("current")),
+            Commit::BranchMissing => (None, Some("branch_missing")),
+            Commit::RepoMissing => (None, Some("repo_missing")),
+            Commit::Unresolved => (None, Some("unresolved")),
+        },
+        _ => (None, None),
+    };
+    Ok(json!({ "repo": repo, "branch": branch, "pr": pr, "commit": current, "state": state }))
+}
+
+fn editable_work(ctx: &Ctx, id: i64) -> Res<Ticket> {
+    if ctx.me.human {
+        return Err(Error::new("FORBIDDEN", "Set ticket work through your main agent."));
+    }
+    let ticket = load(ctx, id)?;
+    ticket.require_active()?;
+    if !ticket.json["redacted_at"].is_null() {
+        return Err(Error::new("CONFLICT", "A redacted ticket cannot carry a branch or pull request."));
+    }
+    Ok(ticket)
+}
+
+pub fn set_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = editable_work(ctx, args.id())?;
+    let (repo, branch, pr) = (args.opt("repo"), args.opt("branch"), args.opt("pr"));
+    if branch.is_none() && pr.is_none() {
+        return Err(invalid("Give a branch or a pull request; use `ticket work clear` to remove them."));
+    }
+    if let Some(url) = pr {
+        let valid = url.parse::<axum::http::Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https")) && !url.contains('\\') &&
+                uri.authority().is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+        });
+        if !valid {
+            return Err(invalid("A pull request must be an HTTP or HTTPS link without credentials.").with("argument", "pr"));
+        }
+    }
+    let (checkout, common, device, inode) = match (repo, branch) {
+        (Some(repo), Some(branch)) => {
+            if !crate::git_refs::valid_branch(branch) {
+                return Err(invalid("Use a valid Git branch name.").with("argument", "branch"));
+            }
+            let path = Path::new(repo);
+            if !path.is_absolute() {
+                return Err(invalid("Use an absolute path to the local repository.").with("argument", "repo"));
+            }
+            let found = crate::git_refs::repository(path).map_err(|_| invalid("No readable Git repository at that path.").with("argument", "repo"))?;
+            let owned_path = |path: std::path::PathBuf| path.into_os_string().into_string().map_err(|_| invalid("This repository path is not UTF-8.").with("argument", "repo"));
+            (Some(owned_path(found.checkout)?), Some(owned_path(found.common)?), Some(found.device), Some(found.inode))
+        }
+        (None, None) => (None, None, None, None),
+        _ => return Err(invalid("A branch and its repository must be set together.")),
+    };
+    ctx.tx.execute(
+        "INSERT INTO ticket_work (ticket_id, repo, common_dir, device, inode, branch, pr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(ticket_id) DO UPDATE SET repo=excluded.repo, common_dir=excluded.common_dir, device=excluded.device,
+           inode=excluded.inode, branch=excluded.branch, pr=excluded.pr",
+        params![ticket.id, checkout, common, device, inode, branch, pr],
+    )?;
+    record(ctx, ticket.id, "work_set", json!({ "branch": branch, "pr": pr }))?;
+    // A retry can replay this metadata. Only a fresh read returns a current commit.
+    Ok(json!({ "id": ticket.id, "repo": checkout, "branch": branch, "pr": pr }))
+}
+
+pub fn clear_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = editable_work(ctx, args.id())?;
+    if ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [ticket.id])? > 0 {
+        record(ctx, ticket.id, "work_cleared", json!({}))?;
+    }
+    Ok(json!({ "id": ticket.id, "repo": null, "branch": null, "pr": null }))
+}
+
 pub fn update_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;

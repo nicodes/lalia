@@ -2,6 +2,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -127,6 +129,21 @@ pub fn open_private(path: &Path, append: bool) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).append(append).create(true).truncate(false).mode(0o600).open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
+}
+
+/// Open one component relative to a directory, without following links or blocking on a FIFO.
+pub(crate) fn open_at_read(directory: &File, component: &std::ffi::OsStr, is_directory: bool) -> io::Result<File> {
+    let name = std::ffi::CString::new(component.as_bytes())?;
+    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if is_directory {
+        flags |= libc::O_DIRECTORY;
+    }
+    // SAFETY: both arguments remain live for the call; a successful open returns a new descriptor.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Replace a private file in one step, so a reader never sees half of it.

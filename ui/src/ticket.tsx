@@ -3,6 +3,7 @@ import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { all, call, type Board, type Comment, type Delivery, type Ticket, type TicketEvent } from "./api";
 import { live } from "./live";
 import { TagField } from "./tags";
+import { WorkFacts } from "./work";
 import { ArchivedNote, attempt, Avatar, Composer, Failure, Markdown, Menu, REDACT_WARNING, sayDelivery, Time, useSession } from "./shared";
 
 export function TicketPage() {
@@ -124,6 +125,9 @@ export function TicketPage() {
                   onChange={(_, { add, remove }) => act("ticket.tag", { add: add ? [add] : null, remove: remove ? [remove] : null })} />
               </dd>
               </Show>
+              <Show when={!t().redacted_at}>
+                <WorkFacts ticket={t().id} />
+              </Show>
               <dt>Created by</dt>
               <dd><span class="person"><Avatar name={t().created_by} />{t().created_by}</span></dd>
             </dl>
@@ -152,6 +156,8 @@ export function describe(e: Pick<TicketEvent, "type" | "data">): string {
       const said = [d.added?.length && `added ${d.added.join(", ")}`, d.removed?.length && `removed ${d.removed.join(", ")}`].filter(Boolean);
       return said.join(" and ") || "changed the tags";
     }
+    case "work_set": return `linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`;
+    case "work_cleared": return "removed the branch and PR";
     case "archived": return "archived it";
     case "restored": return "restored it";
     case "commented": return "commented";
