@@ -1,8 +1,9 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
+import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
 import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
 import { type Failed, type Part, View } from "./view";
@@ -95,8 +96,12 @@ export function ChannelPage() {
         <Show when={part()}>
           {(shown) => (
             <ol class="messages">
-              <For each={shown().messages} fallback={<Empty title="Nothing here yet"></Empty>}>
-                {(m, i) => <Row message={m} previous={shown().messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />}
+              {/* By ID: an open menu, or a pill that somebody reads, stays when its message changes. */}
+              <For each={shown().messages.map((m) => m.id)} fallback={<Empty title="Nothing here yet"></Empty>}>
+                {(id, i) => {
+                  const message = createMemo<Message>((before) => part()?.messages.find((m) => m.id === id) ?? before!);
+                  return <Row message={message()} previous={part()?.messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />;
+                }}
               </For>
             </ol>
           )}
@@ -169,6 +174,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Markdown text={m().body || (m().redacted_at ? "[redacted by an administrator]" : "")} />
             <Files files={m().files} />
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
+            <Reactions reactions={m().reactions} />
           </Show>
         </div>
         <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin} />

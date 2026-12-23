@@ -414,24 +414,24 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
 }
 
 /// Counts an open connection as listening until shortly after it closes.
-struct Listening(App, Actor, Duration, bool);
+struct Listening(App, Actor, Duration, bool, Option<String>);
 
 impl Listening {
-    fn start(app: &App, me: Actor, web: bool) -> Self {
-        app.store.connect(&me, web);
-        Self(app.clone(), me, GRACE, web)
+    fn start(app: &App, me: Actor, web: bool, types: Option<String>) -> Self {
+        app.store.connect_for(&me, web, types.clone());
+        Self(app.clone(), me, GRACE, web, types)
     }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let (app, me, grace, web) = (self.0.clone(), self.1.clone(), self.2, self.3);
+        let (app, me, grace, web, types) = (self.0.clone(), self.1.clone(), self.2, self.3, self.4.take());
         if grace.is_zero() {
-            return app.store.disconnect(&me, web);
+            return app.store.disconnect_for(&me, web, types);
         }
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            app.store.disconnect(&me, web);
+            app.store.disconnect_for(&me, web, types);
             let _ = tokio::task::spawn_blocking(move || app.store.save_last_seen(&me)).await;
         });
     }
@@ -465,7 +465,7 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             return Ok(batch);
         }
         let id = me.id;
-        listening.get_or_insert_with(|| Listening::start(&app, me, false));
+        listening.get_or_insert_with(|| Listening::start(&app, me, false, (!input["type"].is_null()).then(|| input["type"].to_string())));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -489,7 +489,7 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
     let (store, t) = (app.store.clone(), token.clone());
     let me = blocking(move || store.authenticate(t.as_deref())).await?;
     let id = me.id;
-    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true), true);
+    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true, None), true);
     let stream = futures_util::stream::unfold(state, move |(mut receiver, mut closing, live, first)| {
         let token = token.clone();
         async move {
@@ -682,6 +682,26 @@ mod tests {
         assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));
         assert!(w.online(&atlas, "hermes"));
         w.until(&atlas, "hermes", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_filtered_wait_listens_only_for_its_types() {
+        let w = World::new("filtered", Duration::from_secs(5));
+        let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
+        for (types, missed) in [("subscription", json!(["hermes"])), ("reply,mention", Value::Null)] {
+            let input = json!({ "after": 1000, "hold": 25, "once": true, "type": types });
+            let waiting = tokio::spawn(next(w.0.clone(), Some(hermes.clone()), input));
+            let me = w.0.store.authenticate(Some(&hermes)).unwrap();
+            while !w.0.store.is_listening(me.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
+            assert_eq!(sent["not_listening"], missed, "{types}");
+            waiting.abort();
+            while w.0.store.is_listening(me.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     /// The page asks for things by itself, so those requests must not outlast it.
