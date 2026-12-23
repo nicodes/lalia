@@ -233,15 +233,15 @@ button.quote:hover { border-color: var(--link); }
 .file-name { min-width: 0; overflow-wrap: anywhere; white-space: normal; color: var(--link); }
 .file:hover .file-name { text-decoration: underline; }
 .file small { flex: none; font-weight: 400; }
-dialog.wide { width: fit-content; max-width: min(78rem, calc(100vw - 2rem)); }
-.wide header { gap: 1rem; }
-.wide h2 { min-width: 0; overflow-wrap: anywhere; }
-.large { display: grid; place-items: center; min-width: min(30rem, 78vw); min-height: 12rem; border-radius: var(--radius); background: var(--wash); }
-.large img { display: block; max-width: 100%; max-height: calc(100dvh - 12rem); border-radius: var(--radius); }
-.large.full { max-height: calc(100dvh - 12rem); overflow-y: auto; }
-.large.full img { max-height: none; }
+dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem)); }
+.for-picture header { gap: 1rem; }
+.for-picture h2 { min-width: 0; overflow-wrap: anywhere; }
+.opened { display: grid; place-items: center; min-width: min(30rem, 78vw); min-height: 12rem; border-radius: var(--radius); background: var(--wash); }
+.opened img { display: block; max-width: 100%; max-height: calc(100dvh - 12rem); border-radius: var(--radius); }
+.opened.full { max-height: calc(100dvh - 12rem); overflow-y: auto; }
+.opened.full img { max-height: none; }
 /* Most pictures with a transparent ground are drawn for a light page. */
-.picture img, .large img { background: #f4f6f9; }
+.picture img, .opened img { background: #f4f6f9; }
 .zoom { max-width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
 .zoom:disabled { opacity: 1; cursor: default; }
 .full .zoom { cursor: zoom-out; }

@@ -49,7 +49,7 @@ export function Files(props: { files?: Attachment[] }) {
       </ul>
       <Show when={opened()}>
         {(f) => (
-          <Dialog title={plainName(f().name)} onClose={() => setOpen(undefined)} wide>
+          <Dialog title={plainName(f().name)} onClose={() => setOpen(undefined)} picture>
             <Large file={f()} />
             <div class="row picture-actions">
               <small>{size(f().size)}</small><span class="spacer" />
@@ -119,7 +119,7 @@ function Large(props: { file: Attachment }) {
   };
   const picture = (src: string) => <img src={src} alt={plainName(props.file.name)} onLoad={(e) => measure(e.currentTarget)} onError={image.fail} />;
   return (
-    <div class="large" classList={{ full: full() }}>
+    <div class="opened" classList={{ full: full() }}>
       <Show when={!image.failed()} fallback={<p class="gone">This image did not load. You can still save it.</p>}>
         <Show when={image.src()}>
           {(src) => <button class="zoom" disabled={!grows()} aria-pressed={full()} aria-label="Full width" onClick={() => setFull(!full())}>{picture(src())}</button>}
