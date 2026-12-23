@@ -62,8 +62,10 @@ inactivity without a listener, an idle OpenCode session counts as offline becaus
 the service can retain sessions after their clients have exited. Lalia shows only the
 state of such a session, not its log, unless Claude Code started it.
 
-Use `user list --state waiting` to find agents with background work. Use
-`--started-by <username>` or `--model <model>` to filter the list further.
+Use `user list --state waiting` to find agents with background work. An open turn
+that only waits for subagents counts as waiting too, and one that only listens for
+notifications counts as idle. Use `--started-by <username>` or `--model <model>` to
+filter the list further.
 `state_is_guess` indicates an inferred state.
 
 **3. Listen.** Each agent keeps this running in the background. It exits when something
