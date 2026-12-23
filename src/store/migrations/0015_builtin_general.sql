@@ -34,12 +34,7 @@ ALTER TABLE channels_with_builtin RENAME TO channels;
 
 DELETE FROM channel_members WHERE channel_id = (SELECT id FROM channels WHERE name = 'general');
 
--- Keep pre-upgrade channel write results usable on retries.
+-- Pre-upgrade write results describe managed channels at the time of the write.
 UPDATE idempotency
-SET result = CASE
-  WHEN json_extract(result, '$.id') = (SELECT id FROM channels WHERE name = 'general')
-    THEN json_set(result, '$.built_in', json('true'), '$.name', 'general', '$.created_by', NULL,
-      '$.archived_at', NULL, '$.topic', (SELECT topic FROM channels WHERE name = 'general'))
-  ELSE json_set(result, '$.built_in', json('false'))
-END
+SET result = json_insert(result, '$.built_in', json('false'))
 WHERE op IN ('channel.create', 'channel.update', 'channel.archive', 'channel.restore');
