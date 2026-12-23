@@ -66,6 +66,8 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
   const unread = () => missing()?.filter((u) => u.state === "unavailable").length ?? 0;
   /** Nobody can be read, so the number is not 0 but not known. */
   const blind = () => unread() > 0 && unread() === missing()!.length;
+  /** An older session of an agent cannot be read, so its number is too low. */
+  const low = () => !!missing()?.some((u) => u.note);
   const uncovered = () => (blind() ? undefined : missing()?.reduce((sum, u) => sum + (u.tokens?.total ?? 0), 0));
 
   /** An agent that reported little and has much left is as important as one that reported it. */
@@ -83,7 +85,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
         const take = (name: string, model: string | null) => { const i = left.findIndex((u) => u.username === name && u.model === model); return i < 0 ? undefined : left.splice(i, 1)[0]; };
         const link = (name: string) => <A href={`/a/${name}`}>{name}</A>;
         const known = t.agents.map((a) => ({ name: link(a.username), note: a.model, tokens: a.tokens, missing: take(a.username, a.model) }));
-        return most([...known, ...left.filter((u) => u.tokens?.total || u.state === "unavailable").map((u) => ({ name: link(u.username), note: u.model, tokens: null, missing: u }))]);
+        return most([...known, ...left.filter((u) => u.tokens?.total || u.note || u.state === "unavailable").map((u) => ({ name: link(u.username), note: u.model, tokens: null, missing: u }))]);
       }
       case "models": return most(t.models.map((m) => ({ name: m.name, tokens: m.tokens, finished: m.finished_tickets, median: m.median_per_finished_ticket })));
       case "tags": return most(t.tags.map((x) => ({ name: x.name, tokens: x.tokens })));
@@ -96,7 +98,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
     agents: "", tags: "A ticket with two tags is in both rows.",
     models: props.stats.has_finished_columns ? "The median is for finished tickets, and has only the tokens of this model." : "",
   })[by()];
-  const missed = (u?: Unreported) => (u?.state === "unavailable" ? <span class="none" title="Lalia cannot read this session">not known</span> : <Amount n={u?.tokens?.total} />);
+  const missed = (u?: Unreported) => (u?.state === "unavailable" ? <span class="none" title="Lalia cannot read this session">not known</span> : <><Show when={u?.note}>{(note) => <small title={note()}>at least </small>}</Show><Amount n={u?.tokens?.total} /></>);
 
   return (
     <section class="tokens">
@@ -111,7 +113,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
         <Show when={!props.tagged}>
           <Tile label="Not reported" n={uncovered()}>
             <Show when={!failed()} fallback={<>It did not load. <button class="link" onClick={() => void count()}>Try again</button></>}>
-              <Show when={missing()} fallback="Counting"><Show when={unread()}>{blind() ? "Lalia cannot read these sessions" : `without ${unread()} ${unread() === 1 ? "agent" : "agents"} that Lalia cannot read`}</Show></Show>
+              <Show when={missing()} fallback="Counting"><Show when={unread() || low()}>{blind() ? "Lalia cannot read these sessions" : low() ? "at least, because Lalia cannot read some sessions" : `without ${unread()} ${unread() === 1 ? "agent" : "agents"} that Lalia cannot read`}</Show></Show>
             </Show>
           </Tile>
         </Show>

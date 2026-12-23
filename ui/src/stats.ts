@@ -8,8 +8,8 @@ export interface TokenStats {
   sum: TokenSum; no_ticket: TokenSum; tickets: { id: number; title: string; tokens: TokenSum }[]; agents: { username: string; model: string | null; tokens: TokenSum }[];
   models: { name: string; tokens: TokenSum; finished_tickets: number; median_per_finished_ticket: number | null }[]; tags: { name: string; tokens: TokenSum }[];
 }
-/** What no report covers. `tokens` is null if Lalia cannot read the session. */
-export interface Unreported { username: string; model: string | null; state: "ok" | "unavailable"; tokens: Pick<TokenSum, "total" | "input" | "output" | "cached"> | null }
+/** What no report covers. `tokens` is null if Lalia cannot read the session, and `note` says why the number is too low. */
+export interface Unreported { username: string; model: string | null; state: "ok" | "unavailable"; tokens: Pick<TokenSum, "total" | "input" | "output" | "cached"> | null; note?: string | null }
 export interface Bucket { since: string; until: string; tokens?: number; created: Count; finished: Count | null; open: Count; columns: { column_key: string; occupancy: Count }[] }
 export interface StatsColumn { key: string; id: number | null; name: string; position: number | null; finished: boolean | null; aliases: string[]; time_in_column: Duration; waiting: Duration }
 export interface OpenTicket { id: number; column_key: string; created_at: string; entered_at: string; age_seconds: number; seconds_without_move: number }
