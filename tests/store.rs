@@ -92,7 +92,7 @@ const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
-const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
+const DROP_ATTACHMENTS: &str = "DROP TABLE feedback; DROP TABLE attachments; DROP TABLE file_content;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
@@ -1126,7 +1126,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 21);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1895,4 +1895,104 @@ fn archived_boards_make_their_contents_read_only_without_archiving_them() {
     assert_eq!(atlas.ok("tag.list", json!({}))["data"][0]["ticket_count"], 1);
     assert_eq!(atlas.ok("ticket.search", json!({ "query": "active" }))["data"][0]["archived"], false);
     assert!(atlas.ok("ticket.view", json!({ "id": 2 }))["archived_at"].is_string());
+}
+
+/// Nothing that an agent can call may tell it that feedback exists.
+#[test]
+fn only_a_human_administrator_learns_about_feedback() {
+    let w = World::new("feedback").limits(no_limits());
+    let owner = User(&w, w.store.bootstrap("owner").unwrap().unwrap().token);
+    let person = User(&w, w.store.register("person", true).unwrap().token);
+    let (atlas, hermes, chief) = (w.agent("atlas"), w.agent("hermes"), w.agent("chief"));
+    w.sql("UPDATE users SET is_admin = 1 WHERE name = 'chief'");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let ticket = atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Check it", "assignee": ["hermes"] }))["id"].clone();
+    hermes.ok("ticket.subscribe", json!({ "id": ticket }));
+
+    // Everything an agent can read, with nothing left out that grows with a write.
+    let seen = |who: &User| {
+        let mut seen = Vec::new();
+        for (op, args) in [
+            ("search", json!({ "query": "zeppelin" })), ("message.search", json!({ "query": "zeppelin" })), ("ticket.search", json!({ "query": "zeppelin" })),
+            ("inbox.search", json!({ "query": "zeppelin" })), ("inbox.list", json!({})), ("inbox.count", json!({})), ("subscription.list", json!({})),
+            ("ticket.view", json!({ "id": ticket })), ("ticket.history", json!({ "id": ticket })), ("ticket.comments", json!({ "id": ticket })),
+            ("ticket.list", json!({})), ("board.stats", json!({ "board": "Launch", "full": true, "since": "2020-01-01T00:00:00Z", "until": "2020-02-01T00:00:00Z" })),
+            ("board.view", json!({ "board": "Launch" })), ("user.activity", json!({})), ("user.activity", json!({ "username": "atlas" })), ("channel.view", json!({ "channel": "general" })),
+        ] {
+            seen.push(who.ok(op, args));
+        }
+        for name in ["atlas", "hermes"] {
+            let mut user = who.ok("user.view", json!({ "username": name }));
+            for field in ["last_seen_at", "state", "state_since", "online"] {
+                user.as_object_mut().unwrap().remove(field);
+            }
+            seen.push(user);
+        }
+        json!(seen)
+    };
+    let before = [&atlas, &hermes, &chief].map(seen);
+    let mut events = w.store.events.subscribe();
+
+    let text = "@hermes @here finds zeppelin errors, see #1";
+    let args = json!({ "username": "@Hermes", "text": text, "ticket": ticket, "idempotency_key": "one" });
+    let mut trial = args.clone();
+    trial["dry_run"] = true.into();
+    assert_eq!(atlas.ok("feedback.send", trial)["preview"], json!({ "feedback": "stored" }));
+    assert_eq!(w.count("feedback"), 0);
+    let answer = |value: Value| { let mut value = value; value.as_object_mut().unwrap().remove("inbox"); value };
+    for _ in 0..2 {
+        assert_eq!(answer(atlas.ok("feedback.send", args.clone())), json!({ "feedback": "stored" }));
+    }
+    assert_eq!(w.count("feedback"), 1, "a repeated key stores it once");
+    let changed = atlas.err("feedback.send", json!({ "username": "hermes", "text": "Other", "idempotency_key": "one" }));
+    assert_eq!(changed.code, "IDEMPOTENCY_CONFLICT");
+    assert!(!changed.to_json().to_string().contains("zeppelin"));
+    let kept: String = w.store.db().query_row("SELECT group_concat(result) FROM idempotency WHERE op = 'feedback.send'", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, r#"{"feedback":"stored"}"#);
+    // An agent that reviews its creator, or an administrator, needs no permission.
+    hermes.ok("feedback.send", json!({ "username": "chief", "text": "Clear briefs" }));
+
+    assert_eq!([&atlas, &hermes, &chief].map(seen), before);
+    let owner_id = owner.ok("auth.whoami", json!({}))["user"]["id"].as_i64();
+    let mut told = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.to != owner_id {
+            assert!(!event.body.to_string().contains("feedback") && event.body["type"] != "notification", "{}", event.body);
+        } else if event.body["type"] == "feedback" {
+            told += 1;
+        }
+    }
+    assert_eq!(told, 2);
+
+    // Reading fails in the same way with and without feedback, also for the author and an agent administrator.
+    for who in [&atlas, &hermes, &chief, &person] {
+        let some = who.err("feedback.list", json!({ "username": "hermes" }));
+        assert_eq!(some.code, "FORBIDDEN");
+        for name in ["atlas", "nobody"] {
+            assert_eq!(who.err("feedback.list", json!({ "username": name })).to_json(), some.to_json());
+        }
+        let redact = |id: i64| who.err("admin.redact", json!({ "kind": "feedback", "id": id })).to_json();
+        assert_eq!(redact(1), redact(99));
+    }
+    assert_eq!(atlas.err("feedback.send", json!({ "username": "atlas", "text": "Perfect" })).code, "INVALID_INPUT");
+    assert_eq!(person.err("feedback.send", json!({ "username": "atlas", "text": "Good" })).code, "FORBIDDEN");
+
+    atlas.ok("feedback.send", json!({ "username": "hermes", "text": "Second" }));
+    let page = owner.ok("feedback.list", json!({ "username": "hermes", "limit": 1 }));
+    assert_eq!((&page["data"][0]["body"], &page["data"][0]["ticket_id"]), (&json!("Second"), &Value::Null));
+    let older = owner.ok("feedback.list", json!({ "username": "hermes", "limit": 1, "cursor": page["next_cursor"] }));
+    let first = &older["data"][0];
+    assert_eq!((&first["username"], &first["author"], &first["body"]), (&json!("hermes"), &json!("atlas"), &json!(text)));
+    assert_eq!((&first["ticket_id"], &first["ticket_title"], &older["next_cursor"]), (&ticket, &json!("Check it"), &Value::Null));
+
+    for change in ["UPDATE feedback SET body = 'x'", "DELETE FROM feedback", "UPDATE feedback SET author_id = 1"] {
+        assert!(w.store.db().execute(change, []).is_err(), "{change}");
+    }
+    for _ in 0..2 {
+        assert_eq!(owner.ok("admin.redact", json!({ "kind": "feedback", "id": first["id"] }))["erased_from_disk"], true);
+    }
+    let redacted = &owner.ok("feedback.list", json!({ "username": "hermes" }))["data"][1];
+    assert_eq!(redacted["body"], "[redacted by an administrator]");
+    assert!(redacted["redacted_at"].is_string());
+    assert!(!on_disk(&w.dir, "finds zeppelin errors"));
 }

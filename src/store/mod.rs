@@ -7,6 +7,7 @@ mod analytics;
 mod archives;
 mod attachments;
 mod boards;
+pub(crate) mod feedback;
 mod here;
 mod inbox;
 mod messages;
@@ -37,7 +38,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 21;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -219,6 +220,8 @@ fn handler(op: &str) -> Option<Handler> {
         "message.search" => search::in_messages,
         "ticket.search" => search::in_tickets,
         "admin.redact" => search::redact,
+        "feedback.send" => feedback::send,
+        "feedback.list" => feedback::list,
         _ => return None,
     })
 }
@@ -293,6 +296,9 @@ impl Store {
         }
         if version < 18 {
             tx.execute_batch(include_str!("migrations/0018_agent_logins.sql"))?;
+        }
+        if version < 21 {
+            tx.execute_batch(include_str!("migrations/0021_feedback.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -377,6 +383,9 @@ impl Store {
         }
         if op == "admin.redact" && !me.human {
             return Err(Error::new("FORBIDDEN", "Only a human administrator can redact written text."));
+        }
+        if op == "feedback.list" && !me.human {
+            return Err(Error::new("FORBIDDEN", "Only a human administrator can read feedback."));
         }
         if me.human && command.agent_only() {
             return Err(Error::new("FORBIDDEN", "People read Lalia and work through their main agent. Human accounts have no inbox."));

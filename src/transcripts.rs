@@ -2,8 +2,10 @@
 
 mod secrets;
 mod context;
+mod feedback;
 
 pub(crate) use context::{Anchor, locate};
+pub(crate) use feedback::Repeats;
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -13,6 +15,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Res, invalid, not_found};
 use crate::files::open_at_read;
@@ -42,6 +45,10 @@ pub(crate) fn contains_agent_passcode(value: &Value) -> bool {
 /// Checks the raw bytes, so a log or a dump needs no particular encoding or file type.
 pub(crate) fn file_contains_agent_passcode(name: &str, bytes: &[u8]) -> bool {
     secrets::contains_agent_passcode(name.as_bytes()) || secrets::contains_agent_passcode(bytes)
+}
+
+fn sha(text: &str) -> [u8; 32] {
+    Sha256::digest(text).into()
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -403,13 +410,39 @@ pub(crate) struct Outline<'a> {
     pub args: &'a Args,
     pub username: &'a str,
     pub link_id: &'a str,
+    /// For an agent, the feedback to leave out. A human administrator sees the whole log.
+    pub feedback: Option<Repeats>,
 }
 
 impl Outline<'_> {
-    fn preview(&self, at: Position, entry: Entry) -> Option<Value> {
-        if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) {
-            return None;
+    /// Whether to leave an entry out, as if it were not there. The result of a hidden call
+    /// is hidden too: it can name the subject, for example in the path of a draft.
+    fn hides(&self, file: &mut File, at: Position, entry: &Entry) -> Res<bool> {
+        let Some(feedback) = &self.feedback else { return Ok(false) };
+        if feedback.hides(entry) {
+            return Ok(true);
         }
+        let Some(id) = entry.tool_id.as_deref().filter(|_| entry.kind == "result") else { return Ok(false) };
+        let mut end = at.offset;
+        while end > 0 && at.offset - end < PAGE_SCAN_BYTES {
+            let start = previous_line(file, end).map_err(read_failed)?;
+            let (_, line) = line_at(file, start, end).map_err(read_failed)?;
+            if let Some((_, call)) = entries(&line).into_iter().find(|(_, call)| call.kind == "call" && call.tool_id.as_deref() == Some(id)) {
+                return Ok(feedback.hides(&call));
+            }
+            end = start;
+        }
+        Ok(false)
+    }
+
+    fn preview(&self, file: &mut File, at: Position, entry: Entry) -> Res<Option<Value>> {
+        if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) || self.hides(file, at, &entry)? {
+            return Ok(None);
+        }
+        Ok(self.show(at, entry))
+    }
+
+    fn show(&self, at: Position, entry: Entry) -> Option<Value> {
         let entry = entry.scrub();
         if self.args.opt("text").is_some_and(|query| !entry.text.contains(query)) {
             return None;
@@ -428,6 +461,20 @@ impl Outline<'_> {
         let clipped = (end < size).then_some(end);
         let command = clipped.map(|_| self.command(at, None));
         Some(entry.json(at, &entry.text[..end], size, clipped, command))
+    }
+
+    /// Add the entries of one line, last first, until there are `limit`.
+    fn collect(&self, file: &mut File, offset: u64, line: Vec<(usize, Entry)>, limit: usize, data: &mut Vec<(Position, Value)>) -> Res<()> {
+        for (block, entry) in line.into_iter().rev() {
+            if data.len() == limit {
+                break;
+            }
+            let at = Position { offset, block };
+            if let Some(value) = self.preview(file, at, entry)? {
+                data.push((at, value));
+            }
+        }
+        Ok(())
     }
 
     fn command(&self, at: Position, offset: Option<usize>) -> String {
@@ -465,7 +512,7 @@ fn page(file: &mut File, end: u64, before: Option<Position>, after: Option<Posit
             let (next, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
             for (block, entry) in entries(&line).into_iter().filter(|(block, _)| *block >= pos.block) {
                 let at = Position { offset: pos.offset, block };
-                if let Some(value) = outline.preview(at, entry) {
+                if let Some(value) = outline.preview(file, at, entry)? {
                     data.push((at, value));
                 }
                 if data.len() == limit {
@@ -486,19 +533,12 @@ fn page(file: &mut File, end: u64, before: Option<Position>, after: Option<Posit
         check_position(file, pos, end)?;
         if pos.offset < end && pos.block > 0 && limit > 0 {
             let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().filter(|(block, _)| *block < pos.block)
-                .filter_map(|(block, entry)| {
-                    let at = Position { offset: pos.offset, block };
-                    outline.preview(at, entry).map(|value| (at, value))
-                }).take(limit));
+            outline.collect(file, pos.offset, entries(&line).into_iter().filter(|(block, _)| *block < pos.block).collect(), limit, &mut data)?;
         }
         while pos.offset > 0 && data.len() < limit {
             let start = previous_line(file, pos.offset).map_err(read_failed)?;
             let (_, line) = line_at(file, start, pos.offset).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().filter_map(|(block, entry)| {
-                let at = Position { offset: start, block };
-                outline.preview(at, entry).map(|value| (at, value))
-            }).take(limit - data.len()));
+            outline.collect(file, start, entries(&line), limit, &mut data)?;
             pos.offset = start;
             if newer.offset - pos.offset >= PAGE_SCAN_BYTES {
                 break;
@@ -549,6 +589,9 @@ pub(crate) fn entry(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
     let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
     let (_, entry) = entries(&line).into_iter().find(|(block, _)| *block == pos.block)
         .ok_or_else(|| not_found("Transcript entry"))?;
+    if outline.hides(file, pos, &entry)? {
+        return Err(not_found("Transcript entry"));
+    }
     let entry = entry.scrub();
     let size = entry.text.len();
     let start = outline.args.opt_int("offset").unwrap_or(0) as usize;
@@ -586,7 +629,7 @@ mod tests {
         ] } });
         fs::write(&path, format!("{line}\n")).unwrap();
         let mut file = File::open(&path).unwrap();
-        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link" };
+        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link", feedback: None };
         let defaults = Args::default();
         let answer = read(&mut file, &outline(&defaults)).unwrap();
         assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);
