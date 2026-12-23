@@ -251,8 +251,6 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             "Post in the same channel, quoting an earlier message and notifying its author"),
         cmd("message list", User, Read, ranged(vec![channel(), from()]), "page<message>", "Read a channel, newest first"),
         cmd("message view", User, Read, vec![id("Message ID")], "message", "Show one message in full"),
-        cmd("message update", User, Write, vec![id("Message ID"), pos("body", Text, "The new Markdown")], "message & delivery", "Edit your message; only newly mentioned users are notified"),
-        cmd("message delete", User, Write, vec![id("Message ID")], "message", "Delete your message; notifications already sent keep their copy"),
         cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), from()]), "page<hit>", "Search messages"),
         // Boards
         cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done")], "board", "Create a board"),
@@ -278,14 +276,13 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("tags", Tags, "Only tickets with all of these tags"),
             opt("archived", Flag, "Only individually archived tickets"),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
-        cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket in full"),
+        cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and up to five newest comment previews"),
         cmd("ticket work view", User, Read, vec![id("Ticket ID")], "ticket_work", "Show the ticket's branch or pull request and resolve the current local commit"),
         cmd("ticket work set", User, Write, vec![
             id("Ticket ID"), opt("branch", Line(1024), "Local branch name"), opt("repo", Line(4096), "Repository path (CLI default: current directory)"),
             opt("pr", Line(4096), "HTTP or HTTPS pull-request link without credentials"),
         ], "ticket_work_reference", "Replace the ticket's linked branch or pull request"),
         cmd("ticket work clear", User, Write, vec![id("Ticket ID")], "ticket_work_reference", "Remove the ticket's linked branch or pull request"),
-        cmd("ticket update", User, Write, vec![id("Ticket ID"), opt("title", Line(200), "New title"), opt("description", Text, "New Markdown")], "ticket & delivery", "Edit a ticket"),
         cmd("ticket move", User, Write, vec![
             id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)"),
             opt("note", Text, "Post this Markdown as a comment with the move"),
@@ -341,7 +338,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user reset-passcode", Admin, Credential, vec![name("username", "Whose passcode to reset")], "passcode_reset",
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
-            "Erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
+            "Human administrator only: erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous assignee and in the history")], "ticket & delivery", "Take a stuck ticket away from its assignee"),
         cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
     ]
@@ -384,7 +381,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),
-        ("comment_count", "integer"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?")]),
+        ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?")]),
     ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted|tagged|archived|restored|work_set|work_cleared"),

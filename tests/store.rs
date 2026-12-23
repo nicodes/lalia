@@ -91,6 +91,17 @@ const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", 
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
+const PERMANENT_TEXT: &str = include_str!("../src/store/migrations/0010_permanent_text.sql");
+
+fn legacy_message(world: &World, changes: &str) {
+    world.sql("DROP TRIGGER message_text_immutable");
+    world.sql(changes);
+    world.sql("DELETE FROM documents_fts WHERE rowid IN (SELECT rowid FROM documents WHERE kind = 'message'
+        AND item_id IN (SELECT id FROM messages WHERE deleted_at IS NOT NULL OR edited_at IS NOT NULL));
+        DELETE FROM documents WHERE kind = 'message'
+        AND item_id IN (SELECT id FROM messages WHERE deleted_at IS NOT NULL OR edited_at IS NOT NULL);");
+    world.sql(PERMANENT_TEXT);
+}
 
 fn counts(w: &World) -> Vec<i64> {
     TABLES.iter().map(|t| w.count(t)).collect()
@@ -158,9 +169,10 @@ fn snapshots_survive_edits_deletion_and_restart() {
     let hermes_token = hermes.1.clone();
     atlas.ok("channel.create", json!({ "name": "general" }));
     let id = atlas.send("@hermes review the zeppelin proposal")["id"].clone();
-    atlas.ok("message.update", json!({ "id": id, "body": "never mind" }));
+    legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
-    atlas.ok("message.delete", json!({ "id": id }));
+    legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
+    w.sql("PRAGMA user_version = 9; DROP TRIGGER message_text_immutable");
     assert!(w.store.db().execute("DELETE FROM notifications", []).is_err(), "even raw SQL cannot delete an inbox entry");
 
     let w = w.reopen();
@@ -175,7 +187,61 @@ fn snapshots_survive_edits_deletion_and_restart() {
     assert_eq!(hermes.ok("message.view", json!({ "id": id }))["body"], "");
 }
 
-/// A04, and what an edit may and may not do.
+#[test]
+fn written_records_are_permanent_except_for_redaction_by_a_person() {
+    let w = World::new("written-immutability");
+    let (atlas, owner) = (w.agent("atlas"), w.admin("owner"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.send("Original message");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Title", "description": "Original description" }));
+    for _ in 0..6 {
+        atlas.ok("ticket.comment", json!({ "id": 1, "body": "Long comment ".repeat(30) }));
+    }
+    let view = atlas.ok("ticket.view", json!({ "id": 1 }));
+    assert_eq!(view["comment_count"], 6);
+    let comments = view["comments"].as_array().unwrap();
+    assert_eq!(comments.iter().map(|c| c["id"].as_i64().unwrap()).collect::<Vec<_>>(), [6, 5, 4, 3, 2]);
+    assert!(comments.iter().all(|c| c["truncated"] == true));
+    for sql in [
+        "UPDATE messages SET body = 'replace me'",
+        "UPDATE comments SET body = 'replace me'",
+        "UPDATE tickets SET description = 'replace me'",
+        "UPDATE tickets SET title = 'replace me', redacted_at = 'fake'",
+        "DELETE FROM messages",
+        "DELETE FROM comments WHERE id = 6",
+        "DELETE FROM tickets",
+        "INSERT OR REPLACE INTO messages (id, channel_id, author_id, body, created_at) VALUES (1, 1, 1, 'replace me', 'fake')",
+    ] {
+        assert!(w.store.db().execute(sql, []).is_err(), "{sql}");
+    }
+    w.sql("UPDATE users SET is_admin = 1 WHERE name = 'atlas'");
+    let request = json!({ "kind": "message", "id": 1 });
+    assert_eq!(atlas.err("admin.redact", request.clone()).code, "FORBIDDEN");
+    for (op, args) in [
+        ("message.update", json!({ "body": "Old request" })),
+        ("message.delete", json!({})),
+        ("ticket.update", json!({ "description": "Old request" })),
+    ] {
+        let mut args = args;
+        args["id"] = 1.into();
+        args["idempotency_key"] = "legacy".into();
+        let e = atlas.err(op, args);
+        assert_eq!(e.code, "NOT_FOUND");
+        assert!(e.message.contains("permanent"));
+        assert!(registry::find(op).is_none());
+    }
+    owner.ok("admin.redact", request.clone());
+    let redacted = atlas.ok("message.view", json!({ "id": 1 }));
+    assert_eq!(redacted["body"], "[redacted by an administrator]");
+    assert_eq!(redacted["author"], "atlas");
+    assert!(!redacted["redacted_at"].is_null());
+    owner.ok("admin.redact", request);
+    assert_eq!(atlas.ok("message.view", json!({ "id": 1 }))["redacted_at"], redacted["redacted_at"]);
+    assert!(w.store.db().execute("UPDATE messages SET redacted_at = NULL, body = 'restored'", []).is_err());
+}
+
+/// A04, including corrections posted as new replies.
 #[test]
 fn one_notification_per_person_per_event() {
     let w = World::new("reasons");
@@ -189,11 +255,9 @@ fn one_notification_per_person_per_event() {
     assert_eq!(hermes.inbox()[0]["reasons"], json!(["mention", "reply"]));
     assert!(iris.inbox().is_empty() && atlas.inbox().is_empty(), "code and self-mentions notify nobody");
 
-    let edited = atlas.ok("message.update", json!({ "id": reply["id"], "body": "@hermes and now @iris" }));
-    assert_eq!(edited["notified"], json!(["iris"]));
-    atlas.ok("message.update", json!({ "id": reply["id"], "body": "nobody" }));
-    assert_eq!(atlas.ok("message.update", json!({ "id": reply["id"], "body": "@hermes @iris again" }))["notified"], json!([]));
-    assert_eq!(hermes.err("message.update", json!({ "id": reply["id"], "body": "mine" })).code, "FORBIDDEN");
+    let correction = atlas.ok("message.reply", json!({ "id": reply["id"], "body": "@hermes and now @iris" }));
+    assert_eq!(correction["notified"], json!(["hermes", "iris"]));
+    assert_eq!(atlas.ok("message.view", json!({ "id": reply["id"] }))["body"], reply["body"]);
 }
 
 #[test]
@@ -228,7 +292,7 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     atlas.send("Deleted");
-    atlas.ok("message.delete", json!({ "id": 1 }));
+    legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     w.agent("iris").send("Other user");
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "Redacted" }));
     hermes.ok("admin.redact", json!({ "kind": "comment", "id": 1 }));
@@ -334,7 +398,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
         assert!(view(id)["assignee"].is_null());
         let history = legacy.ok("ticket.history", json!({ "id": id }));
         assert_eq!(history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "released").count(), 1);
-        assert_eq!(history["data"].as_array().unwrap().last().unwrap()["data"], json!({ "from": "legacy", "automatic": true }));
+        assert_eq!(history["data"].as_array().unwrap().last().unwrap()["data"], json!({ "from": "legacy", "to": null, "automatic": true }));
     }
 }
 
@@ -457,7 +521,7 @@ fn an_administrator_can_free_a_stuck_ticket() {
     let history = admin.ok("ticket.history", json!({ "id": 1 }));
     let last = history["data"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((last["type"].as_str(), last["actor"].as_str()), (Some("force_released"), Some("nico")));
-    assert_eq!(last["data"], json!({ "from": "hermes", "reason": "gone quiet" }));
+    assert_eq!(last["data"], json!({ "from": "hermes", "to": null, "reason": "gone quiet" }));
 }
 
 /// A09
@@ -521,9 +585,9 @@ fn redaction_reaches_every_copy() {
     // Leaked in a message that was then edited, one that was then deleted, a ticket and a comment.
     atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "a" }));
     atlas.ok("message.reply", json!({ "id": 1, "body": "quoting", "idempotency_key": "b" }));
-    atlas.ok("message.update", json!({ "id": 1, "body": "oops" }));
+    legacy_message(&w, "UPDATE messages SET body = 'oops', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     atlas.ok("message.send", json!({ "channel": "general", "body": text }));
-    atlas.ok("message.delete", json!({ "id": 3 }));
+    legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.000Z' WHERE id = 3");
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": SECRET, "description": text, "idempotency_key": "c" }));
     atlas.ok("ticket.comment", json!({ "id": 1, "body": text, "idempotency_key": "d" }));
     assert_eq!(hermes.ok("inbox.search", json!({ "query": SECRET }))["data"].as_array().unwrap().len(), 4);
@@ -540,7 +604,7 @@ fn redaction_reaches_every_copy() {
     assert_eq!(hermes.ok("search", json!({ "query": SECRET }))["data"], json!([]));
     let replay = atlas.ok("message.send", json!({ "channel": "general", "body": text, "idempotency_key": "a" }));
     assert_eq!(replay["body"], "[redacted by an administrator]");
-    assert_eq!(atlas.err("message.update", json!({ "id": 1, "body": "back" })).code, "CONFLICT");
+    assert_eq!(atlas.err("message.update", json!({ "id": 1, "body": "back" })).code, "NOT_FOUND");
     // Nor is it left in free pages, the search index or the write-ahead log.
     assert!(!on_disk(&w.dir, SECRET));
 }
@@ -624,7 +688,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1123,7 +1187,9 @@ fn column_descriptions_and_deletion() {
         if id != 3 {
             assert_eq!(history["data"][0]["type"], "moved");
             assert_eq!(history["data"][0]["actor"], "atlas");
-            assert_eq!(history["data"][0]["data"], json!({ "from": "Ready", "to": "Doing" }));
+            assert_eq!(history["data"][0]["data"], json!({
+                "from": "Ready", "to": "Doing", "from_position": position - 1, "to_position": position
+            }));
         } else {
             assert_eq!(history["data"][0]["type"], "created");
         }
@@ -1173,7 +1239,8 @@ fn tags_are_shared_and_combine_with_ticket_filters() {
     assert_eq!(history[1]["type"], "tagged");
     assert_eq!(history[1]["data"]["added"], json!(["due:2026-12-31", "priority:high", "ui"]));
     assert_eq!(history[2]["actor"], "hermes");
-    assert_eq!(history[2]["data"], json!({ "added": ["bug"], "removed": ["priority:high"] }));
+    assert_eq!(history[2]["data"], json!({ "added": ["bug"], "removed": ["priority:high"],
+        "from": ["due:2026-12-31", "priority:high", "ui"], "to": ["bug", "due:2026-12-31", "ui"] }));
     hermes.ok("ticket.tag", json!({ "id": 1, "add": "bug", "remove": "missing" }));
     assert_eq!(atlas.ok("ticket.history", json!({ "id": 1 }))["data"], json!(history));
     assert_eq!(atlas.inbox().len(), 0);
@@ -1247,8 +1314,6 @@ fn archived_channels_keep_their_messages_and_names() {
         ("channel.update", json!({ "channel": "general", "topic": "New topic" })),
         ("message.send", json!({ "channel": "general", "body": "New message" })),
         ("message.reply", json!({ "id": 1, "body": "New reply" })),
-        ("message.update", json!({ "id": 1, "body": "New text" })),
-        ("message.delete", json!({ "id": 1 })),
     ] {
         let error = atlas.err(op, args);
         assert_eq!((error.code, &error.extra["archived"]), ("CONFLICT", &json!(true)), "{op}");
@@ -1282,7 +1347,6 @@ fn archived_tickets_stay_readable_and_restore_to_the_bottom() {
     assert_eq!(atlas.ok("ticket.search", json!({ "query": "detail" }))["data"][0]["archived"], true);
 
     for (op, args) in [
-        ("ticket.update", json!({ "id": 2, "title": "Edited" })),
         ("ticket.claim", json!({ "id": 2 })),
         ("ticket.assign", json!({ "id": 2, "username": "atlas" })),
         ("ticket.release", json!({ "id": 2 })),

@@ -29,7 +29,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -156,8 +156,6 @@ fn handler(op: &str) -> Option<Handler> {
         "message.reply" => messages::reply,
         "message.list" => messages::list,
         "message.view" => messages::view,
-        "message.update" => messages::update,
-        "message.delete" => messages::delete,
         "board.create" => boards::create,
         "board.list" => boards::list,
         "board.view" => boards::view,
@@ -172,7 +170,6 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.create" => boards::create_ticket,
         "ticket.list" => boards::list_tickets,
         "ticket.view" => boards::view_ticket,
-        "ticket.update" => boards::update_ticket,
         "ticket.move" => boards::move_ticket,
         "ticket.claim" => boards::claim,
         "ticket.release" => boards::release,
@@ -245,6 +242,9 @@ impl Store {
         if version < 9 {
             tx.execute_batch(include_str!("migrations/0009_transcript_history.sql"))?;
         }
+        if version < 10 {
+            tx.execute_batch(include_str!("migrations/0010_permanent_text.sql"))?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
@@ -291,6 +291,9 @@ impl Store {
 
     /// Run one operation for the holder of `token`.
     pub fn call(&self, op: &str, token: Option<&str>, input: Value) -> Res<Value> {
+        if matches!(op, "message.update" | "message.delete" | "ticket.update") {
+            return Err(Error::new("NOT_FOUND", "Written text is permanent. Post a reply or comment to correct it."));
+        }
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let mut request = registry::validate(command, input)?;
@@ -303,6 +306,9 @@ impl Store {
         let me = authenticate(&tx, token, time)?;
         if command.auth == Auth::Admin && !me.admin {
             return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
+        }
+        if op == "admin.redact" && !me.human {
+            return Err(Error::new("FORBIDDEN", "Only a human administrator can redact written text."));
         }
         if me.human && command.agent_only() {
             return Err(Error::new("FORBIDDEN", "People read Lalia and work through their main agent. Human accounts have no inbox."));

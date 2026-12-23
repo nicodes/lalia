@@ -8,6 +8,7 @@ import { ArchivedNote, attempt, Avatar, Failure, Markdown, Menu, REDACT_WARNING,
 export function TicketPage() {
   const params = useParams<{ id: string }>();
   const { me } = useSession();
+  const mayRedact = () => me().kind === "human" && me().admin;
   const id = () => Number(params.id);
   const mine = (c: { type: string; id?: number }) => (c.type === "ticket" && c.id === id()) || c.type === "redacted";
   const ticket = live(id, (id) => call<Ticket>("ticket.view", { id }), (c) => mine(c) || c.type === "board");
@@ -30,12 +31,12 @@ export function TicketPage() {
           <A class="back" href={`/b/${t().board_id}`}>{t().board}</A>
           <span class="number">#{t().id}</span>
           <span class="spacer" />
-          <Show when={me().admin && (!t().redacted_at || (t().assignee && !fixed()))}>
+          <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignee && !fixed())}>
             <Menu label="More actions">
-              <Show when={!fixed() && t().assignee}>
+              <Show when={me().admin && !fixed() && t().assignee}>
                 <button onClick={() => { const reason = prompt(`Take this ticket away from ${t().assignee}? You can give a reason.`); if (reason !== null) void act("admin.release", { reason: reason.trim() || null }); }}>Force release</button>
               </Show>
-              <Show when={!t().redacted_at}><button class="danger" onClick={() => confirm(REDACT_WARNING) && act("admin.redact", { kind: "ticket" })}>Redact</button></Show>
+              <Show when={mayRedact() && !t().redacted_at}><button class="danger" onClick={() => confirm(REDACT_WARNING) && act("admin.redact", { kind: "ticket" })}>Redact</button></Show>
             </Menu>
           </Show>
         </header>
@@ -48,14 +49,14 @@ export function TicketPage() {
             <Show when={t().description} fallback={<p class="gone">No description.</p>}><Markdown text={t().description} /></Show>
 
             <section class="comments" aria-label="Comments">
-              <h2>Comments <span>{comments.value()?.length || ""}</span></h2>
+              <h2>Comments <span>{t().comment_count || ""}</span></h2>
               <ol class="messages">
                 <For each={comments.value()} fallback={<p class="gone">No comments yet.</p>}>
                   {(c) => (
                     <li class="message">
                       <Avatar name={c.author} />
                       <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} /></p><Markdown text={c.body} /></div>
-                      <Show when={me().admin && !c.redacted_at}>
+                      <Show when={mayRedact() && !c.redacted_at}>
                         <div class="actions"><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></div>
                       </Show>
                     </li>
@@ -103,7 +104,7 @@ export function describe(e: Pick<TicketEvent, "type" | "data">): string {
   switch (e.type) {
     case "created": return d.assignee ? `created it for ${d.assignee}` : "created it";
     case "updated": return `edited the ${d.fields!.join(" and ")}`;
-    case "moved": return `moved it from ${d.from} to ${d.to}`;
+    case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `moved it from ${d.from} to ${d.to}`;
     case "claimed": return "claimed it";
     case "released": return d.automatic ? "is no longer the assignee, since people only read" : "released it";
     case "assigned": return `assigned it to ${d.to}`;

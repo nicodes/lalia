@@ -177,17 +177,18 @@ pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         if target == id {
             return Err(invalid("Choose a different destination column."));
         }
-        let moved: Vec<(i64, bool)> = ctx.tx.prepare_cached("SELECT id, archived_at IS NOT NULL FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let moved: Vec<(i64, i64, bool)> = ctx.tx.prepare_cached("SELECT id, position, archived_at IS NOT NULL FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
         let destination = load_column(ctx, target)?;
         let mut active = destination["ticket_count"].as_i64().unwrap_or_default();
         let mut archived = destination["archived_count"].as_i64().unwrap_or_default();
         let mut update = ctx.tx.prepare_cached("UPDATE tickets SET column_id = ?1, position = ?2 WHERE id = ?3")?;
-        for (ticket, is_archived) in moved {
+        for (ticket, position, is_archived) in moved {
             let end = if is_archived { &mut archived } else { &mut active };
             update.execute([target, *end, ticket])?;
+            record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"],
+                "from_position": position, "to_position": *end }))?;
             *end += 1;
-            record(ctx, ticket, "moved", json!({ "from": column["name"], "to": destination["name"] }))?;
         }
     } else if ticket_count + archived_count > 0 {
         return Err(Error::new("CONFLICT", "Choose where to move the column's tickets before removing it.")
@@ -395,7 +396,21 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    Ok(load(ctx, args.id())?.json)
+    let mut ticket = load(ctx, args.id())?.json;
+    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT 5"))?;
+    let rows = query.query_map([args.id()], |r| Ok(comment_json(r)))?;
+    let comments = rows.map(|row| {
+        let mut comment = row??;
+        let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
+        comment["body"] = body.into();
+        comment["truncated"] = truncated.into();
+        Ok(comment)
+    }).collect::<Res<Vec<_>>>()?;
+    let fields = ticket.as_object_mut().expect("ticket is an object");
+    let after_description = fields.keys().position(|name| name == "description").expect("ticket has a description") + 1;
+    fields.shift_insert(after_description, "comments".to_owned(), json!(comments));
+    fields.shift_insert(after_description + 1, "comment_count".to_owned(), fields["comment_count"].clone());
+    Ok(ticket)
 }
 
 pub fn work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -430,6 +445,12 @@ fn editable_work(ctx: &Ctx, id: i64) -> Res<Ticket> {
     Ok(ticket)
 }
 
+fn work_snapshot(ctx: &Ctx, id: i64) -> Res<Value> {
+    Ok(ctx.tx.query_row("SELECT repo, branch, pr FROM ticket_work WHERE ticket_id = ?1", [id], |r| {
+        Ok(json!({ "repo": r.get::<_, Option<String>>(0)?, "branch": r.get::<_, Option<String>>(1)?, "pr": r.get::<_, Option<String>>(2)? }))
+    }).optional()?.unwrap_or(Value::Null))
+}
+
 pub fn set_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = editable_work(ctx, args.id())?;
     let (repo, branch, pr) = (args.opt("repo"), args.opt("branch"), args.opt("pr"));
@@ -461,40 +482,28 @@ pub fn set_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         (None, None) => (None, None, None, None),
         _ => return Err(invalid("A branch and its repository must be set together.")),
     };
+    let from = work_snapshot(ctx, ticket.id)?;
     ctx.tx.execute(
         "INSERT INTO ticket_work (ticket_id, repo, common_dir, device, inode, branch, pr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(ticket_id) DO UPDATE SET repo=excluded.repo, common_dir=excluded.common_dir, device=excluded.device,
            inode=excluded.inode, branch=excluded.branch, pr=excluded.pr",
         params![ticket.id, checkout, common, device, inode, branch, pr],
     )?;
-    record(ctx, ticket.id, "work_set", json!({ "branch": branch, "pr": pr }))?;
+    let to = json!({ "repo": checkout, "branch": branch, "pr": pr });
+    if from != to {
+        record(ctx, ticket.id, "work_set", json!({ "branch": branch, "pr": pr, "from": from, "to": to }))?;
+    }
     // A retry can replay this metadata. Only a fresh read returns a current commit.
     Ok(json!({ "id": ticket.id, "repo": checkout, "branch": branch, "pr": pr }))
 }
 
 pub fn clear_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = editable_work(ctx, args.id())?;
+    let from = work_snapshot(ctx, ticket.id)?;
     if ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [ticket.id])? > 0 {
-        record(ctx, ticket.id, "work_cleared", json!({}))?;
+        record(ctx, ticket.id, "work_cleared", json!({ "from": from, "to": null }))?;
     }
     Ok(json!({ "id": ticket.id, "repo": null, "branch": null, "pr": null }))
-}
-
-pub fn update_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    let ticket = load(ctx, args.id())?;
-    ticket.require_active()?;
-    let changed: Vec<&str> = ["title", "description"].into_iter().filter(|f| args.opt(f).is_some_and(|v| v != ticket.text(f))).collect();
-    if args.opt("title").is_none() && args.opt("description").is_none() {
-        return Err(invalid("Give a `title`, a `description` or both."));
-    }
-    if !changed.is_empty() {
-        ctx.tx.execute(
-            "UPDATE tickets SET title = coalesce(?1, title), description = coalesce(?2, description) WHERE id = ?3",
-            params![args.opt("title"), args.opt("description"), ticket.id],
-        )?;
-        record(ctx, ticket.id, "updated", json!({ "fields": changed }))?;
-    }
-    describe(ctx, ticket.id, vec![])
 }
 
 pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -505,13 +514,14 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if column != ticket.column || position.is_some() {
         ctx.tx.execute("UPDATE tickets SET column_id = ?1 WHERE id = ?2", [column, ticket.id])?;
         place(ctx, "tickets", "column_id", column, ticket.id, position)?;
-        if column == ticket.column {
-            touched(ctx, ticket.id)?;
-        } else {
+        if column != ticket.column {
             // Close the gap left behind.
             close_ticket_gap(ctx, &ticket)?;
-            let to = load(ctx, ticket.id)?.json["column"].clone();
-            record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to }))?;
+        }
+        let to = load(ctx, ticket.id)?.json;
+        if column != ticket.column || to["position"] != ticket.json["position"] {
+            record(ctx, ticket.id, "moved", json!({ "from": ticket.json["column"], "to": to["column"],
+                "from_position": ticket.json["position"], "to_position": to["position"] }))?;
         }
     }
     let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body)).transpose()?;
@@ -548,7 +558,10 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
     )?;
     ctx.tx.execute("UPDATE tickets SET archived_at = ?1, position = ?2 WHERE id = ?3", params![archived.then_some(&ctx.now), end, ticket.id])?;
     close_ticket_gap(ctx, &ticket)?;
-    record(ctx, ticket.id, if archived { "archived" } else { "restored" }, json!({}))?;
+    record(ctx, ticket.id, if archived { "archived" } else { "restored" }, json!({
+        "from": ticket.json["archived_at"], "to": archived.then_some(&ctx.now),
+        "from_position": ticket.json["position"], "to_position": end
+    }))?;
     if !archived {
         release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
     }
@@ -570,7 +583,7 @@ pub(super) fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>
     let assigned = statement.query_map(params![board, ticket], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     for (id, assignee, name) in assigned {
-        let data = json!({ "from": name, "automatic": true });
+        let data = json!({ "from": name, "to": null, "automatic": true });
         tx.execute("UPDATE tickets SET assignee_id = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
         tx.execute(
             "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, 'released', ?3, ?4)",
@@ -607,7 +620,7 @@ pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         None => {}
     }
     set_assignee(ctx, ticket.id, Some(ctx.me.id))?;
-    record(ctx, ticket.id, "claimed", json!({}))?;
+    record(ctx, ticket.id, "claimed", json!({ "from": null, "to": ctx.me.name }))?;
     Ok(load(ctx, ticket.id)?.json)
 }
 
@@ -623,7 +636,7 @@ pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         }
     }
     set_assignee(ctx, ticket.id, None)?;
-    record(ctx, ticket.id, "released", json!({}))?;
+    record(ctx, ticket.id, "released", json!({ "from": ticket.json["assignee"], "to": null }))?;
     Ok(load(ctx, ticket.id)?.json)
 }
 
@@ -652,7 +665,7 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         return Err(Error::new("CONFLICT", format!("Ticket {} has no assignee.", ticket.id)));
     };
     set_assignee(ctx, ticket.id, None)?;
-    record(ctx, ticket.id, "force_released", json!({ "from": ticket.json["assignee"], "reason": args.opt("reason") }))?;
+    record(ctx, ticket.id, "force_released", json!({ "from": ticket.json["assignee"], "to": null, "reason": args.opt("reason") }))?;
     let mut text = format!("An administrator took ticket #{} away from you.", ticket.id);
     if let Some(reason) = args.opt("reason") {
         text += &format!(" Reason: {reason}");

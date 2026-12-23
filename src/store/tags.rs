@@ -21,7 +21,10 @@ pub fn change(ctx: &mut Ctx, ticket: i64, current: &[Value], add: Vec<&str>, rem
     for tag in &added {
         insert.execute(params![ticket, tag])?;
     }
-    boards::record(ctx, ticket, "tagged", json!({ "added": added, "removed": removed }))
+    let mut to: Vec<_> = current.iter().filter_map(Value::as_str).filter(|tag| !removed.contains(tag)).collect();
+    to.extend(added.iter().copied());
+    to.sort_unstable();
+    boards::record(ctx, ticket, "tagged", json!({ "added": added, "removed": removed, "from": current, "to": to }))
 }
 
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {

@@ -48,9 +48,9 @@ const ERASED: &str = "[redacted by an administrator]";
 pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let (kind, id) = (args.str("kind"), args.id());
     let sql = match kind {
-        "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = ?2 WHERE id = ?3",
-        "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = ?2, updated_at = ?2 WHERE id = ?3",
-        _ => "UPDATE comments SET body = ?1, redacted_at = ?2 WHERE id = ?3",
+        "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
+        "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
+        _ => "UPDATE comments SET body = ?1, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
     };
     if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
         return Err(not_found(format!("The {kind} {id}")));
@@ -113,6 +113,10 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
         tx.execute(
             "UPDATE ticket_events SET data = '{\"branch\":null,\"pr\":null}'
              WHERE ticket_id = ?1 AND type = 'work_set' AND created_at <= ?2",
+            params![id, until],
+        )?;
+        tx.execute(
+            "UPDATE ticket_events SET data = '{}' WHERE ticket_id = ?1 AND type = 'work_cleared' AND created_at <= ?2",
             params![id, until],
         )?;
     }
