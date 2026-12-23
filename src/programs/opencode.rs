@@ -11,16 +11,74 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
-use super::claude::{Blocked, Call, lalia_listener, millis};
-use crate::files::open_at_read;
+use super::shell::{Blocked, Call, lalia_listener};
+use super::{Creator, Here, Log, Program, Seen, Session, Watch, known_id, millis};
+use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
-use crate::transcripts::{known_id, small_json};
 
-pub(crate) fn opencode_id(id: &str) -> bool {
+pub(super) struct OpenCode {
+    home: PathBuf,
+}
+
+impl OpenCode {
+    pub fn new(home: &Path) -> Self {
+        Self { home: home.to_owned() }
+    }
+}
+
+impl Program for OpenCode {
+    fn key(&self) -> &'static str { "opencode" }
+
+    fn name(&self) -> &'static str { "OpenCode" }
+
+    fn mark(&self) -> &'static str { "OPENCODE_SESSION_ID" }
+
+    fn process(&self, ancestors: &[u32]) -> Option<u32> {
+        // Another service can run too, so its process counts only if it is above this one.
+        Server::local(&self.home).map(|server| server.pid).filter(|pid| ancestors.contains(pid))
+    }
+
+    fn here(&self) -> Option<Here> {
+        std::env::var("OPENCODE_SESSION_ID").ok().filter(|id| opencode_id(id)).map(Here::Session)
+    }
+
+    fn confirm(&self, session: &str) -> bool {
+        Server::local(&self.home).and_then(|server| server.session(session)).is_some()
+    }
+
+    fn watch(&self) -> Box<dyn Watch> {
+        Box::new(Watcher { home: self.home.clone() })
+    }
+
+    // Lalia cannot read these logs yet.
+    fn has_logs(&self) -> bool { false }
+
+    fn open(&self, _: &Session) -> Option<Box<dyn Log>> { None }
+}
+
+struct Watcher {
+    home: PathBuf,
+}
+
+impl Watch for Watcher {
+    fn look(&mut self, sessions: &[&Session], now: DateTime<Utc>) -> Vec<Seen> {
+        let mut server = (!sessions.is_empty()).then(|| Server::local(&self.home)).flatten();
+        sessions.iter().map(|session| {
+            let Some(server) = &mut server else { return Seen::default() };
+            let Some(info) = server.session(&session.id) else { return Seen::default() };
+            let creator = info["parentID"].as_str().filter(|id| opencode_id(id)).zip(millis(&info["time"]["created"]))
+                .map(|(id, at)| Creator { session: id.to_owned(), at });
+            let (state, agents) = server.observe(&info, now);
+            Seen { state: Some(state), agents, creator, model: info["model"]["id"].as_str().map(str::to_owned) }
+        }).collect()
+    }
+}
+
+fn opencode_id(id: &str) -> bool {
     id.starts_with("ses_") && id.len() > 4 && known_id(id)
 }
 
-pub(super) struct Server {
+struct Server {
     url: String,
     port: u16,
     pid: u32,
@@ -31,7 +89,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub fn local(home: &Path) -> Option<Self> {
+    fn local(home: &Path) -> Option<Self> {
         let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".local/state"));
         Self::described_in(&state)
@@ -76,7 +134,7 @@ impl Server {
         serde_json::from_slice(&bytes).ok()
     }
 
-    pub fn session(&self, id: &str) -> Option<Value> {
+    fn session(&self, id: &str) -> Option<Value> {
         if !opencode_id(id) {
             return None;
         }
@@ -104,16 +162,17 @@ impl Server {
         self.shells.get(directory)?.as_ref()
     }
 
-    fn running_children(&self, id: &str) -> Option<usize> {
-        let answer = self.get(&format!("/api/session?parentID={id}&archived=false&limit=100"))?;
-        Some(answer["data"].as_array()?.iter().filter(|child| busy(child)).count())
+    fn running_children(&self, id: &str) -> Vec<String> {
+        let answer = self.get(&format!("/api/session?parentID={id}&archived=false&limit=100")).unwrap_or_default();
+        answer["data"].as_array().into_iter().flatten().filter(|child| busy(child))
+            .filter_map(|child| child["id"].as_str().map(str::to_owned)).collect()
     }
 
-    fn background(&mut self, session: &Value, projected: (usize, usize)) -> (usize, usize) {
+    fn background(&mut self, session: &Value) -> (usize, Vec<String>) {
         let id = session["id"].as_str().expect("verified OpenCode session");
         let commands = session["location"]["directory"].as_str()
-            .and_then(|dir| self.shell_counts(dir)).map_or(projected.0, |counts| counts.get(id).copied().unwrap_or(0).max(projected.0));
-        let children = self.running_children(id).map_or(projected.1, |count| count.max(projected.1));
+            .and_then(|dir| self.shell_counts(dir)).and_then(|counts| counts.get(id).copied()).unwrap_or(0);
+        let children = self.running_children(id);
         (commands, children)
     }
 
@@ -123,57 +182,34 @@ impl Server {
         blocked_step(&self.get(&format!("/api/session/{id}/message?type=assistant&order=desc&limit=1"))?["data"][0])
     }
 
-    pub fn observe(&mut self, session: &Value, projected: (usize, usize), now: DateTime<Utc>) -> Observation {
+    fn observe(&mut self, session: &Value, now: DateTime<Utc>) -> (Observation, Vec<String>) {
         let time = &session["time"];
         if let Some(at) = millis(&time["archived"]) {
-            return Observation::new(State::Offline, at);
+            return (Observation::new(State::Offline, at), vec![]);
         }
         if busy(session) && let Some(at) = millis(&time["busy"]) {
             // The database can retain a busy timestamp after the server crashes.
             if at < self.registered_at - TimeDelta::seconds(5) {
-                return Observation::new(State::Offline, self.registered_at).guess();
+                return (Observation::new(State::Offline, self.registered_at).guess(), vec![]);
             }
             let Some((since, blocked)) = self.blocked_turn(session) else {
-                return Observation::new(State::Working, at);
+                return (Observation::new(State::Working, at), vec![]);
             };
             // A subagent call can return before its child ends, so count the children.
-            let (commands, children) = self.background(session, projected);
-            return Observation::resting(since.max(at), commands, children.max(blocked.agents)).blocks(at, blocked.listener_after);
+            let (commands, children) = self.background(session);
+            let observation = Observation::resting(since.max(at), commands, children.len().max(blocked.agents)).blocks(at, blocked.listener_after);
+            return (observation, children);
         }
         let at = millis(&time["idle"]).or_else(|| millis(&time["created"])).unwrap_or(now);
-        let (commands, children) = self.background(session, projected);
-        if commands != 0 || children != 0 {
-            return Observation::resting(at, commands, children);
+        let (commands, children) = self.background(session);
+        if commands != 0 || !children.is_empty() {
+            return (Observation::resting(at, commands, children.len()), children);
         }
         let mut idle = Observation::new(State::Idle, at);
         let updated = millis(&time["updated"]).unwrap_or(at);
         idle.inactive_after = Some(updated.max(at) + TimeDelta::minutes(30));
-        idle
+        (idle, vec![])
     }
-}
-
-fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, Blocked)> {
-    // Before `streamed` the model still writes; after `completed` the next step starts.
-    if step["time"]["streamed"].is_null() || !step["time"]["completed"].is_null() {
-        return None;
-    }
-    let mut since = None;
-    let calls = step["content"].as_array()?.iter()
-        .filter(|part| part["type"] == "tool" && !matches!(part["state"]["status"].as_str(), Some("completed" | "error")))
-        .map(|part| {
-            let at = millis(&part["time"]["created"]);
-            since = since.max(at);
-            match part["name"].as_str() {
-                Some("subagent") => Call::Agent,
-                // It pauses until a background job of the session ends.
-                Some("wait") => Call::Wait,
-                Some("shell") => part["state"]["input"]["command"].as_str().zip(at)
-                    .map_or(Call::Work, |(command, at)| Call::shell(command, at)),
-                _ => Call::Work,
-            }
-        }).collect::<Vec<_>>();
-    let blocked = Call::blocked_on(calls.into_iter())?;
-    Some((since?, blocked))
 }
 
 /// Whether every listener that can answer on 127.0.0.1 at this port belongs to the process.
@@ -215,6 +251,30 @@ fn listens(pid: u32, port: u16) -> bool {
 fn listens(pid: u32, _port: u16) -> bool {
     // SAFETY: signal 0 sends nothing; it only checks that the process exists and is ours.
     libc::pid_t::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+}
+
+fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, Blocked)> {
+    // Before `streamed` the model still writes; after `completed` the next step starts.
+    if step["time"]["streamed"].is_null() || !step["time"]["completed"].is_null() {
+        return None;
+    }
+    let mut since = None;
+    let calls = step["content"].as_array()?.iter()
+        .filter(|part| part["type"] == "tool" && !matches!(part["state"]["status"].as_str(), Some("completed" | "error")))
+        .map(|part| {
+            let at = millis(&part["time"]["created"]);
+            since = since.max(at);
+            match part["name"].as_str() {
+                Some("subagent") => Call::Agent,
+                // It pauses until a background job of the session ends.
+                Some("wait") => Call::Wait,
+                Some("shell") => part["state"]["input"]["command"].as_str().zip(at)
+                    .map_or(Call::Work, |(command, at)| Call::shell(command, at)),
+                _ => Call::Work,
+            }
+        }).collect::<Vec<_>>();
+    let blocked = Call::blocked_on(calls.into_iter())?;
+    Some((since?, blocked))
 }
 
 fn busy(session: &Value) -> bool {
@@ -328,9 +388,10 @@ mod tests {
             "id": "ses_child", "parentID": "ses_parent",
             "time": { "idle": now.timestamp_millis() }
         });
-        let mut check = |session: &Value, projected, expected| {
-            let observed = server.observe(session, projected, now);
-            store.observe_harnesses(HashMap::from([(actor.id, observed)]));
+        let mut check = |session: &Value, (commands, agents), expected| {
+            // Another program can know of work that this one does not.
+            let observed = server.observe(session, now).0.merge(&Observation::resting(now, commands, agents));
+            store.observe_programs(HashMap::from([(actor.id, observed)]));
             let user = store.call("user.view", Some(&agent.token), json!({ "username": "atlas" })).unwrap();
             assert_eq!(user["state"], expected);
         };

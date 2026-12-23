@@ -1,122 +1,84 @@
-//! Poll linked sessions without holding the database lock while doing harness I/O.
+//! Poll linked sessions without holding the database lock while a program answers.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, params};
 
-use super::{Link, claude, link_row, opencode};
+use super::Link;
 use crate::error::Res;
+use crate::programs::{Creator, Program, Seen, Watch};
 use crate::store::presence::{Observation, State};
 use crate::store::{Store, stamp};
-use crate::transcripts::{self, Location};
 
-#[derive(Default)]
 pub(crate) struct Monitor {
-    owners: HashMap<String, claude::Owner>,
-    logs: HashMap<Location, claude::Log>,
-    starts: HashMap<Location, DateTime<Utc>>,
+    watches: Vec<(&'static str, Box<dyn Watch>)>,
 }
 
-struct Native {
-    id: String,
-    session: String,
-    linked_at: String,
-    has_parent: bool,
-}
-
-#[derive(Default)]
-struct Links {
-    claude: Option<(Link, bool)>,
-    native: Option<Native>,
-}
-
-enum Parent<'a> {
-    Claude { location: &'a Location, subagent: Option<String> },
-    OpenCode(String),
+/// The newest session of an account. Several links show it if more than one program knows it.
+struct Account {
+    user: i64,
+    name: String,
+    links: Vec<Link>,
+    has_creator: bool,
+    has_model: bool,
 }
 
 impl Monitor {
-    pub fn refresh(&mut self, store: &Store, home: &Path) -> Res<()> {
-        let linked = linked_accounts(&store.db())?;
+    pub fn new(programs: &[Box<dyn Program>]) -> Self {
+        Self { watches: programs.iter().map(|program| (program.key(), program.watch())).collect() }
+    }
+
+    pub fn refresh(&mut self, store: &Store) -> Res<()> {
+        let accounts = linked_accounts(&store.db())?;
         let now = Utc::now();
         let mut observations = HashMap::new();
-        let mut parents = Vec::new();
-        let mut locations = HashSet::new();
-        let mut owners = claude::owners(home);
-        let has_native = linked.values().any(|links| links.native.is_some());
-        let mut server = has_native.then(|| opencode::Server::local(home)).flatten();
+        let mut creators = Vec::new();
+        let mut models = HashMap::new();
+        let mut agents = HashMap::new();
 
-        for (&user, links) in &linked {
-            let claude = links.claude.as_ref().map(|(link, has_parent)| {
-                let location = &link.location;
-                locations.insert(location.clone());
-                if let Some(owner) = self.owners.get(&location.session) {
-                    owners.entry(location.session.clone()).or_insert_with(|| owner.without_status());
+        // The programs come in the order of preference.
+        for (program, watch) in &mut self.watches {
+            let links = accounts.iter().flat_map(|account| account.links.iter().map(move |link| (account, link)))
+                .filter(|(_, link)| link.program == *program).collect::<Vec<_>>();
+            let sessions = links.iter().map(|(_, link)| &link.session).collect::<Vec<_>>();
+            for ((account, link), Seen { state, agents: open, creator, model }) in links.into_iter().zip(watch.look(&sessions, now)) {
+                if !open.is_empty() {
+                    agents.entry(account.user).or_insert((*program, open));
                 }
-                let owner = owners.get(&location.session);
-                let child = location.subagent.is_some();
-                let meta = child.then(|| location.agent_meta(home)).flatten();
-                let mut file = location.open(home).ok();
-                if !has_parent && let (Some((meta, _)), Some(file)) = (&meta, &mut file)
-                    && let Some(subagent) = claude::parent(meta)
-                {
-                    if !self.starts.contains_key(location) && let Some(at) = transcripts::first_timestamp(file) {
-                        self.starts.insert(location.clone(), at);
-                    }
-                    if let Some(at) = self.starts.get(location) {
-                        parents.push((user, &link.id, stamp(*at), Parent::Claude { location, subagent }));
-                    }
+                if let Some(state) = state {
+                    let state = match observations.remove(&account.user) {
+                        Some(better) => Observation::merge(better, &state),
+                        None => state,
+                    };
+                    observations.insert(account.user, state);
                 }
-                let log = self.logs.entry(location.clone()).or_default();
-                let (reading, counts) = match owner {
-                    Some(owner) if owner.alive() => {
-                        if !file.as_mut().is_some_and(|file| log.update(file, owner).is_ok()) {
-                            *log = claude::Log::default();
-                        }
-                        (log.observation(owner, child, meta.as_ref(), now), log.background_counts())
-                    }
-                    Some(_) => (Observation::new(State::Offline, now), (0, 0)),
-                    None => (Observation::new(State::Offline, now).guess(), (0, 0)),
-                };
-                (link.linked_at.as_str(), reading, counts)
-            });
-            let native = links.native.as_ref().map(|link| {
-                let Some(server) = &mut server else { return (link.linked_at.as_str(), None) };
-                let Some(info) = server.session(&link.session) else { return (link.linked_at.as_str(), None) };
-                if !link.has_parent && let Some(parent) = info["parentID"].as_str().filter(|id| opencode::opencode_id(id))
-                    && let Some(at) = claude::millis(&info["time"]["created"])
-                {
-                    parents.push((user, &link.id, stamp(at), Parent::OpenCode(parent.to_owned())));
+                if let Some(creator) = creator.filter(|_| !account.has_creator) {
+                    creators.push((account.user, link, creator));
                 }
-                let projected = claude.as_ref().filter(|(at, _, _)| *at == link.linked_at).map_or((0, 0), |(_, _, counts)| *counts);
-                (link.linked_at.as_str(), Some(server.observe(&info, projected, now)))
-            });
-            let reading = match (claude, native) {
-                (Some((at, reading, _)), Some((native_at, native))) if native_at >= at => native
-                    .or_else(|| (at == native_at).then_some(reading))
-                    .unwrap_or_else(|| Observation::new(State::Offline, now).guess()),
-                (Some((_, reading, _)), _) => reading,
-                (None, Some((_, native))) => native.unwrap_or_else(|| Observation::new(State::Offline, now).guess()),
-                (None, None) => continue,
-            };
-            observations.insert(user, reading);
+                // A program that only mirrors a session gives the model of its own agent.
+                if let Some(model) = model.filter(|_| !account.has_model && account.links[0].id == link.id) {
+                    models.insert(account.user, model);
+                }
+            }
         }
-        owners.retain(|session, _| locations.iter().any(|location| &location.session == session));
-        self.owners = owners;
-        self.logs.retain(|location, _| locations.contains(location));
-        self.starts.retain(|location, _| locations.contains(location));
+        for account in &accounts {
+            observations.entry(account.user).or_insert_with(|| Observation::new(State::Offline, now).guess());
+        }
 
         let listening = store.listening();
-        let db = store.db();
         let mut changed = false;
-        for (user, link, start, parent) in parents {
-            changed |= resolve_parent(&db, user, link, &start, parent)?;
+        for (user, model) in models {
+            changed |= store.learn_model(user, &model)?;
         }
-        name_children(&db, &mut observations, &listening)?;
+        let db = store.db();
+        for (user, link, creator) in creators {
+            changed |= resolve_creator(&db, user, link, &creator)?;
+        }
+        name_children(&db, &mut observations, &listening, &agents.keys().copied().collect())?;
         drop(db);
-        store.observe_harnesses(observations);
+        settle_agents(&accounts, agents, &mut observations, &listening);
+        store.observe_programs(observations);
         if changed {
             store.emit(serde_json::json!({ "type": "people" }));
         }
@@ -124,7 +86,8 @@ impl Monitor {
     }
 }
 
-fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, listening: &HashMap<i64, DateTime<Utc>>) -> Res<()> {
+/// Name the subagents of a parent whose program does not say which ones it waits for.
+fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, listening: &HashMap<i64, DateTime<Utc>>, except: &HashSet<i64>) -> Res<()> {
     let mut query = db.prepare("SELECT p.parent_id, u.id, u.name FROM agent_parents p JOIN users u ON u.id = p.user_id
         WHERE p.parent_id IS NOT NULL ORDER BY u.id")?;
     let mut names = HashMap::<i64, Vec<String>>::new();
@@ -134,7 +97,7 @@ fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, 
             names.entry(parent).or_default().push(name);
         }
     }
-    for (parent, names) in names {
+    for (parent, names) in names.into_iter().filter(|(parent, _)| !except.contains(parent)) {
         if let Some(observation) = observations.get_mut(&parent) {
             observation.name_agents(&names);
         }
@@ -142,29 +105,56 @@ fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, 
     Ok(())
 }
 
-fn linked_accounts(db: &Connection) -> Res<HashMap<i64, Links>> {
-    let mut result = HashMap::<i64, Links>::new();
-    let mut rows = db.prepare(
-        "SELECT t.link_id, t.linked_at, t.project, t.session, t.subagent, t.device, t.inode, u.id, t.started_by IS NOT NULL
-         FROM users u JOIN transcript_links t ON t.rowid = (SELECT rowid FROM transcript_links
-           WHERE user_id = u.id ORDER BY linked_at DESC, rowid DESC LIMIT 1)",
-    )?;
-    for row in rows.query_map([], |r| Ok((r.get::<_, i64>(7)?, link_row(r)?, r.get::<_, bool>(8)?)))? {
-        let (user, link, has_parent) = row?;
-        result.entry(user).or_default().claude = Some((link, has_parent));
+/// A parent waits only for subagents that do something. The accounts of its subagents say
+/// that better than the program, which only knows that their turns are open.
+fn settle_agents(accounts: &[Account], agents: HashMap<i64, (&str, Vec<String>)>, observations: &mut HashMap<i64, Observation>, listening: &HashMap<i64, DateTime<Utc>>) {
+    let known = accounts.iter().flat_map(|account| account.links.iter().map(move |link| ((link.program.as_str(), link.session.id.as_str()), account)))
+        .collect::<HashMap<_, _>>();
+    // Children come before their parents if a parent rests only because its children do.
+    let mut open = agents.into_iter().collect::<Vec<_>>();
+    while !open.is_empty() {
+        let parents = open.iter().map(|(user, _)| *user).collect::<HashSet<_>>();
+        let blocked = |sessions: &[String], program: &str| sessions.iter()
+            .any(|session| known.get(&(program, session.as_str())).is_some_and(|child| parents.contains(&child.user)));
+        let (mut later, mut ready): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, (program, sessions))| blocked(sessions, program));
+        if ready.is_empty() {
+            std::mem::swap(&mut later, &mut ready);
+        }
+        for (user, (program, sessions)) in ready {
+            let children = sessions.iter().map(|session| known.get(&(program, session.as_str()))).collect::<Vec<_>>();
+            let works = |child: &Account| observations.get(&child.user)
+                .is_some_and(|state| state.works(listening.get(&child.user).copied()));
+            let resting = children.iter().flatten().filter(|child| !works(child)).count();
+            let mut names = children.iter().flatten().filter(|child| works(child)).map(|child| child.name.clone()).collect::<Vec<_>>();
+            names.sort();
+            if let Some(observation) = observations.remove(&user) {
+                let mut observation = observation.without_agents(resting);
+                observation.name_agents(&names);
+                observations.insert(user, observation);
+            }
+        }
+        open = later;
     }
-    let mut rows = db.prepare(
-        "SELECT o.link_id, o.session, o.linked_at, u.id, o.started_by IS NOT NULL
-         FROM users u JOIN opencode_links o ON o.rowid = (SELECT rowid FROM opencode_links
-           WHERE user_id = u.id ORDER BY linked_at DESC, rowid DESC LIMIT 1)",
-    )?;
-    for row in rows.query_map([], |r: &Row| Ok((r.get::<_, i64>(3)?, Native {
-        id: r.get(0)?, session: r.get(1)?, linked_at: r.get(2)?, has_parent: r.get(4)?,
-    })))? {
-        let (user, native) = row?;
-        result.entry(user).or_default().native = Some(native);
+}
+
+fn linked_accounts(db: &Connection) -> Res<Vec<Account>> {
+    let mut query = db.prepare(&format!(
+        "SELECT {}, l.user_id, l.started_by IS NOT NULL, coalesce(u.model, 'unknown') != 'unknown', u.name
+         FROM session_links l JOIN users u ON u.id = l.user_id
+         WHERE l.linked_at = (SELECT max(linked_at) FROM session_links WHERE user_id = l.user_id)
+         ORDER BY l.user_id, l.rowid", super::LINK))?;
+    let mut accounts = Vec::<Account>::new();
+    for row in query.query_map([], |r| Ok((super::link_row(r)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))? {
+        let (link, user, has_creator, has_model, name) = row?;
+        match accounts.last_mut().filter(|account| account.user == user) {
+            Some(account) => {
+                account.links.push(link);
+                account.has_creator |= has_creator;
+            }
+            None => accounts.push(Account { user, name, links: vec![link], has_creator, has_model }),
+        }
     }
-    Ok(result)
+    Ok(accounts)
 }
 
 /// Prefer the account that had most recently linked the parent when the child
@@ -194,22 +184,15 @@ fn choose_parent(candidates: impl Iterator<Item = (i64, String)>, start: &str) -
     }
 }
 
-fn resolve_parent(db: &Connection, user: i64, link: &str, start: &str, parent: Parent<'_>) -> Res<bool> {
-    let (table, condition, values) = match parent {
-        Parent::Claude { location, ref subagent } => ("transcript_links", "project = ?2 AND session = ?3 AND subagent IS ?4",
-            vec![Some(location.project.as_str()), Some(location.session.as_str()), subagent.as_deref()]),
-        Parent::OpenCode(ref session) => ("opencode_links", "session = ?2", vec![Some(session.as_str())]),
-    };
-    let mut select = db.prepare(&format!("SELECT user_id, linked_at FROM {table} WHERE user_id != ?1 AND {condition}"))?;
-    let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&user];
-    parameters.extend(values.iter().map(|value| value as &dyn rusqlite::ToSql));
-    let candidates = select.query_map(parameters.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?
+fn resolve_creator(db: &Connection, user: i64, link: &Link, creator: &Creator) -> Res<bool> {
+    let mut select = db.prepare("SELECT user_id, linked_at FROM session_links WHERE user_id != ?1 AND program = ?2 AND session = ?3")?;
+    let candidates = select.query_map(params![user, link.program, creator.session], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(parent) = choose_parent(candidates.into_iter(), start) else { return Ok(false) };
+    let Some(parent) = choose_parent(candidates.into_iter(), &stamp(creator.at)) else { return Ok(false) };
     let cycle = db.query_row(
         "WITH RECURSIVE edges(user_id, parent_id) AS (
-             SELECT user_id, started_by FROM transcript_links WHERE started_by IS NOT NULL
-             UNION ALL SELECT user_id, started_by FROM opencode_links WHERE started_by IS NOT NULL
+             SELECT user_id, started_by FROM session_links WHERE started_by IS NOT NULL
+             UNION ALL SELECT id, started_by FROM users WHERE started_by IS NOT NULL
          ), ancestors(id) AS (
              SELECT ?1 UNION SELECT edges.parent_id FROM edges JOIN ancestors ON edges.user_id = ancestors.id
          )
@@ -220,7 +203,7 @@ fn resolve_parent(db: &Connection, user: i64, link: &str, start: &str, parent: P
         return Ok(false);
     }
     // Relinking or unlinking while a scan runs cannot add a parent to another link.
-    Ok(db.execute(&format!("UPDATE {table} SET started_by = ?1 WHERE link_id = ?2 AND started_by IS NULL"), params![parent, link])? != 0)
+    Ok(db.execute("UPDATE session_links SET started_by = ?1 WHERE link_id = ?2 AND started_by IS NULL", params![parent, link.id])? != 0)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -250,12 +233,13 @@ mod tests {
             fs::create_dir_all(home.join(".claude/sessions")).unwrap();
             let store = Store::open(&home.join("lalia.db")).unwrap();
             let now = Utc.timestamp_millis_opt(Utc::now().timestamp_millis()).unwrap();
-            Self { store, home, now, monitor: Monitor::default() }
+            let monitor = Monitor::new(&crate::programs::all(&home));
+            Self { store, home, now, monitor }
         }
 
         fn owner(&self, status: &str, same_process: bool) {
             let pid = std::process::id();
-            let mut start = claude::proc_start(pid).unwrap();
+            let mut start = crate::programs::proc_start(pid).unwrap();
             if !same_process {
                 start += 1;
             }
@@ -281,13 +265,14 @@ mod tests {
         fn link(&self, user: &Registration, child: Option<&str>, at: DateTime<Utc>) {
             let file = fs::metadata(self.path(child)).unwrap();
             self.store.db().execute(
-                "INSERT INTO transcript_links VALUES (?1, ?2, 'test', 'main', ?3, ?4, ?5, ?6, NULL)",
-                params![user.user["id"].as_i64(), secret(), child, file.dev() as i64, file.ino() as i64, stamp(at)],
+                "INSERT INTO session_links VALUES (?1, ?2, 'claude', ?3, ?4, ?5, NULL)",
+                params![user.user["id"].as_i64(), secret(), child.map_or("test/main".into(), |child| format!("test/main/{child}")),
+                    format!("{}:{}", file.dev(), file.ino()), stamp(at)],
             ).unwrap();
         }
 
         fn refresh(&mut self) {
-            self.monitor.refresh(&self.store, &self.home).unwrap();
+            self.monitor.refresh(&self.store).unwrap();
         }
 
         fn view(&self, observer: &Registration, username: &str) -> Value {
@@ -397,7 +382,11 @@ mod tests {
         w.link(&parent, None, at - Duration::seconds(1));
         w.link(&later, None, now);
         w.link(&child, Some("agent-child"), now);
+        for model in ["<synthetic>", "Example-1"] {
+            w.append(Some("agent-child"), json!({ "type": "assistant", "timestamp": stamp(at), "message": { "model": model } }));
+        }
         w.refresh();
+        assert_eq!(w.view(&parent, "child")["model"], "example-1", "the agent did not give its model");
         assert_eq!(w.view(&parent, "child")["started_by"], "atlas", "choose the account linked when the child started");
         assert_eq!(w.view(&parent, "nested")["started_by"], "child", "a parent can link after its child");
         w.append(Some("agent-child"), result(at, "bash", json!({})));
@@ -480,6 +469,23 @@ mod tests {
         w.store.disconnect(&actor, false);
         w.store.disconnect(&actor, false);
         assert_eq!(w.view(&observer, "atlas")["state"], "working", "the rest of the command runs");
+
+        // The parent has no work left if its subagent only listens.
+        w.append(None, result(later, "shell", json!({})));
+        w.append(None, tool(later, "spawn", "Agent", json!({})));
+        w.append(None, result(later, "spawn", json!({ "agentId": "child", "status": "async_launched", "isAsync": true })));
+        w.append(None, json!({ "type": "system", "subtype": "turn_duration", "timestamp": stamp(later) }));
+        w.append(Some("agent-child"), tool(later, "listen", "Bash", json!({ "command": "lalia wait" })));
+        let child = w.store.register("child", false).unwrap();
+        w.link(&child, Some("agent-child"), at);
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["waiting_for"], "1 subagent (child)");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let actor = w.store.authenticate(Some(&child.token)).unwrap();
+        w.store.connect(&actor, false);
+        w.refresh();
+        assert_eq!(w.view(&observer, "child")["state"], "idle");
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
     }
 
     #[test]

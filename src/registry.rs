@@ -287,6 +287,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("auth register", Anyone, Local, vec![
             pos("role", Line(33), "Your role, such as engineer; Lalia names you engineer-1, engineer-2... With --human, your exact username"),
             opt("model", Line(256), "Required for an agent: its model ID, such as gpt-6.2-sol, or unknown"),
+            opt("started_by", Line(33), "The account that started you, if it is in another program"),
             opt("human", Flag, "Mark this account as a person, with the exact username given"),
         ], "registration", "Create an identity and show its login once"),
         cmd("auth migrate", Anyone, Local, vec![
@@ -308,7 +309,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("since", Time, "At or after this RFC 3339 time or date"), opt("until", Time, "Before this RFC 3339 time or date"),
         ]), "page<activity_item>",
             "Show channel messages and ticket activity, newest first"),
-        cmd("session link", User, Credential, vec![opt("opencode_session", Line(100), "Local OpenCode session ID; normally supplied by its shell environment")], "link_code", "Link your agent account from a supported harness shell tool"),
+        cmd("session link", User, Credential, vec![
+            opt("program", Line(20), "The program of the session; normally known from the shell"),
+            opt("session", Line(200), "The session ID in that program; normally known from the shell"),
+        ], "link_code", "Link your agent account to the program session whose shell runs this command"),
         cmd("session view", User, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's latest linked session"),
         cmd("session around", User, Read, vec![
             opt("message", Id, "Channel message ID or link"),
@@ -481,7 +485,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user reset-passcode", Admin, Credential, vec![name("username", "Whose passcode to reset")], "passcode_reset",
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(&["message", "ticket", "comment", "file", "feedback"]), "Message, ticket, comment, file or feedback"), id("Its ID")], "redaction",
-             "Human administrator only: erase a record's text and files in Lalia; the record stays. Redacting a file also erases every attachment with identical bytes, even on other posts. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
+             "Human administrator only: erase a record's text and files in Lalia; the record stays. Redacting a file also erases every attachment with identical bytes, even on other posts. Text may remain in the logs of agent programs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee"),
             opt("all", Flag, "Remove all assignees; use instead of --username"),
             opt("reason", Line(300), "Shown to the removed assignees and in the history")], "ticket & delivery", "Remove assignees as an administrator"),
@@ -502,8 +506,8 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("unread", "integer?~"), ("oldest_unread_at", "time?~")]),
     ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("actor", "string"), ("body", "string?"), ("truncated", "boolean"), ("command", "string~"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
-    ("link_code", &[("link_code", "string"), ("opencode", "state_only|not_found~"), ("note", "string~")]),
-    ("session_link", &[("id", "string"), ("harness", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
+    ("link_code", &[("link_code", "string"), ("linked", "boolean~"), ("note", "string~")]),
+    ("session_link", &[("id", "string"), ("program", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
     ("session_view", &[("link", "session_link?"), ("state", "ok|missing|state_only")]),
     ("session_context", &[("username", "string"), ("at", "time"), ("state", "ok|missing|ambiguous"),
         ("link", "session_link?"), ("page", "session_context_page?"), ("candidates", "[session_link]"), ("reason", "string?"), ("next_candidate", "string?")]),
@@ -600,7 +604,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("migration_cleanup", &[("removed", "integer")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
@@ -907,7 +911,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification.",
-            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
+            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

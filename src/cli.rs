@@ -9,6 +9,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
+use crate::programs::{self, Here};
 use crate::error::{Error, Res, internal, invalid};
 use crate::files::{self, Home};
 use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
@@ -216,11 +217,13 @@ fn run(root: &ArgMatches) -> Res<()> {
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
     let mut input = call.absolute(input)?;
-    if command.path == "session link" && input.get("opencode_session").is_none()
-        && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
-        && crate::agent_sessions::opencode_id(&session)
+    if command.path == "session link" && input["program"].is_null() && input["session"].is_null()
+        && let Some((program, here)) = programs::here(crate::agent_sessions::home().as_deref())
     {
-        input["opencode_session"] = session.into();
+        input["program"] = program.into();
+        if let Here::Session(session) = here {
+            input["session"] = session.into();
+        }
     }
     if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
         input["limit"] = limit.into();
@@ -443,6 +446,13 @@ impl Call<'_> {
     }
 
     fn print(&self, result: &mut Value) -> Res<()> {
+        // A program shows standard error to its agent too. So the code still reaches the log
+        // if the agent keeps its login out of it.
+        if matches!(self.command.path, "auth register" | "session link") && let Some(code) = result["link_code"].as_str()
+            && (self.pretty || self.fields().is_some() || !same_output())
+        {
+            eprintln!("{}", json!({ "link_code": code }));
+        }
         if let Some(fields) = self.fields() {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
@@ -612,9 +622,18 @@ impl Call<'_> {
             if args.opt("model").is_some() {
                 return Err(invalid("People do not have a model. Remove `--model`.").with("argument", "model"));
             }
+            if args.opt("started_by").is_some() {
+                return Err(invalid("Only an agent has a creator. Remove `--started-by`.").with("argument", "started_by"));
+            }
             json!({ "username": args.str("role"), "human": true })
         } else {
-            json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))? })
+            let (program, session) = match programs::here(crate::agent_sessions::home().as_deref()) {
+                Some((program, Here::Session(session))) => (Some(program), Some(session)),
+                Some((program, Here::Code)) => (Some(program), None),
+                None => (None, None),
+            };
+            json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))?,
+                "started_by": args.opt("started_by"), "program": program, "session": session })
         };
         let mut client = self.client()?;
         let created = client.call("auth.register", None, &input)?;
@@ -964,9 +983,26 @@ fn registration(created: Value) -> Value {
     let passcode = created["passcode"].as_str().unwrap_or_default();
     let is_agent = created["user"]["kind"] == "agent";
     let login = is_agent.then(|| format!("{name}:{passcode}"));
-    json!({ "username": name, "user": created["user"], "login": login,
+    let mut output = json!({ "username": name, "user": created["user"], "login": login,
         "passcode": (!is_agent).then_some(passcode),
-        "next": is_agent.then(|| next_step("--as '<your-login>'", "")) })
+        "next": is_agent.then(|| next_step("--as '<your-login>'", "")) });
+    // The code links the session if it appears in the log of this command.
+    for key in ["linked", "note", "link_code"] {
+        if !created[key].is_null() {
+            output[key] = created[key].clone();
+        }
+    }
+    output
+}
+
+/// Whether standard output and standard error go to the same place.
+fn same_output() -> bool {
+    use std::os::fd::AsFd;
+    let place = |fd: std::os::fd::BorrowedFd<'_>| {
+        let metadata = std::fs::File::from(fd.try_clone_to_owned().ok()?).metadata().ok()?;
+        Some((std::os::unix::fs::MetadataExt::dev(&metadata), std::os::unix::fs::MetadataExt::ino(&metadata)))
+    };
+    place(io::stdout().as_fd()).is_some_and(|stdout| Some(stdout) == place(io::stderr().as_fd()))
 }
 
 /// The exact command that starts listening. It repeats LALIA_HOME and the path to this

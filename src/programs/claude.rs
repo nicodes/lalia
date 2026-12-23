@@ -1,0 +1,629 @@
+//! Claude Code keeps a file for each running process and a log for each session and subagent.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use super::jsonl::{self, Lines, timestamp};
+use super::shell::{Call, lalia_listener};
+use super::{Creator, Entry, Found, Here, Log, Program, Seen, Session, Watch, known_id, millis};
+use crate::files::{open_at_read, small_json};
+use crate::store::presence::{Observation, State};
+
+const LINK_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) struct Claude {
+    home: PathBuf,
+}
+
+impl Claude {
+    pub fn new(home: &Path) -> Self {
+        Self { home: home.to_owned() }
+    }
+}
+
+impl Program for Claude {
+    fn key(&self) -> &'static str { "claude" }
+
+    fn name(&self) -> &'static str { "Claude Code" }
+
+    fn mark(&self) -> &'static str { "CLAUDECODE" }
+
+    fn process(&self, _: &[u32]) -> Option<u32> {
+        std::env::var("CLAUDE_PID").ok()?.parse().ok()
+    }
+
+    /// The session ID in the environment is the same for a session and its subagents.
+    fn here(&self) -> Option<Here> {
+        std::env::var_os("CLAUDECODE").map(|_| Here::Code)
+    }
+
+    fn confirm(&self, _: &str) -> bool { false }
+
+    fn find_codes(&self, since: SystemTime, first: DateTime<Utc>, found: &mut dyn FnMut(Found)) -> bool {
+        let mut complete = true;
+        candidates(&self.home, since, |location, mut file| match codes(&mut file, first) {
+            Ok(codes) => for (code, at, own_tool) in codes {
+                found(Found { session: location.session(&file), code, at, own_tool });
+            },
+            Err(_) => complete = false,
+        });
+        complete
+    }
+
+    fn label(&self, session: &str) -> (String, Option<String>) {
+        Location::parse(session).map_or_else(|| (session.to_owned(), None), |location| (location.main, location.subagent))
+    }
+
+    fn watch(&self) -> Box<dyn Watch> {
+        Box::new(Watcher { home: self.home.clone(), owners: HashMap::new(), logs: HashMap::new(), starts: HashMap::new() })
+    }
+
+    fn open(&self, session: &Session) -> Option<Box<dyn Log>> {
+        let file = Location::parse(&session.id)?.open(&self.home, session).ok()?;
+        Some(Box::new(Lines { file, entries }))
+    }
+}
+
+/// Where the log is, below the folder of all projects.
+#[derive(Clone)]
+struct Location {
+    project: String,
+    main: String,
+    subagent: Option<String>,
+}
+
+impl Location {
+    fn parse(id: &str) -> Option<Self> {
+        let mut parts = id.split('/').map(str::to_owned);
+        let location = Self { project: parts.next()?, main: parts.next()?, subagent: parts.next() };
+        parts.next().is_none().then_some(location)
+    }
+
+    fn id(&self) -> String {
+        let agent = self.subagent.as_ref().map_or(String::new(), |agent| format!("/{agent}"));
+        format!("{}/{}{agent}", self.project, self.main)
+    }
+
+    fn session(&self, file: &File) -> Session {
+        Session { id: self.id(), file: file.metadata().ok().map(|meta| identity(&meta)) }
+    }
+
+    fn path(&self) -> PathBuf {
+        let project = PathBuf::from(&self.project);
+        match &self.subagent {
+            Some(agent) => project.join(&self.main).join("subagents").join(format!("{agent}.jsonl")),
+            None => project.join(format!("{}.jsonl", self.main)),
+        }
+    }
+
+    fn open(&self, home: &Path, session: &Session) -> io::Result<File> {
+        let file = open_under(home, &self.path())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 || session.file.as_ref() != Some(&identity(&metadata)) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(file)
+    }
+
+    fn agent_meta(&self, home: &Path) -> Option<(Value, DateTime<Utc>)> {
+        let subagent = self.subagent.as_deref()?;
+        small_json(open_under(home, &self.path().with_file_name(format!("{subagent}.meta.json"))).ok()?)
+    }
+}
+
+fn identity(file: &fs::Metadata) -> String {
+    format!("{}:{}", file.dev() as i64, file.ino() as i64)
+}
+
+fn open_under(home: &Path, relative: &Path) -> io::Result<File> {
+    let mut directory = File::open(home)?;
+    for part in [".claude", "projects"] {
+        directory = open_at_read(&directory, part.as_ref(), true)?;
+    }
+    let mut parts = relative.components().peekable();
+    while let Some(Component::Normal(name)) = parts.next() {
+        let child = open_at_read(&directory, name, parts.peek().is_some())?;
+        if parts.peek().is_none() {
+            return Ok(child);
+        }
+        directory = child;
+    }
+    Err(io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Directory iteration yields names only. Each candidate is reopened beneath the
+/// expected root using directory descriptors before any contents are examined.
+fn candidates(home: &Path, since: SystemTime, mut visit: impl FnMut(Location, File)) {
+    let projects = home.join(".claude/projects");
+    let children = |path: &Path| fs::read_dir(path).into_iter().flatten().filter_map(Result::ok);
+    let mut open = |location: Location| {
+        let Ok(file) = open_under(home, &location.path()) else { return };
+        let Ok(meta) = file.metadata() else { return };
+        if meta.is_file() && meta.nlink() == 1 && !meta.modified().is_ok_and(|modified| modified < since) {
+            visit(location, file);
+        }
+    };
+    for project in children(&projects) {
+        if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(project_name) = project.file_name().into_string() else { continue };
+        for entry in children(&project.path()) {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if let Some(main) = name.strip_suffix(".jsonl").filter(|id| known_id(id)) {
+                open(Location { project: project_name.clone(), main: main.into(), subagent: None });
+            } else if known_id(&name) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                for agent in children(&entry.path().join("subagents")) {
+                    let Ok(file_name) = agent.file_name().into_string() else { continue };
+                    let Some(subagent) = file_name.strip_suffix(".jsonl").filter(|id| id.starts_with("agent-") && known_id(id)) else { continue };
+                    open(Location { project: project_name.clone(), main: name.clone(), subagent: Some(subagent.into()) });
+                }
+            }
+        }
+    }
+}
+
+/// Search a file's recent append-only records for link codes in successful tool
+/// results. Normal prompts, assistant text and quoted JSON do not count.
+fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateTime<Utc>, bool)>> {
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LINK_SCAN_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; (len - start) as usize];
+    file.read_exact(&mut tail)?;
+    let mut found = Vec::new();
+    // The first line may start outside the tail. The last may still be in flight.
+    // Appended records are not necessarily in timestamp order.
+    for bytes in tail.split_inclusive(|b| *b == b'\n').skip(usize::from(start > 0)) {
+        if bytes.last() != Some(&b'\n') {
+            continue;
+        }
+        let Ok(line) = serde_json::from_slice::<Value>(bytes) else { continue };
+        if line["type"] != "user" {
+            continue;
+        }
+        let Some(at) = timestamp(&line).filter(|at| *at >= since) else { continue };
+        // The tools of a plugin, which can stand for another program, leave a text or a list.
+        let own_tool = line["toolUseResult"].is_object();
+        for block in line["message"]["content"].as_array().into_iter().flatten()
+            .filter(|b| b["type"] == "tool_result" && b["is_error"] != true)
+        {
+            for output in text(&block["content"]).lines() {
+                if let Ok(Value::Object(value)) = serde_json::from_str(output.trim())
+                    && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35)
+                {
+                    found.push((code.into(), at, own_tool));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
+    let role = line["type"].as_str();
+    let content = &line["message"]["content"];
+    let written = match role {
+        Some("assistant") => Some("text"),
+        Some("user") if line["isMeta"] != true => Some("prompt"),
+        _ => None,
+    };
+    let plain = content.is_string().then_some(written).flatten().map(|kind| (0, kind, content));
+    let structured = content.as_array().into_iter().flatten().enumerate().filter_map(move |(index, block)| {
+        let kind = match (role, block["type"].as_str()) {
+            (Some("assistant"), Some("thinking")) if !text(&block["thinking"]).trim().is_empty() => "thinking",
+            (Some("assistant"), Some("tool_use")) => "call",
+            (Some("user"), Some("tool_result")) => "result",
+            (_, Some("text")) => written?,
+            _ => return None,
+        };
+        Some((index, kind, block))
+    });
+    plain.into_iter().chain(structured)
+}
+
+pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
+    let at = timestamp(line);
+    blocks(line).map(|(index, kind, block)| {
+        let mut entry = Entry::new(at, kind, String::new());
+        match kind {
+            "thinking" => entry.text = text(&block["thinking"]),
+            "call" => {
+                entry.tool = block["name"].as_str().map(str::to_owned);
+                entry.tool_id = block["id"].as_str().map(str::to_owned);
+                let input = &block["input"];
+                match entry.tool.as_deref() {
+                    Some("Bash" | "bash" | "shell") if input["command"].is_string() => {
+                        entry.text = text(&input["command"]);
+                        entry.command = Some(entry.text.clone());
+                    }
+                    // A mirrored call of another program keeps the start of its action only.
+                    Some("mcp__opencode__action") => {
+                        entry.text = text(&input["action"]);
+                        entry.clipped = entry.text.encode_utf16().count() == 160;
+                        entry.command = entry.text.strip_prefix("shell ").or_else(|| entry.text.strip_prefix("bash ")).map(str::to_owned);
+                    }
+                    _ => entry.text = input.to_string(),
+                }
+            }
+            "result" => {
+                entry.tool_id = block["tool_use_id"].as_str().map(str::to_owned);
+                entry.error = block["is_error"] == true;
+                entry.text = text(&block["content"]);
+                entry.clipped = entry.text.len() >= 2000
+                    && (entry.tool_id.as_deref().is_some_and(|id| id.starts_with("toolu_oc"))
+                        || entry.text.encode_utf16().count() == 2000);
+            }
+            _ if block.is_string() => entry.text = text(block),
+            _ => entry.text = text(&block["text"]),
+        }
+        (index, entry)
+    }).collect()
+}
+
+struct Watcher {
+    home: PathBuf,
+    owners: HashMap<String, Owner>,
+    logs: HashMap<Session, Replay>,
+    starts: HashMap<Session, DateTime<Utc>>,
+}
+
+impl Watch for Watcher {
+    fn look(&mut self, sessions: &[&Session], now: DateTime<Utc>) -> Vec<Seen> {
+        let mut owners = owners(&self.home);
+        let locations = sessions.iter().map(|session| Location::parse(&session.id)).collect::<Vec<_>>();
+        let seen = sessions.iter().zip(&locations).map(|(&session, location)| {
+            let Some(location) = location else { return Seen::default() };
+            if let Some(owner) = self.owners.get(&location.main) {
+                owners.entry(location.main.clone()).or_insert_with(|| owner.without_status());
+            }
+            let child = location.subagent.is_some();
+            let meta = location.agent_meta(&self.home);
+            let mut file = location.open(&self.home, session).ok();
+            let creator = meta.as_ref().zip(file.as_mut()).and_then(|((meta, _), file)| {
+                let subagent = parent(meta)?;
+                if !self.starts.contains_key(session) {
+                    self.starts.insert(session.clone(), jsonl::first_timestamp(file)?);
+                }
+                Some(Creator { session: Location { subagent, ..location.clone() }.id(), at: self.starts[session] })
+            });
+            let log = self.logs.entry(session.clone()).or_default();
+            let state = match owners.get(&location.main) {
+                Some(owner) if owner.alive() => {
+                    if !file.as_mut().is_some_and(|file| log.update(file, owner).is_ok()) {
+                        *log = Replay::default();
+                    }
+                    log.observation(owner, child, meta.as_ref(), now)
+                }
+                Some(_) => Observation::new(State::Offline, now),
+                None => Observation::new(State::Offline, now).guess(),
+            };
+            let agents = log.agents.iter().map(|agent| {
+                let subagent = Some(format!("agent-{}", agent.trim_start_matches("agent-")));
+                Location { subagent, ..location.clone() }.id()
+            }).collect();
+            Seen { state: Some(state), agents, creator, model: log.model.clone() }
+        }).collect();
+        owners.retain(|main, _| locations.iter().flatten().any(|location| &location.main == main));
+        self.owners = owners;
+        self.logs.retain(|session, _| sessions.contains(&session));
+        self.starts.retain(|session, _| sessions.contains(&session));
+        seen
+    }
+}
+
+#[derive(Clone)]
+struct Owner {
+    pid: u32,
+    proc_start: u64,
+    born: Option<DateTime<Utc>>,
+    status: Option<String>,
+    status_at: Option<DateTime<Utc>>,
+}
+
+impl Owner {
+    pub fn alive(&self) -> bool {
+        proc_start(self.pid) == Some(self.proc_start)
+    }
+
+    pub fn without_status(&self) -> Self {
+        Self { status: None, status_at: None, ..self.clone() }
+    }
+
+    fn fallback(&self, now: DateTime<Utc>) -> Observation {
+        let at = self.status_at.unwrap_or(now);
+        match self.status.as_deref() {
+            Some("busy") => Observation::new(State::Working, at),
+            Some("idle") => Observation::new(State::Idle, at),
+            _ => Observation::new(State::Idle, at).guess(),
+        }
+    }
+}
+
+pub(crate) fn proc_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// Include dead records, so an old PID does not fall back to Lalia activity.
+fn owners(home: &Path) -> HashMap<String, Owner> {
+    let mut owners = HashMap::<String, Owner>::new();
+    let directory = || {
+        let root = open_at_read(&File::open(home)?, ".claude".as_ref(), true)?;
+        open_at_read(&root, "sessions".as_ref(), true)
+    };
+    let Ok(directory) = directory() else { return owners };
+    for entry in fs::read_dir(home.join(".claude/sessions")).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(file) = open_at_read(&directory, &name, false) else { continue };
+        let Some((record, _)) = small_json(file) else { continue };
+        let Some(session) = record["sessionId"].as_str().filter(|id| known_id(id)) else { continue };
+        let Some(proc_start) = record["procStart"].as_u64().or_else(|| record["procStart"].as_str()?.parse().ok()) else { continue };
+        if record["pid"].as_u64() != Some(u64::from(pid)) {
+            continue;
+        }
+        let owner = Owner {
+            pid, proc_start,
+            born: millis(&record["sessionSince"]).or_else(|| millis(&record["startedAt"])),
+            status: record["status"].as_str().map(str::to_owned),
+            status_at: millis(&record["statusUpdatedAt"]),
+        };
+        let priority = |o: &Owner| (o.alive(), o.born);
+        if owners.get(session).is_none_or(|old| priority(&owner) > priority(old)) {
+            owners.insert(session.to_owned(), owner);
+        }
+    }
+    owners
+}
+
+#[derive(Default)]
+struct Replay {
+    offset: u64,
+    epoch: Option<(u32, u64, Option<DateTime<Utc>>)>,
+    turn: Option<(bool, DateTime<Utc>)>,
+    tools: HashMap<String, (Call, bool)>, // tool use ID => call, and whether it ends as a listener
+    /// Projection records can put a result before its tool call.
+    results: HashSet<String>,
+    commands: HashMap<String, Option<String>>, // task ID => tool use ID, if known
+    agents: HashSet<String>,
+    finished: HashSet<String>,
+    agent_count: usize,
+    at: Option<DateTime<Utc>>,
+    model: Option<String>,
+}
+
+impl Replay {
+    pub fn update(&mut self, file: &mut File, owner: &Owner) -> io::Result<()> {
+        let epoch = Some((owner.pid, owner.proc_start, owner.born));
+        if self.epoch != epoch || file.metadata()?.len() < self.offset {
+            *self = Self::default();
+            self.epoch = epoch;
+        }
+        let mut offset = self.offset;
+        let result = jsonl::read_appended(file, &mut offset, |record| {
+            if let Some(at) = timestamp(&record) && owner.born.is_none_or(|born| at >= born) {
+                self.record(&record, at);
+            }
+        });
+        self.offset = offset;
+        result
+    }
+
+    pub fn observation(&self, owner: &Owner, child: bool, meta: Option<&(Value, DateTime<Utc>)>, now: DateTime<Utc>) -> Observation {
+        if !owner.alive() {
+            return Observation::new(State::Offline, now);
+        }
+        if child && let Some((meta, at)) = meta && meta["finished"] == true && self.at.is_none_or(|last| last <= *at) {
+            return Observation::closed_child(*at, self.commands.len(), self.agent_count);
+        }
+        match self.turn.filter(|(_, at)| child || owner.born.is_none_or(|born| *at >= born)) {
+            Some((true, at)) => match Call::blocked_on(self.tools.values().map(|(call, _)| *call)) {
+                Some(blocked) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count + blocked.agents)
+                    .blocks(at, blocked.listener_after),
+                None => Observation::new(State::Working, at).with_background(self.commands.len(), self.agent_count),
+            },
+            Some((false, at)) if child => Observation::closed_child(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
+            Some((false, at)) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
+            None if child => Observation::new(State::Offline, now).guess(),
+            None => owner.fallback(now),
+        }
+    }
+
+    fn transition(&mut self, active: bool, at: DateTime<Utc>) {
+        if self.turn.is_none_or(|(working, _)| working != active) {
+            self.turn = Some((active, at));
+        }
+        self.at = Some(at);
+        if !active {
+            self.tools.clear();
+            self.results.clear();
+        }
+    }
+
+    fn record(&mut self, record: &Value, at: DateTime<Utc>) {
+        let message = &record["message"];
+        let content = &message["content"];
+        // Messages that the program wrote itself have a name in angle brackets.
+        if record["type"] == "assistant" && let Some(model) = message["model"].as_str().filter(|name| !name.starts_with('<')) {
+            self.model = Some(model.to_owned());
+        }
+        match record["type"].as_str() {
+            Some("queue-operation") => {
+                if let Some(id) = record["stoppedTaskId"].as_str() {
+                    self.finish(id, at);
+                }
+                if let Some(text) = record["content"].as_str() {
+                    self.notification(text, at);
+                }
+            }
+            Some("attachment") => {
+                let attachment = &record["attachment"];
+                if attachment["type"] == "task_status" && terminal(attachment["status"].as_str())
+                    && let Some(id) = attachment["taskId"].as_str()
+                {
+                    self.finish(id, at);
+                }
+                // A notice that arrives during a turn.
+                if attachment["type"] == "queued_command" && attachment["commandMode"] == "task-notification"
+                    && let Some(text) = attachment["prompt"].as_str()
+                {
+                    self.notification(text, at);
+                }
+            }
+            Some("system") if record["subtype"] == "turn_duration" => {
+                if let Some(count) = record["pendingBackgroundAgentCount"].as_u64() {
+                    self.agent_count = count.try_into().unwrap_or(usize::MAX);
+                    if count == 0 {
+                        self.agents.clear();
+                    }
+                }
+                self.transition(false, at);
+            }
+            Some("assistant") if !message["isApiErrorMessage"].as_bool().unwrap_or(false) => {
+                let mut new_call = false;
+                for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                    let Some(id) = block["id"].as_str() else { continue };
+                    let command = (block["name"] == "Bash").then(|| block["input"]["command"].as_str()).flatten();
+                    let call = match block["name"].as_str() {
+                        Some("Agent" | "Task") => Call::Agent,
+                        _ => command.map_or(Call::Work, |command| Call::shell(command, at)),
+                    };
+                    let listener = command.is_some_and(lalia_listener);
+                    if listener {
+                        self.commands.retain(|_, call| call.as_deref() != Some(id));
+                    }
+                    if !self.results.contains(id) {
+                        self.tools.insert(id.to_owned(), (call, listener));
+                        new_call = true;
+                    }
+                }
+                if new_call {
+                    self.transition(true, at);
+                } else if matches!(message["stop_reason"].as_str(), Some("end_turn" | "stop_sequence" | "max_tokens"))
+                    && self.tools.is_empty()
+                {
+                    self.transition(false, at);
+                }
+            }
+            Some("user") => {
+                if let Some(text) = content.as_str() {
+                    // The program can put an explanation before its own notice.
+                    let notice = (record["origin"]["kind"] == "task-notification").then(|| text.find("<task-notification>")).flatten();
+                    let text = &text[notice.unwrap_or(0)..];
+                    if self.notification(text, at) || record["isMeta"] == true || record["isVisibleInTranscriptOnly"] == true {
+                        return;
+                    }
+                    if text.starts_with("[Request interrupted by user") {
+                        self.transition(false, at);
+                    } else if !text.trim().is_empty() && !text.starts_with("<local-command-") {
+                        self.transition(true, at);
+                    }
+                    return;
+                }
+                let mut results = content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result");
+                if let Some(block) = results.next() {
+                    let listener = self.result(block);
+                    if let Some(second) = results.next() {
+                        // A structured result belongs to a single call, never to a batch.
+                        self.result(second);
+                        results.for_each(|result| { self.result(result); });
+                    } else {
+                        let detail = &record["toolUseResult"];
+                        if block["is_error"] != true && matches!(detail["task_type"].as_str(), Some("local_agent" | "local_bash"))
+                            && let Some(id) = detail["task_id"].as_str()
+                        {
+                            self.finish(id, at);
+                        }
+                        self.background(detail, block["tool_use_id"].as_str(), listener, at);
+                    }
+                } else if let Some(blocks) = content.as_array() && record["isMeta"] != true {
+                    for text in blocks.iter().filter_map(|b| b["text"].as_str()) {
+                        if !self.notification(text, at) && !text.starts_with("<local-command-") {
+                            self.transition(!text.starts_with("[Request interrupted by user"), at);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn result(&mut self, block: &Value) -> bool {
+        let Some(id) = block["tool_use_id"].as_str() else { return false };
+        self.results.insert(id.to_owned());
+        self.tools.remove(id).is_some_and(|(_, listener)| listener)
+    }
+
+    fn background(&mut self, result: &Value, call: Option<&str>, listener: bool, at: DateTime<Utc>) {
+        if !listener && let Some(id) = result["backgroundTaskId"].as_str() && !self.finished.contains(id) {
+            self.commands.insert(id.to_owned(), call.map(str::to_owned));
+            self.at = Some(at);
+        }
+        if result["isAsync"] == true && result["status"] == "async_launched"
+            && let Some(id) = result["agentId"].as_str() && !self.finished.contains(id) && self.agents.insert(id.to_owned())
+        {
+            self.agent_count += 1;
+            self.at = Some(at);
+        }
+    }
+
+    fn notification(&mut self, text: &str, at: DateTime<Utc>) -> bool {
+        let text = text.trim_start();
+        let mut text = text.strip_prefix("<system-reminder>").map(str::trim_start).unwrap_or(text);
+        let mut found = false;
+        while let Some((task, rest)) = text.strip_prefix("<task-notification>").and_then(|text| text.split_once("</task-notification>")) {
+            let tag = |open, close| task.split_once(open)?.1.split_once(close).map(|(value, _)| value.trim());
+            if terminal(tag("<status>", "</status>")) && let Some(id) = tag("<task-id>", "</task-id>") {
+                self.finish(id, at);
+            }
+            found = true;
+            text = rest.trim_start();
+        }
+        found
+    }
+
+    fn finish(&mut self, id: &str, at: DateTime<Utc>) {
+        self.finished.insert(id.to_owned());
+        let agent = self.agents.remove(id);
+        if agent {
+            self.agent_count = self.agent_count.saturating_sub(1);
+        }
+        let command = self.commands.remove(id).is_some();
+        if agent || command {
+            self.at = Some(at);
+        }
+    }
+}
+
+fn terminal(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "failed" | "killed" | "stopped" | "cancelled"))
+}
+
+fn parent(meta: &Value) -> Option<Option<String>> {
+    match meta["parentAgentId"].as_str() {
+        Some(id) if known_id(id) => Some(Some(if id.starts_with("agent-") { id.to_owned() } else { format!("agent-{id}") })),
+        None if meta["spawnDepth"] == 1 => Some(None),
+        _ => None,
+    }
+}
+

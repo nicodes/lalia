@@ -9,8 +9,6 @@ import { live } from "./live";
 import { renderPlain } from "./markdown";
 import { attempt, Avatar, AgentDot, Dialog, Dot, Empty, Failure, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
 
-const HARNESS: Record<string, string> = { opencode: "OpenCode", claude: "Claude Code" };
-
 export function PersonPage() {
   const params = useParams<{ name: string }>();
   // Another name is another page: nothing of one person may linger on the next.
@@ -26,7 +24,7 @@ function Person(props: { name: string }) {
   const reviews = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { reviewer: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
-  const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" }>("session.view", { username }), (c) => c.type === "people");
+  const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" | "state_only" }>("session.view", { username }), (c) => c.type === "people");
   // Nothing on the shared stream says that an agent linked a session, so look now and then.
   const looking = setInterval(() => document.visibilityState === "visible" && void session.refresh(), 10_000);
   onCleanup(() => clearInterval(looking));
@@ -86,7 +84,7 @@ function Person(props: { name: string }) {
                   <Show when={link()} fallback={<small>{session.error()?.message ?? <>None linked. {props.name} can link its own; <code>lalia guide</code> says how.</>}</small>}>
                     {(l) => (
                       <>
-                        <span>{HARNESS[l().harness] ?? l().harness}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
+                        <span>{l().program}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
                         <small>{props.name} linked it <Time at={l().linked_at} />. Agents and human administrators can see it.</small>
                       </>
                     )}
@@ -100,8 +98,12 @@ function Person(props: { name: string }) {
           {(id) => (
             // Hidden, not removed: coming back to it keeps the place and what was opened.
             <div class="pane" hidden={shown() !== "session"}>
-              <Show when={session.value()?.state !== "missing"} fallback={<Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>}>
-                <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} harness={link()?.harness} onStale={session.refresh} shown={shown() === "session"} />
+              <Show when={session.value()?.state !== "missing" && session.value()?.state !== "state_only"} fallback={
+                session.value()?.state === "state_only"
+                  ? <Empty title="No log for this session">Lalia shows the state of a session in {link()?.program}, but cannot read its log.</Empty>
+                  : <Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>
+              }>
+                <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} onStale={session.refresh} shown={shown() === "session"} />
               </Show>
             </div>
           )}
@@ -176,7 +178,7 @@ interface Part { data: Entry[]; older: string | null; newer: string }
 const PART = 100;
 
 /** The session's log, the end first. It is asked for again and again, so that nothing about it goes over the shared stream. */
-function Transcript(props: { name: string; started: boolean; by: string | null; link: string; harness?: string; shown: boolean; onStale: () => unknown }) {
+function Transcript(props: { name: string; started: boolean; by: string | null; link: string; shown: boolean; onStale: () => unknown }) {
   const [entries, setEntries] = createSignal<Entry[]>();
   const [older, setOlder] = createSignal<string | null>(null);
   const [unseen, setUnseen] = createSignal(0);
@@ -261,10 +263,7 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
   return (
     <>
       <div class="scroll" tabIndex={0} role="region" aria-label={`Session of ${props.name}`} ref={(e) => { scroller = e; room.observe(e); }} onScroll={() => { if (!scroller.clientHeight) return; following = atEnd(); if (following) setUnseen(0); }}>
-        <Show when={entries()} fallback={<Show when={problem()} fallback={<p class="fine">Opening the session</p>}>{(e) => (
-          // Lalia knows the state of such an agent before it can read its log.
-          <Show when={props.harness === "opencode" && e().code === "CONFLICT"} fallback={<Failure error={e()} what="session" retry={tick} />}><p class="fine">OpenCode started this agent. Lalia cannot show its log yet.</p></Show>
-        )}</Show>}>
+        <Show when={entries()} fallback={<Show when={problem()} fallback={<p class="fine">Opening the session</p>}>{(e) => <Failure error={e()} what="session" retry={tick} />}</Show>}>
           <Show when={older()}><button class="link more" onClick={showOlder}>Show earlier</button></Show>
           <ol class="transcript">
             <For each={rows()} fallback={<Empty title="Nothing in this session yet" />}>
@@ -301,7 +300,7 @@ function Written(props: { entry: Entry; full: (id: string) => Promise<string> })
 }
 
 /**
- * OpenCode sessions keep only this many characters of a result, without a word about it.
+ * A program can keep only this many characters of a result, without a word about it.
  * A result of exactly that length was almost certainly cut, so say so instead of "all".
  */
 const KEPT = 2000;
