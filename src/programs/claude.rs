@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -63,13 +63,30 @@ impl Program for Claude {
         Location::parse(session).map_or_else(|| (session.to_owned(), None), |location| (location.main, location.subagent))
     }
 
+    fn origins(&self, session: &Session) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut next = Location::parse(&session.id).filter(|location| location.subagent.is_none());
+        while let Some(location) = next.take().filter(|_| found.len() < 16) {
+            let from = open_under(&self.home, &location.path()).ok().and_then(|file| origin_of(&file));
+            if let Some(main) = from.filter(|main| *main != location.main) {
+                let location = Location { main, ..location };
+                if !found.contains(&location.id()) {
+                    found.push(location.id());
+                    next = Some(location);
+                }
+            }
+        }
+        found
+    }
+
     fn watch(&self) -> Box<dyn Watch> {
         Box::new(Watcher { home: self.home.clone(), owners: HashMap::new(), logs: HashMap::new(), starts: HashMap::new() })
     }
 
-    fn open(&self, session: &Session) -> Option<Box<dyn Log>> {
-        let file = Location::parse(&session.id)?.open(&self.home, session).ok()?;
-        Some(Box::new(Lines { file, entries }))
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
+        let file = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok())
+            .ok_or("Claude Code moved or deleted the log of this session.")?;
+        Ok(Box::new(Lines { file, entries }))
     }
 }
 
@@ -138,6 +155,14 @@ fn open_under(home: &Path, relative: &Path) -> io::Result<File> {
         directory = child;
     }
     Err(io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// The session that a fork was copied from. Each copied record names it, and they come first.
+fn origin_of(file: &File) -> Option<String> {
+    BufReader::new(file.take(4 * 1024 * 1024)).lines().map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .filter(|record| matches!(record["type"].as_str(), Some("user" | "assistant" | "attachment" | "system"))).take(20)
+        .find_map(|record| record["forkedFrom"]["sessionId"].as_str().filter(|id| known_id(id)).map(str::to_owned))
 }
 
 /// Directory iteration yields names only. Each candidate is reopened beneath the
@@ -306,7 +331,10 @@ fn marked(line: &Value, mut entry: Entry) -> Option<Entry> {
     let origin = origin(line);
     // The program puts its own explanation around the message of another agent.
     if origin["kind"] == "peer" && let Some(body) = origin["body"].as_str().filter(|body| !body.trim().is_empty()) {
-        entry.text = body.trim().to_owned();
+        // The final report of a subagent stands behind a long explanation, with other spaces.
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let report = origin["handbackReportText"].as_str().filter(|report| !report.trim().is_empty() && words(body).ends_with(&words(report)));
+        entry.text = report.unwrap_or(body).trim().to_owned();
         return Some(entry);
     }
     if origin["kind"] == "coordinator" {
@@ -325,6 +353,12 @@ fn marked(line: &Value, mut entry: Entry) -> Option<Entry> {
     let Some(found) = marks(text) else {
         return (origin["kind"] != "task-notification" || line["isMeta"] != true).then_some(entry);
     };
+    // Marks that do not belong together, or two arguments, are not from the program.
+    let family = |name: &str| if name.ends_with("stdout") || name.ends_with("stderr") { "output" } else if name.starts_with("command-") { "command" } else if name == "bash-input" { "input" } else { "notice" };
+    let first = found.first().map_or("", |(name, _)| family(name));
+    if found.iter().enumerate().any(|(index, (name, _))| family(name) != first || first == "command" && found[..index].iter().any(|(other, _)| other == name)) {
+        return Some(entry);
+    }
     let part = |name: &str| found.iter().find(|(mark, _)| *mark == name).map(|(_, content)| *content);
     let command = part("command-name").map(|name| format!("/{} {}", name.trim_start_matches('/'), part("command-args").unwrap_or_default()).trim_end().to_owned());
     match (found.first().map(|(name, _)| *name), command) {
@@ -355,6 +389,7 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
     let at = timestamp(line);
     blocks(line).filter_map(|(index, kind, block)| {
         let mut entry = Entry::new(at, kind, String::new());
+        entry.copied = line["forkedFrom"].is_object();
         match kind {
             "thinking" => entry.text = text(&block["thinking"]),
             "call" => {
@@ -788,7 +823,9 @@ mod tests {
         assert_eq!(shown(pasted), prompt(local), "a person wrote these tags");
         for request in ["<command-message>x</command-message>\n<command-name>/y</command-name>\nWhy does my log show this?",
             "<command-name>/effort</command-name>\nPlease explain this.", "<task-notification><summary>Done</summary></task-notification> Is it right?",
-            "<local-command-stdout>ok</local-command-stdout> And now?", "<local-command-stdout>no end", "[Request interrupted by user] Why? [1]"]
+            "<local-command-stdout>ok</local-command-stdout> And now?", "<local-command-stdout>no end",
+            "<command-name>/fix</command-name><command-args>swap </command-args> <command-args> them</command-args>",
+            "<command-message>fix</command-message><command-name>/fix</command-name><local-command-stdout>a pasted output</local-command-stdout>", "[Request interrupted by user] Why? [1]"]
         {
             assert_eq!(shown(user(json!(request))), prompt(request), "other text is a message");
         }
@@ -811,6 +848,9 @@ mod tests {
         let peer = json!({ "kind": "peer", "body": "The page is ready." });
         assert_eq!(shown(queued(true, peer.clone(), "<agent-message>The page is ready.</agent-message>")), prompt("The page is ready."));
         assert_eq!(shown(meta(peer, "Another agent wrote: <agent-message>The page is ready.</agent-message>")), prompt("The page is ready."));
+        let report = |body: &str| json!({ "kind": "peer", "body": body, "handback": true, "handbackReportText": "All pages\nare ready." });
+        assert_eq!(shown(meta(report("[Subagent hand-back] A long explanation.\n  All pages\n  are ready."), "…")), prompt("All pages\nare ready."));
+        assert_eq!(shown(meta(report("Another text"), "…")), prompt("Another text"));
         assert_eq!(shown(queued(false, json!({ "kind": "task-notification" }), done)), notice("Done"));
         assert_eq!(shown(meta(json!({ "kind": "task-notification" }), &format!("Nobody typed this. {done}"))), notice("Done"));
         assert!(shown(queued(true, json!({ "kind": "unclassified" }), "A hint to the model")).is_empty());

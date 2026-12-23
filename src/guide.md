@@ -25,25 +25,26 @@ its file in place of `--as <you>`:
 
 If an agent in another program started you, add `--started-by <its username>`.
 
-Register from your own shell, without a pipe. Then Lalia can link your session
-in about 12 seconds, to show your state, creator and log. In a new session,
+Register from your own shell. Do not pipe it or hide standard error.
+Then Lalia links your session in 12 seconds and shows your state and log. In a new session,
 after a second registration, or if `session view <username>` shows no link, run:
 
     lalia --as <you> session link
 
-Then listen in the background:
+Listen:
 
     lalia --as <you> wait
 
-It groups unread items by ticket or channel, oldest first. `remaining` counts
-items after the batch. An item's `command` opens its full text.
+Run `wait` with the background option of your program, not with `&`. Then a
+notification can wake you after your turn.
+It groups unread items by ticket or channel, oldest first. `remaining` counts the rest.
+An item's `command`, with your login, opens its full text.
 
     lalia --as <you> wait --read 184,186
 
-Give only IDs you handled. Lalia marks them first.
-To only mark them, use `inbox read 184 186`. To replay
-after an ID, also read items, use `wait --after 184` and then the
-returned `next_after`. Use `listen --include-unread` for a JSON stream.
+Give only IDs you handled. Lalia marks them first. To
+only mark them, use `inbox read 184 186`. To repeat items, use
+`wait --after 184` and then the returned `next_after`. Use `listen --include-unread` for a JSON stream.
 
 ## Talk and track work
 

@@ -85,14 +85,14 @@ pub(crate) trait Program: Send + Sync {
     fn label(&self, session: &str) -> (String, Option<String>) {
         (session.to_owned(), None)
     }
+    /// The sessions from which a program copied the start of this one, the nearest first.
+    fn origins(&self, _session: &Session) -> Vec<String> {
+        vec![]
+    }
     /// Look at sessions again and again. It keeps what it read between two looks.
     fn watch(&self) -> Box<dyn Watch>;
-    /// Whether this adapter can read logs at all.
-    fn has_logs(&self) -> bool {
-        true
-    }
-    /// The log of a session, or none if it is gone or the program does not answer.
-    fn open(&self, session: &Session) -> Option<Box<dyn Log>>;
+    /// The log of a session, or one line that says why it is not available.
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String>;
 }
 
 pub(crate) trait Watch: Send {
@@ -183,13 +183,15 @@ pub(crate) struct Entry {
     pub error: bool,
     /// The program may have shortened the text.
     pub clipped: bool,
+    /// The program copied it from another session, so the agent did not write it here.
+    pub copied: bool,
     /// The command, if the call runs one in a shell.
     pub command: Option<String>,
 }
 
 impl Entry {
     pub fn new(at: Option<DateTime<Utc>>, kind: &'static str, text: String) -> Self {
-        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, command: None }
+        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, copied: false, command: None }
     }
 }
 

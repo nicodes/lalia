@@ -513,7 +513,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
     ("link_code", &[("link_code", "string"), ("linked", "boolean~"), ("note", "string~")]),
     ("session_link", &[("id", "string"), ("program", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
-    ("session_view", &[("link", "session_link?"), ("state", "ok|missing|state_only")]),
+    ("session_view", &[("link", "session_link?"), ("state", "ok|missing"), ("note", "string?")]),
     ("session_context", &[("username", "string"), ("at", "time"), ("state", "ok|missing|ambiguous"),
         ("link", "session_link?"), ("page", "session_context_page?"), ("candidates", "[session_link]"), ("reason", "string?"), ("next_candidate", "string?")]),
     ("session_context_page", &[("data", "[session_entry]"), ("older", "string?"), ("newer", "string"),
