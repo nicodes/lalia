@@ -98,6 +98,11 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
             return None;
         }
     }
+    if words.next_if(|word| word.starts_with("--login-file=") || *word == "--login-stdin").is_none()
+        && words.next_if_eq(&"--login-file").is_some()
+    {
+        words.next()?;
+    }
     let group = words.next()?;
     let verb = words.next()?;
     let matches = match source {
@@ -132,6 +137,7 @@ mod tests {
         assert_eq!(matching_call(&call("lalia --as atlas ticket claim 42"), "atlas", &event("claimed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas ticket pr 42 --add https://example.org/pull/1"), "atlas", &event("prs_changed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas ticket create Tasks --title T --pr https://example.org/pull/1"), "atlas", &event("prs_changed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --login-file ~/.atlas/login ticket claim 42"), "atlas", &event("claimed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas ticket assign 42 hermes"), "atlas", &event("reviewers_changed")), None);
     }
 }

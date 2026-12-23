@@ -29,7 +29,7 @@ impl World {
 
     fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
+        for name in ["LALIA_LOGIN", "LALIA_LOGIN_FILE", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -362,6 +362,124 @@ fn an_identity_can_be_found_again_but_is_never_assumed() {
     assert!(!log.contains(login.split_once(':').unwrap().1));
 }
 
+#[test]
+fn a_login_file_is_private_and_named_each_time() {
+    let w = World::new("login-file");
+    w.ok(&["start"]);
+    let at = |name: &str| w.0.join(name).to_str().unwrap().to_owned();
+    let mode = |path: &str, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let raw = |args: &[&str]| finish(w.raw_command(args).spawn().unwrap());
+    let accounts = || raw(&["user", "list", "--login-file", &at("login")]).out["data"].as_array().unwrap().len();
+
+    let register = |folder: &str| raw(&["auth", "register", "atlas", "--model", "unknown", "--save-login", folder]);
+    let saved = register(&at("new/logins"));
+    assert_eq!(saved.code, 0, "{}", saved.err);
+    let login = std::fs::read_to_string(at("new/logins/atlas-1.login")).unwrap().trim_end().to_owned();
+    let passcode = login.strip_prefix("atlas-1:").unwrap();
+    assert!(!saved.out.to_string().contains(passcode));
+    assert_eq!((&saved.out["login"], saved.out["login_file"].as_str()), (&Value::Null, Some(at("new/logins/atlas-1.login").as_str())));
+    assert!(saved.out["next"]["run_in_background"].as_str().unwrap().ends_with(&format!("--login-file {} wait", at("new/logins/atlas-1.login"))));
+    for (path, expected) in [("new", 0o700), ("new/logins", 0o700), ("new/logins/atlas-1.login", 0o600)] {
+        assert_eq!(std::fs::metadata(at(path)).unwrap().permissions().mode() & 0o777, expected, "{path}");
+    }
+
+    // Two agents that use the same folder keep their own logins.
+    let second = register(&at("new/logins"));
+    assert_eq!(second.out["login_file"].as_str(), Some(at("new/logins/atlas-2.login").as_str()), "{}", second.err);
+    for name in ["atlas-1", "atlas-2"] {
+        let mine = raw(&["--login-file", &at(&format!("new/logins/{name}.login")), "auth", "whoami"]).out;
+        assert_eq!((&mine["user"]["username"], &mine["inbox"]["user"]), (&json!(name), &json!(name)));
+    }
+    std::fs::rename(at("new/logins/atlas-2.login"), at("new/logins/atlas-1.login")).unwrap();
+    let replaced = raw(&["--login-file", &at("new/logins/atlas-1.login"), "auth", "whoami"]);
+    assert_eq!(replaced.err["error"]["code"], "FORBIDDEN");
+    assert!(replaced.err["error"]["message"].as_str().unwrap().contains("the name of one account and the login of another"));
+    // A file with any other name can have any login.
+    std::fs::write(at("login"), &login).unwrap();
+    mode(&at("login"), 0o600);
+
+    let who = |output: Output| (output.code, output.out["user"]["username"].as_str().map(str::to_owned));
+    let atlas = (0, Some("atlas-1".to_owned()));
+    assert_eq!(who(raw(&["--login-file", &at("login"), "auth", "whoami"])), atlas);
+    assert_eq!(who(raw(&["auth", "whoami", "--login-file", &at("login")])), atlas);
+    let from_variable = |args: &[&str]| finish(w.raw_command(args).env("LALIA_LOGIN_FILE", at("login")).spawn().unwrap());
+    assert_eq!(who(from_variable(&["auth", "whoami"])), atlas);
+    assert_eq!(raw(&["auth", "whoami"]).code, 3, "Lalia does not remember the file");
+
+    // Two ways together are refused, also if they agree.
+    let both = |mut command: Command| {
+        let result = finish(command.spawn().unwrap());
+        assert_eq!(result.code, 2);
+        assert!(result.err["error"]["message"].as_str().unwrap().starts_with("Use only one of --as"), "{}", result.err);
+    };
+    let with_file = ["--login-file", &at("login"), "auth", "whoami"];
+    both(w.raw_command(&[&["--as", &login][..], &with_file].concat()));
+    both(w.raw_command(&[&["--login-stdin"][..], &with_file].concat()));
+    for (name, value) in [("LALIA_LOGIN", login.clone()), ("LALIA_LOGIN_FILE", at("login"))] {
+        let mut command = w.raw_command(&with_file);
+        command.env(name, value);
+        both(command);
+    }
+    let mut command = w.raw_command(&["auth", "whoami"]);
+    command.env("LALIA_LOGIN", &login).env("LALIA_LOGIN_FILE", at("login"));
+    both(command);
+
+    let refused = |path: &str, code: &str, says: &str| {
+        let result = raw(&["--login-file", path, "auth", "whoami"]);
+        assert_eq!(result.err["error"]["code"], code, "{says}: {}", result.err);
+        let text = result.err.to_string();
+        assert!(text.contains(says), "{text}");
+        assert!(!text.contains(passcode) && !text.contains("other text") && !text.contains(path), "{text}");
+    };
+    for open in [0o640, 0o604, 0o620, 0o602, 0o610] {
+        mode(&at("login"), open);
+        refused(&at("login"), "FORBIDDEN", "chmod 600");
+    }
+    mode(&at("login"), 0o400);
+    assert_eq!(who(raw(&["--login-file", &at("login"), "auth", "whoami"])), atlas);
+    std::os::unix::fs::symlink(at("login"), at("link")).unwrap();
+    refused(&at("link"), "FORBIDDEN", "is a link");
+    refused(&at("missing"), "INVALID_INPUT", "does not exist");
+    refused(&w.0.join("").to_string_lossy(), "INVALID_INPUT", "not a regular file");
+    assert!(Command::new("mkfifo").args(["-m", "600", &at("fifo")]).status().unwrap().success());
+    refused(&at("fifo"), "INVALID_INPUT", "not a regular file");
+    // A login in the place of the path does not come back in the error.
+    refused(&login, "INVALID_INPUT", "does not exist");
+    let long = "x".repeat(2000);
+    for (index, content) in ["", "\n", "atlas-1", passcode, "other text", &format!("{login}\n{login}\n"), &format!("{login} other text"),
+        &format!("login={login}"), &format!("{login}\n{long}")].iter().enumerate()
+    {
+        let path = at(&format!("content-{index}"));
+        std::fs::write(&path, content).unwrap();
+        mode(&path, 0o600);
+        refused(&path, "INVALID_INPUT", "exactly one login");
+    }
+
+    // No account is made if the folder is not safe or is not a folder.
+    let before = accounts();
+    std::fs::create_dir(at("shared")).unwrap();
+    for open in [0o770, 0o707, 0o1777] {
+        mode(&at("shared"), open);
+        let result = register(&at("shared"));
+        assert_eq!(result.err["error"]["code"], "FORBIDDEN");
+        assert!(result.err["error"]["message"].as_str().unwrap().contains("can write to the folder"));
+    }
+    assert_eq!(register(&at("login")).err["error"]["code"], "INVALID_INPUT");
+    assert_eq!(accounts(), before);
+    // A file in the way stays, and the login is shown because it would be lost.
+    mode(&at("shared"), 0o755);
+    std::fs::write(at("shared/atlas-3.login"), "an older file").unwrap();
+    let shown = register(&at("shared"));
+    assert!(shown.out["login"].as_str().unwrap().starts_with("atlas-3:") && shown.out["login_file"].is_null());
+    assert!(shown.out["warning"].as_str().unwrap().contains("was not saved"));
+    assert_eq!(std::fs::read_to_string(at("shared/atlas-3.login")).unwrap(), "an older file");
+    assert_eq!(std::fs::read_dir(at("shared")).unwrap().count(), 1, "no temporary file stays");
+    assert_eq!(raw(&["auth", "register", "ada", "--human", "--save-login", &at("unused")]).code, 2);
+    assert!(!std::path::Path::new(&at("unused")).exists());
+    let wrong = raw(&["auth", "register", "atlas", "--model", "unknown", "--login-file", &at("unused")]);
+    assert!(wrong.err["error"]["message"].as_str().unwrap().contains("--save-login"));
+}
+
 /// A03
 #[test]
 fn ending_one_session_leaves_the_others() {
@@ -490,11 +608,22 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let args = ["auth", "migrate", "--as", "atlas-1", "--passcode-stdin"];
     assert_eq!(w.feed(&args, "wrong passcode").code, 3);
     assert!(profile("atlas-1").exists());
-    let updated = w.feed(&args, &old.passcode);
+    let folder = w.0.join("logins");
+    let saved = folder.join("atlas-1.login");
+    let saving = [&args[..], &["--save-login", folder.to_str().unwrap()]].concat();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&saved, "an older file").unwrap();
+    assert_eq!(w.feed(&saving, &old.passcode).err["error"]["code"], "CONFLICT", "the old passcode still works after this");
+    std::fs::remove_file(&saved).unwrap();
+    assert_eq!(w.feed(&saving, "wrong passcode").code, 3);
+    assert!(!saved.exists(), "a failed migration leaves no file");
+    let updated = w.feed(&saving, &old.passcode);
     assert_eq!(updated.code, 0, "{}", updated.err);
     assert!(!profile("atlas-1").exists());
+    let login = std::fs::read_to_string(&saved).unwrap();
+    assert!(updated.out["login"].is_null() && !updated.out.to_string().contains(login.trim_end().split_once(':').unwrap().1));
     assert_eq!(w.feed(&args, &old.passcode).code, 3);
-    let who = w.ok(&["--as", updated.out["login"].as_str().unwrap(), "auth", "whoami"]);
+    let who = w.ok(&["--login-file", saved.to_str().unwrap(), "auth", "whoami"]);
     assert_eq!(who["user"]["id"], old.user["id"]);
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
     let stale = ureq::post(format!("{url}/api/v1/auth.whoami"))
@@ -544,7 +673,7 @@ fn wait_wakes_for_old_and_new() {
     let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes-1", "wait"][..], extra].concat());
     let first = wait(&[]);
     let ids = |group: &Value| group["notifications"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
-    assert_eq!(first["inbox"], json!({ "unread": 4, "listening": false }));
+    assert_eq!(first["inbox"], json!({ "user": "hermes-1", "unread": 4, "listening": false }));
     assert_eq!(first["groups"][0]["channel"], "team");
     assert_eq!(ids(&first["groups"][0]), [1, 3]);
     assert_eq!(first["groups"][1]["ticket_id"], 1);
@@ -663,7 +792,7 @@ fn only_explicit_actions_change_read_state() {
     let w = World::new("read");
     w.team(&["atlas-1", "hermes-1"]);
     let sent = w.send("atlas-1", "@hermes-1 hi");
-    assert_eq!(sent["inbox"], json!({ "unread": 0, "listening": false }));
+    assert_eq!(sent["inbox"], json!({ "user": "atlas-1", "unread": 0, "listening": false }));
     w.listen("hermes-1", &["--include-unread"]).take(1);
     for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");

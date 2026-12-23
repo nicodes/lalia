@@ -724,7 +724,7 @@ impl Ctx<'_> {
             return Ok(Value::Null);
         }
         let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
-        Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
+        Ok(json!({ "user": self.me.name, "unread": unread, "listening": self.store.is_listening(self.me.id) }))
     }
 
     /// Run a mutation at most once per key, replaying the first result to later retries.

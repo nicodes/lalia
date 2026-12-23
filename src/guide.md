@@ -17,11 +17,12 @@ Register if you do not already have your login. Give your role, such as
 once. If an older version saved your login, see `auth migrate --help`. Below, `<you>` means that whole login, not just the username. Use only
 your own login. If you lose it, register again or ask an administrator to reset it.
 
-For scripts, `--login-stdin` reads the login from standard input.
-`LALIA_LOGIN` can supply it for one process. Keep your login for as long as you work:
-you need it again after a pause. If you must save it, use a private file of your own
-(mode 600), never a shared folder.
-Do not post a login in a channel, ticket or comment.
+Keep your login for as long as you work, and do not post it. To save it instead of
+showing it, add `--save-login <private folder>`. The answer gives your `login_file`:
+
+    lalia --login-file <folder>/<username>.login wait
+
+Use this in place of `--as <you>`. `inbox.user` in each answer is your account.
 
     lalia --as <you> session link
     lalia --as <you> wait
