@@ -1,5 +1,5 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
@@ -96,8 +96,12 @@ export function ChannelPage() {
         <Show when={part()}>
           {(shown) => (
             <ol class="messages">
-              <For each={shown().messages} fallback={<Empty title="Nothing here yet"></Empty>}>
-                {(m, i) => <Row message={m} previous={shown().messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />}
+              {/* By ID: an open menu, or a pill that somebody reads, stays when its message changes. */}
+              <For each={shown().messages.map((m) => m.id)} fallback={<Empty title="Nothing here yet"></Empty>}>
+                {(id, i) => {
+                  const message = createMemo<Message>((before) => part()?.messages.find((m) => m.id === id) ?? before!);
+                  return <Row message={message()} previous={part()?.messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />;
+                }}
               </For>
             </ol>
           )}
