@@ -79,6 +79,9 @@ impl Command {
     pub fn text_param(&self) -> Option<&Param> {
         self.params.iter().find(|p| p.kind == Kind::Text)
     }
+    pub fn accepts_files(&self) -> bool {
+        matches!(self.path, "message send" | "message reply" | "ticket create" | "ticket comment" | "ticket move" | "ticket assign" | "ticket review")
+    }
     pub fn agent_only(&self) -> bool {
         self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
             (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release"))
@@ -109,6 +112,9 @@ impl Command {
         if self.effect == Effect::Write {
             options.push(("idempotency-key", "Replay the exact request safely for 24 hours", Some("key")));
             options.push(("dry-run", "Preview without writing", None));
+        }
+        if self.accepts_files() {
+            options.push(("file", "Attach a local file; repeat for up to eight files", Some("path")));
         }
         if self.has_projection() {
             options.push(("fields", "Select comma-separated result fields", Some("csv")));
@@ -346,6 +352,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("message list", User, Read, ranged(vec![channel(), author()]), "page<message>", "Read a channel, newest first"),
         cmd("message view", User, Read, vec![id("Message ID")], "message", "Show one message in full"),
         cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), channel_filter(), author()]), "page<hit>", "Search messages"),
+        cmd("file save", User, Local, vec![id("File ID"), pos("path", Line(4096), "Destination path"),
+            opt("overwrite", Flag, "Replace a file at this path")], "file_saved", "Save a file to a local path"),
         // Boards
         cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done"),
             opt("finished_columns", Csv, "Names of finished columns; by default all columns are open")], "board", "Create a board"),
@@ -452,7 +460,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user revoke-sessions", Admin, Credential, vec![name("username", "Who")], "user", "End all of a user's sessions"),
         cmd("admin user reset-passcode", Admin, Credential, vec![name("username", "Whose passcode to reset")], "passcode_reset",
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
-        cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
+        cmd("admin redact", Admin, Write, vec![pos("kind", Choice(&["message", "ticket", "comment", "file"]), "Message, ticket, comment or file"), id("Its ID")], "redaction",
             "Human administrator only: erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee"),
             opt("all", Flag, "Remove all assignees; use instead of --username"),
@@ -497,11 +505,11 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("subscription_state", &[("kind", "channel|ticket"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
     ("subscription_change", &[("id", "integer"), ("type", "string"), ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
-    ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
+    ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("files", "[file]"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
     ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]"),
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~"), ("here", "here_delivery~"), ("mention_hint", "string~")]),
-    ("move_note", &[("comment_id", "integer~"), ("comment_url", "string~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~"),
+    ("move_note", &[("comment_id", "integer~"), ("comment_url", "string~"), ("comment_files", "[file]~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~"),
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~"), ("here", "here_delivery~"), ("mention_hint", "string~")]),
     ("here_delivery", &[("notified", "integer"), ("online", "integer"), ("hint", "string~")]),
     ("people_result", &[("changed", "boolean"), ("hint", "string~")]),
@@ -535,12 +543,14 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_tag_column", &[("column_key", "string"), ("time_in_column", "stats_duration")]),
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
-    ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
+    ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("files", "[file]"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
+    ("file", &[("id", "integer"), ("name", "string"), ("type", "string"), ("size", "integer"), ("redacted_at", "time?")]),
+    ("file_saved", &[("id", "integer"), ("path", "string"), ("size", "integer")]),
     ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("pr", "string?"), ("commit", "string?"),
@@ -549,7 +559,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
         ("subscription_overflow", "boolean~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription]"), ("from", "string"), ("source", "source"),
-        ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"),
+        ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("remaining", "integer~"),
         ("change_count", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer")]),
@@ -560,9 +570,9 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("notification_state", &[("id", "integer"), ("read_at", "time?")]),
     ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
-    ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"),
+    ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"), ("files", "[file]"),
         ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time"), ("archived", "boolean"), ("command", "string~")]),
-    ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("erased_from_disk", "boolean")]),
+    ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer~"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
     ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),

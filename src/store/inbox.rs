@@ -19,7 +19,7 @@ fn select(search: bool) -> String {
     format!("{NOTIFICATION_FIELDS}{snippet} FROM notifications n JOIN users f ON f.id = n.from_id{join}")
 }
 
-fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
+fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     let body: String = r.get(4)?;
     let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
@@ -28,10 +28,12 @@ fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
         fields.remove("subscription_resumed");
         fields.remove("change_ids")
     });
+    let files = attachments::list(ctx, source["kind"].as_str().unwrap_or_default(), source["id"].as_i64().unwrap_or_default())?;
     let mut record = json!({
         "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": source,
         "source_state": r.get::<_, Option<String>>(7)?.unwrap_or("available".into()), "content": content, "truncated": truncated,
         "created_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?,
+        "files": files,
     });
     if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
         record["change_count"] = ids.into();
@@ -55,7 +57,7 @@ fn add_changes(ctx: &Ctx, row: &Row, record: &mut Value) -> Res<()> {
 fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
         .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| {
-            Ok(json_of(r, true, PREVIEW).and_then(|mut record| {
+            Ok(json_of(ctx, r, true, PREVIEW).and_then(|mut record| {
                 add_changes(ctx, r, &mut record)?;
                 Ok(record)
             }))
@@ -94,8 +96,8 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let full = args.flag("full");
     let search = args.opt("query").is_some();
-    ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |_, row| {
-        let mut record = json_of(row, full || search, PREVIEW)?;
+    ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |ctx, row| {
+        let mut record = json_of(ctx, row, full || search, PREVIEW)?;
         if full {
             add_changes(ctx, row, &mut record)?;
         }
@@ -185,7 +187,7 @@ pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     let filter = filter(ctx, args)?;
     let mut page = ctx.page(args, &select(false), "n.id", filter, false, |_, row| {
-        let mut item = json_of(row, false, STREAM_PREVIEW)?;
+        let mut item = json_of(ctx, row, false, STREAM_PREVIEW)?;
         // A channel can be renamed between delivery and a grouped wait.
         if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
             item["current_channel"] = channel.into();

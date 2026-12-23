@@ -129,7 +129,7 @@ impl Client {
         Ok(command.spawn()?)
     }
 
-    fn post(&self, url: &str, token: Option<&str>, body: &Value, timeout: Duration, write: Option<&str>) -> Res<Value> {
+    fn post(&self, url: &str, token: Option<&str>, body: &Value, upload: Option<&[u8]>, timeout: Duration, write: Option<&str>) -> Res<Value> {
         let interrupted = |message: String| {
             let Some(op) = write else { return failed(message) };
             let (advice, retryable) = if body["idempotency_key"].is_string() {
@@ -142,11 +142,13 @@ impl Client {
             failed(format!("The write outcome is unknown. {advice}")).with("outcome", "unknown")
                 .with("retry_advice", advice).with("retryable", retryable)
         };
-        let mut request = self.agent.post(url).header("content-type", "application/json");
+        let mut request = self.agent.post(url).header("content-type", if upload.is_some() { crate::attachments::CONTENT_TYPE } else { "application/json" });
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| interrupted(format!("The daemon did not answer: {e}")))?;
+        let json = upload.is_none().then(|| body.to_string());
+        let data = upload.or_else(|| json.as_deref().map(str::as_bytes)).expect("one request body");
+        let mut response = request.config().timeout_global(Some(timeout)).build().send(data).map_err(|e| interrupted(format!("The daemon did not answer: {e}")))?;
         let status = response.status();
         let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| interrupted(format!("The answer was cut short: {e}")))?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| interrupted(format!("The answer was not valid JSON: {e}")))?;
@@ -163,7 +165,27 @@ impl Client {
     }
 
     pub(crate) fn call_at(&self, origin: &str, op: &str, token: Option<&str>, args: &Value) -> Res<Value> {
-        self.post(&format!("{origin}/api/v1/{op}"), token, args, self.timeout, changing(op, args))
+        self.post(&format!("{origin}/api/v1/{op}"), token, args, None, self.timeout, changing(op, args))
+    }
+
+    pub(crate) fn upload_at(&self, origin: &str, op: &str, token: &str, args: &Value, bytes: &[u8]) -> Res<Value> {
+        self.post(&format!("{origin}/api/v1/uploads/{op}"),
+            Some(token), args, Some(bytes), self.timeout, changing(op, args))
+    }
+
+    pub(crate) fn download(&self, token: &str, id: i64) -> Res<Vec<u8>> {
+        let info = self.start()?;
+        let url = info["url"].as_str().unwrap_or_default();
+        let mut response = self.agent.get(format!("{url}/api/v1/files/{id}")).header("authorization", format!("Bearer {token}"))
+            .config().timeout_global(Some(self.timeout)).build().call().map_err(|e| failed(format!("The daemon did not answer: {e}")))?;
+        let status = response.status();
+        let bytes = response.body_mut().with_config().limit(crate::attachments::FILE_LIMIT as u64).read_to_vec()
+            .map_err(|e| failed(format!("The answer was cut short: {e}")))?;
+        if status.is_success() {
+            return Ok(bytes);
+        }
+        Err(serde_json::from_slice(&bytes).ok().and_then(|value| Error::from_json(&value))
+            .unwrap_or_else(|| failed(format!("The daemon answered {status}."))))
     }
 
     /// Call a daemon that must already be running. Listeners use this so that they do not
@@ -171,13 +193,13 @@ impl Client {
     pub fn call_running(&self, op: &str, token: Option<&str>, args: &Value, timeout: Duration) -> Res<Value> {
         let info = self.running().ok_or_else(|| failed("The daemon is not running."))?;
         let timeout = self.within(timeout, LAST_TRY);
-        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, timeout, changing(op, args))
+        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, None, timeout, changing(op, args))
     }
 
     /// An action reserved for whoever can read LALIA_HOME.
     pub fn control(&self, info: &Value, action: &str, args: &Value) -> Res<Value> {
         let token = std::fs::read_to_string(self.home.control())?;
-        self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout,
+        self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, None, self.timeout,
             matches!(action, "init" | "stop").then_some(action))
     }
 }

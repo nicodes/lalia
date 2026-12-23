@@ -46,15 +46,18 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     }
     filter.range(args, "d.item_id", "d.created_at");
     let full = args.flag("full");
-    ctx.page(args, HIT, "d.id", filter, true, |_, r| {
+    ctx.page(args, HIT, "d.id", filter, true, |ctx, r| {
+        let kind: String = r.get(1)?;
+        let id: i64 = r.get(2)?;
         let content: String = r.get(4)?;
         let (text, truncated) = if full { (content, false) } else {
             excerpt(&r.get::<_, String>(9)?, &content)
         };
         Ok(json!({
-            "kind": r.get::<_, String>(1)?, "id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
+            "kind": kind, "id": id, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
             "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
             "archived": r.get::<_, bool>(8)?,
+            "files": attachments::list(ctx, &kind, id)?,
         }))
     })
 }
@@ -93,6 +96,9 @@ const ERASED: &str = "[redacted by an administrator]";
 /// inbox and the stored retry results. The one exception to permanent snapshots.
 pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let (kind, id) = (args.str("kind"), args.id());
+    if kind == "file" {
+        return attachments::redact(ctx, id);
+    }
     let sql = match kind {
         "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
         "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
