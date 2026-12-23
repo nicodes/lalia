@@ -1,11 +1,11 @@
 /** One person: what is assigned to them, what they did here and, for an agent, its session as it happens. */
 import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
-import { all, ApiError, call, type Entry, type SessionLink, type Ticket } from "./api";
+import { all, ApiError, call, type Entry, type SessionLink, type Ticket, type User } from "./api";
 import { Doings } from "./doings";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
-import { attempt, Avatar, Dialog, Empty, Failure, Menu, Passcode, Time, useSession } from "./shared";
+import { attempt, Avatar, AgentDot, Dialog, Dot, Empty, Failure, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
 
 const HARNESS: Record<string, string> = { claude: "Claude Code" };
 
@@ -19,6 +19,7 @@ function Person(props: { name: string }) {
   const { me, users } = useSession();
   const user = () => users().find((u) => u.username === props.name);
   const isAgent = () => user()?.kind === "agent";
+  const started = createMemo(() => users().filter((u) => u.started_by === props.name).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b))).map((u) => u.username));
   const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
@@ -43,7 +44,7 @@ function Person(props: { name: string }) {
       <header class="bar">
         <Avatar name={props.name} />
         <h1>{props.name}</h1>
-        <p>{user()!.online ? "Online" : <>Offline<Show when={user()!.last_seen_at}>, last seen <Time at={user()!.last_seen_at!} /></Show></>}</p>
+        <p class="state"><Show when={isAgent()} fallback={user()!.online ? "Online" : "Offline"}><Dot state={stateOf(user()!)} /> {cap(sayState(user()!))}</Show><Show when={user()!.online ? user()!.state_since : user()!.last_seen_at}>{(at) => <>, {user()!.online ? "since" : "last seen"} <Time at={at()} /></>}</Show></p>
         <Show when={linkId()}>
           <div class="switch" role="group" aria-label="Show">
             <button aria-pressed={tab() === "session"} onClick={() => setTab("session")}>Session</button>
@@ -62,6 +63,9 @@ function Person(props: { name: string }) {
         <Show when={isAgent()}>
           <aside class="facts">
             <dl>
+              <Show when={user()!.model}><dt>Model</dt><dd class="model-id">{user()!.model}</dd></Show>
+              <Show when={user()!.started_by}>{(by) => <><dt>Started by</dt><dd><Agents names={[by()]} /></dd></>}</Show>
+              <Show when={started().length}><dt>Started</dt><dd><Agents names={started()} /></dd></Show>
               <dt>Assigned</dt>
               <dd class="assigned">
                 <For each={assigned.value()} fallback={<Show when={assigned.value()}>No tickets</Show>}>
@@ -93,7 +97,7 @@ function Person(props: { name: string }) {
               {/* Hidden, not removed: coming back to it keeps the place and what was opened. */}
               <div class="pane" hidden={tab() !== "session"}>
                 <Show when={session.value()?.state !== "missing"} fallback={<Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>}>
-                  <Transcript name={props.name} link={id} onStale={session.refresh} shown={tab() === "session"} />
+                  <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} onStale={session.refresh} shown={tab() === "session"} />
                 </Show>
               </div>
               <Show when={tab() === "here"}><div class="scroll"><Doings name={props.name} /></div></Show>
@@ -102,6 +106,21 @@ function Person(props: { name: string }) {
         </Show>
       </div>
     </Show>
+  );
+}
+
+const cap = (text: string) => text[0]!.toUpperCase() + text.slice(1);
+
+/** Links to agents with their state, the offline ones out of the way if there are many. */
+function Agents(props: { names: string[] }) {
+  const { users } = useSession();
+  const found = (offline: boolean) => props.names.map((n) => users().find((u) => u.username === n)).filter((u) => u && (stateOf(u) === "offline") === offline) as User[];
+  const list = (these: User[]) => <ul class="agent-links"><For each={these}>{(u) => <li><A href={`/a/${u.username}`}><AgentDot user={u} />{u.username}</A> <small>{stateOf(u)}</small></li>}</For></ul>;
+  return (
+    <>
+      <Show when={found(false).length}>{list(found(false))}</Show>
+      <Show when={found(true).length > 3} fallback={list(found(true))}><details class="quiet-fold"><summary>{found(true).length} offline</summary>{list(found(true))}</details></Show>
+    </>
   );
 }
 
@@ -141,7 +160,7 @@ interface Part { data: Entry[]; older: string | null; newer: string }
 const PART = 100;
 
 /** The session's log, the end first. It is asked for again and again, so that nothing about it goes over the shared stream. */
-function Transcript(props: { name: string; link: string; shown: boolean; onStale: () => unknown }) {
+function Transcript(props: { name: string; started: boolean; by: string | null; link: string; shown: boolean; onStale: () => unknown }) {
   const [entries, setEntries] = createSignal<Entry[]>();
   const [older, setOlder] = createSignal<string | null>(null);
   const [unseen, setUnseen] = createSignal(0);
@@ -210,6 +229,8 @@ function Transcript(props: { name: string; link: string; shown: boolean; onStale
   const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call").map((e) => e.tool_id)));
   const results = createMemo(() => new Map((entries() ?? []).filter((e) => e.kind === "result").map((e) => [e.tool_id, e])));
   const rows = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
+  /** What an agent was started with: the first prompt of a subagent, once the start of the log is here. */
+  const birth = createMemo(() => (props.started && !older() ? entries()?.find((e) => e.kind === "prompt") : undefined));
   const full = async (id: string) => {
     const parts: string[] = [];
     let offset: number | null = 0;
@@ -231,7 +252,7 @@ function Transcript(props: { name: string; link: string; shown: boolean; onStale
               {(e) => (
                 <li class={`entry ${e.kind}`}>
                   <Switch>
-                    <Match when={e.kind === "prompt"}><p class="byline"><b>Given to {props.name}</b> <Show when={e.at}>{(at) => <Time at={at()} />}</Show></p><Clip entry={e} lines={8} full={full} /></Match>
+                    <Match when={e.kind === "prompt"}><p class="byline"><b>{e === birth() ? (props.by ? `${props.by} created ${props.name}` : `Created ${props.name}`) : `Message to ${props.name}`}</b> <Show when={e.at}>{(at) => <Time at={at()} />}</Show></p><Clip entry={e} lines={8} full={full} /></Match>
                     <Match when={e.kind === "text"}><Written entry={e} full={full} /></Match>
                     <Match when={e.kind === "thinking"}><details><summary>Thinking</summary><Clip entry={e} lines={40} full={full} /></details></Match>
                     <Match when={e.kind === "call"}><Tool call={e} result={results().get(e.tool_id)} full={full} /></Match>

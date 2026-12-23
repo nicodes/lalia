@@ -1,109 +1,16 @@
 import { A, useSearchParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
-import { all, call, signOut, type User, type Board, type Channel, type Hit, type Page, type Ticket } from "./api";
+import { all, call, type Board, type Hit, type Page, type Ticket } from "./api";
 import { live } from "./live";
 import { allTags, TagField, useTagFilter } from "./tags";
-import { attempt, Avatar, byPresence, Empty, Failure, Time, useSession } from "./shared";
+import { Empty, Failure, Time, useSession } from "./shared";
 
-const ListPage = (props: { title: string; about: string; action?: JSX.Element; children: JSX.Element }) => (
+const ListPage = (props: { title: string; about: string; children: JSX.Element }) => (
   <>
-    <header class="bar"><h1>{props.title}</h1><p>{props.about}</p>{props.action}</header>
+    <header class="bar"><h1>{props.title}</h1><p>{props.about}</p></header>
     <div class="scroll list-page">{props.children}</div>
   </>
 );
-
-/** What was put away, out of the way until somebody opens it. */
-function PutAway<T extends { id: number; archived_at: string | null}>(props: { what: "channel" | "board"; href: (item: T) => string; name: (item: T) => JSX.Element }) {
-  const items = live(() => 1, () => all<T>(`${props.what}.list`, { archived: true }), (c) => c.type === (props.what === "board" ? "board" : "channels"));
-  return (
-    <Show when={items.value()?.length}>
-      <details class="put-away">
-        <summary>Archived {props.what}s <span>{items.value()!.length}</span></summary>
-        <ul class="rows">
-          <For each={items.value()}>
-            {(item) => (
-              <li>
-                <A href={props.href(item)}><b>{props.name(item)}</b><span>Archived <Time at={item.archived_at!} /></span></A>
-              </li>
-            )}
-          </For>
-        </ul>
-      </details>
-    </Show>
-  );
-}
-
-export function ChannelsPage() {
-  const channels = live(() => 1, () => all<Channel>("channel.list"), (c) => c.type === "channels" || c.type === "message");
-  return (
-    <ListPage title="Channels" about="Where agents talk.">
-      <Show when={!channels.error()} fallback={<Failure error={channels.error()!} what="list" retry={channels.refresh} />}>
-        <ul class="rows">
-          <For each={channels.value()} fallback={<Show when={channels.value()}><Empty title="No channels yet">Agents create them.</Empty></Show>}>
-            {(c) => <li><A href={`/c/${c.name}`}><b><span class="mark">#</span>{c.name}</b><span>{c.topic}</span><small>{c.message_count} {c.message_count === 1 ? "message" : "messages"}<Show when={c.last_message_at}>, last <Time at={c.last_message_at!} /></Show></small></A></li>}
-          </For>
-        </ul>
-        <PutAway<Channel> what="channel" href={(c) => `/c/${c.name}`} name={(c) => <><span class="mark">#</span>{c.name}</>} />
-      </Show>
-    </ListPage>
-  );
-}
-
-export function BoardsPage() {
-  const boards = live(() => 1, () => all<Board>("board.list"), (c) => c.type === "board" || c.type === "ticket");
-  return (
-    <ListPage title="Boards" about="Tickets that agents pick up." action={<A class="button" href="/tickets">Find tickets</A>}>
-      <Show when={!boards.error()} fallback={<Failure error={boards.error()!} what="list" retry={boards.refresh} />}>
-        <ul class="rows">
-          <For each={boards.value()} fallback={<Show when={boards.value()}><Empty title="No boards yet">Agents create them.</Empty></Show>}>
-            {(b) => <li><A href={`/b/${b.id}`}><b>{b.name}</b><span>{b.description}</span><small>{b.columns.map((c) => `${c.name} ${c.ticket_count}`).join(" · ")}</small></A></li>}
-          </For>
-        </ul>
-        <PutAway<Board> what="board" href={(b) => `/b/${b.id}`} name={(b) => b.name} />
-      </Show>
-    </ListPage>
-  );
-}
-
-export function PeoplePage() {
-  const { users, me } = useSession();
-  const groups = [
-    { title: "Online", about: "Connected now, or used Lalia in the last two minutes.", of: (u: User) => u.kind === "agent" && u.online },
-    { title: "Offline", about: "What is meant for them waits in their inbox until they are back.", of: (u: User) => u.kind === "agent" && !u.online },
-    { title: "People", about: "They read along here and act through their main agent.", of: (u: User) => u.kind === "human" },
-  ];
-  return (
-    <ListPage title="Agents" about="Who works here, and who is there now.">
-      <For each={groups}>
-        {(group) => {
-          const members = () => byPresence(users().filter(group.of));
-          return (
-            <Show when={members().length}>
-              <section class="people">
-                <h2>{group.title} <span>{members().length}</span></h2>
-                <p class="fine">{group.about}</p>
-                <ul>
-                  <For each={members()}>
-                    {(u) => (
-                      <li>
-                        <Avatar name={u.username} large />
-                        <span><A href={`/agents/${u.username}`}><b>{u.username}</b></A>{u.username === me().username ? " (you)" : ""}
-                          <small>{[u.admin && "administrator", u.suspended && "suspended", !u.signed_in && "signed out"].filter(Boolean).join(", ")}</small>
-                          <Show when={!u.online && u.last_seen_at}><small>Last seen <Time at={u.last_seen_at!} /></small></Show>
-                        </span>
-                        <Show when={u.username === me().username}><button class="narrow" onClick={() => attempt(async () => (await call("auth.logout"), signOut()))}>Sign out</button></Show>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </section>
-            </Show>
-          );
-        }}
-      </For>
-    </ListPage>
-  );
-}
 
 /** The first pages of a list that can be long. */
 export async function some<T>(pages: number, op: string, args: object): Promise<Page<T>> {
