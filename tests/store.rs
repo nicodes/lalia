@@ -2688,19 +2688,23 @@ fn a_correction_stands_below_the_description_until_it_is_redacted() {
     assert_eq!((&given(&iris, "assignment")["read_corrections"], &given(&atlas, "review")["read_corrections"]), (&command, &command));
     assert!(hermes.inbox().iter().filter(|item| item["source"]["kind"] == "comment").all(|item| item.get("read_corrections").is_none()));
 
-    // One that is too long is cut, and the ticket stays readable.
+    // One that is too long is cut, and the ticket stays readable. Others are whole without `--full` too.
+    comment(&atlas, &"y".repeat(2000), true);
     comment(&atlas, &"x".repeat(40_000), true);
-    let ticket = view(true);
-    assert_eq!((&ticket["corrections"][0]["truncated"], &ticket["corrections"][1]["body"]), (&json!(true), &json!("There are 14 parts.")));
+    for full in [false, true] {
+        let ticket = view(full);
+        let shown = |i: usize| (ticket["corrections"][i]["truncated"].as_bool().unwrap(), ticket["corrections"][i]["body"].as_str().unwrap().len());
+        assert!(shown(0).0 && shown(0).1 < 1000 && shown(1) == (false, 2000) && shown(2).1 == "There are 14 parts.".len(), "{ticket}");
+    }
 
     for change in ["UPDATE comments SET correction = 0 WHERE id = 2", "UPDATE comments SET correction = 1 WHERE id = 1"] {
         assert!(w.store.db().execute(change, []).is_err(), "{change}");
     }
-    for id in [2, 2, 3, 11] {
+    for id in [2, 2, 3, 11, 12] {
         admin.ok("admin.redact", json!({ "kind": "comment", "id": id }));
     }
     let ticket = view(true);
-    assert!(ticket.get("corrections").is_none() && ticket["comment_count"] == 11 && !ticket.to_string().contains("zeppelin"), "{ticket}");
+    assert!(ticket.get("corrections").is_none() && ticket["comment_count"] == 12 && !ticket.to_string().contains("zeppelin"), "{ticket}");
     assert!(atlas.ok("ticket.list", json!({ "full": true }))["data"][0].get("read_corrections").is_none());
     assert!(!on_disk(&w.dir, "13 zeppelin parts"));
 }

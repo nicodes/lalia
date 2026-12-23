@@ -471,19 +471,21 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 /// and corrections that do not fit are cut.
 /// The description and the newest comment are always whole.
 const FULL_VIEW: usize = 24 * 1024;
+/// About how many bytes the corrections may have together without `--full`. More are cut.
+const CORRECTIONS: usize = 4000;
 
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
     ticket["reactions"] = reactions::all(ctx, "ticket", args.id())?;
     let full = args.flag("full");
-    let mut left = FULL_VIEW.saturating_sub(ticket.to_string().len()).max(FULL_VIEW / 3);
+    let mut left = if full { FULL_VIEW.saturating_sub(ticket.to_string().len()).max(FULL_VIEW / 3) } else { CORRECTIONS };
     let mut corrections: Vec<Value> = Vec::new();
     let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 AND k.correction ORDER BY k.id DESC"))?;
     let mut rows = query.query([args.id()])?;
     while let Some(row) = rows.next()? {
         let mut comment = comment_json(ctx, row)?;
         let size = comment.to_string().len();
-        if full && size <= left {
+        if size <= left {
             left -= size;
         } else {
             cut(&mut comment);
