@@ -172,7 +172,7 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .mention { color: var(--link); font-weight: 600; }
 .mention-me { padding: 0.05em 0.3em; border-radius: 4px; background: light-dark(#ffe9a8, #57450f); color: var(--ink); }
 .ticket-ref, .number { font-family: var(--code); font-size: 0.88em; }
-.prose a.ticket-ref { padding: 0.05em 0.35em; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); text-decoration: none; }
+.prose a.ticket-ref { -webkit-box-decoration-break: clone; box-decoration-break: clone; padding: 0.05em 0.35em; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); text-decoration: none; }
 .prose a.ticket-ref:hover { border-color: var(--link); }
 
 /* Conversation */
@@ -195,7 +195,13 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .menu summary::-webkit-details-marker { display: none; }
 .menu-items { position: absolute; z-index: 5; right: 0; top: 100%; display: grid; min-width: 10rem; padding: 0.3rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); box-shadow: 0 8px 24px rgb(0 0 0 / 0.2); }
 .menu-items button { border: 0; background: none; padding: 0.38rem 0.6rem; text-align: left; font-size: 0.92rem; }
-.menu-items button:hover:not(:disabled) { background: var(--wash); }
+.menu-items button:hover:not(:disabled), .menu-items a:hover { background: var(--wash); }
+.menu-items a { display: flex; align-items: center; gap: 0.55rem; padding: 0.3rem 0.6rem; border-radius: 5px; }
+.menu-items a span { flex: 1; overflow-wrap: anywhere; }
+.menu-items .fine { padding: 0.25rem 0.6rem 0.4rem; }
+.members .menu summary { color: var(--soft); font-weight: 500; white-space: nowrap; }
+.members .menu summary:hover { background: var(--wash); color: var(--ink); }
+.members .menu-items { width: 17rem; max-height: 60dvh; overflow-y: auto; }
 .bar .menu summary { padding: 0.2rem 0.7rem; }
 .day { display: flex; align-items: center; gap: 0.8rem; padding: 0.9rem 0 0.3rem; color: var(--soft); font-size: 0.82rem; }
 .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
@@ -411,6 +417,7 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .bar:has(.state) h1 { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .bar p.state { order: 1; flex-basis: 100%; white-space: normal; }
   .scroll, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
+  .members .menu summary span { display: none; }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }

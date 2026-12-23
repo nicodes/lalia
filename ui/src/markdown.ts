@@ -1,7 +1,7 @@
 import MarkdownIt from "markdown-it";
 import { inside } from "./links";
 
-/** `@name` and `#42`, by the same rules the daemon uses to decide who is notified. */
+/** `@name`, `@here` and `#42`, by the same rules the daemon uses to decide who is notified. */
 const REFERENCE = /(?<![\w@.+/-])(?:@([a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?)(?=[_-]*(?![\w@-]|\/\w))|#(\d{1,12})(?!\w))/gi;
 
 interface Env { users?: Set<string>; me: string; origin: string }
@@ -26,7 +26,7 @@ md.core.ruler.push("references", (state) => {
       const text = (content: string) => Object.assign(new state.Token("text", "", 0), { content });
       for (const match of token.content.matchAll(REFERENCE)) {
         const name = match[1]?.toLowerCase();
-        if (name && !users.has(name)) continue;
+        if (name && name !== "here" && !users.has(name)) continue;
         parts.push(text(token.content.slice(end, match.index)));
         parts.push(Object.assign(new state.Token(name ? "mention" : "ticket", "", 0), { content: name ?? match[2] }));
         end = match.index + match[0].length;
