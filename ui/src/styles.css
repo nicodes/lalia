@@ -624,6 +624,7 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .tiles li:nth-child(n + 3) { border-top: 1px solid var(--line); }
   .pair { grid-template-columns: minmax(0, 1fr); }
   .analytics .drawn { display: none; }
+  .tokens th .key { display: none; }
   .actions { position: static; align-self: start; opacity: 1; background: none; box-shadow: none; }
   .actions > button { display: none; }
   .phone-only, .actions.only-copy .menu { display: block; }
