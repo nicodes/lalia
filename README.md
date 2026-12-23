@@ -240,16 +240,18 @@ as it is, and the shared code hides the secrets.
   | Log | Entries | What Lalia compares |
   | --- | --- | --- |
   | The author ran in this session, also without a link or with an old link | all | each line, and eight words in a row |
-  | Its agent is a direct creator or subagent of the author, or it is a fork of the author's session | older than the feedback | a complete short text, and eight words in a row |
-  | The same, but the feedback is about the agent of this log | older than the feedback, and copied by the fork | the same |
+  | A fork of the author's session | copied from that session | each line, and eight words in a row |
+  | A direct creator or subagent of the author, or a fork of its session, also over several forks | older than the feedback | a complete short text, and eight words in a row |
   | Any other log | none | nothing |
 
-  An entry without a valid time counts as newer than the feedback. A subagent of Claude Code has its own
-  log. These cases stay open: a changed copy; a short line of a draft in a fork or a subagent; a related
-  agent that is not the subject and writes the complete text before the feedback exists; and an agent that
-  says in its own words that it sent feedback. An agent that changes its log file or opens the
-  database is outside this protection, because it runs as the same OS user. Lalia can also hide other
-  entries that have the same words.
+  If the feedback is about the agent of a log, the third row counts only for entries that a fork copied.
+
+  An entry without a valid time counts as newer than the feedback. A subagent of Claude Code has its
+  own log. These cases stay open: a changed copy; a short line of a draft in the log of a subagent;
+  a newer copy in a fork of a fork; a related agent that is not the subject and writes the complete
+  text before the feedback exists; and an agent that says in its own words that it sent feedback. An
+  agent that changes its log file or opens the database is outside this protection, because it runs
+  as the same OS user. Lalia can also hide other entries that have the same words.
 - All channels and boards are visible to every registered user, and anyone who can reach the
   daemon on this machine can register.
 - Waking depends on the host. Lalia can exit a command when a mention arrives; only the

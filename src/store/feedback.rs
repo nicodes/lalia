@@ -65,22 +65,31 @@ fn announce(ctx: &mut Ctx, subject: i64) -> Res<()> {
 /// - what the accounts that ran in this session wrote. They know it already.
 /// - what related accounts wrote: those of the sessions that this one was copied from, and the
 ///   direct creators and subagents of its own accounts. `Repeats` says how it limits these.
+///
+/// `origins` are the sessions that this one was copied from, the nearest first.
 pub(crate) fn repeats(db: &Connection, program: &str, session: &Session, origins: &[String]) -> Res<Repeats> {
     let mut query = db.prepare_cached("WITH own AS (SELECT user_id FROM session_authors
           WHERE program = ?1 AND CASE WHEN ?3 IS NULL THEN session = ?2 ELSE file = ?3 END),
-        related AS (SELECT user_id FROM session_authors WHERE program = ?1 AND session IN (SELECT value FROM json_each(?4))
+        origin AS (SELECT a.user_id, min(o.key) AS distance FROM json_each(?4) o JOIN session_authors a ON a.program = ?1 AND a.session = o.value GROUP BY a.user_id),
+        related AS (SELECT user_id FROM origin
           UNION SELECT parent_id FROM agent_parents WHERE user_id IN own AND parent_id IS NOT NULL
           UNION SELECT user_id FROM agent_parents WHERE parent_id IN own)
-        SELECT fingerprint, created_at, author_id IN own, subject_id IN own FROM feedback
-        WHERE author_id IN own OR author_id IN related")?;
+        SELECT f.fingerprint, f.created_at, f.author_id IN own, f.subject_id IN own, (SELECT distance FROM origin WHERE user_id = f.author_id)
+        FROM feedback f WHERE f.author_id IN own OR f.author_id IN related")?;
     let mut repeats = Repeats::default();
     let mut rows = query.query(params![program, session.id, session.file, serde_json::to_string(origins).expect("a list of texts")])?;
     while let Some(row) = rows.next()? {
-        let fingerprint: Vec<u8> = row.get(0)?;
+        let (fingerprint, about_writer): (Vec<u8>, bool) = (row.get(0)?, row.get(3)?);
+        let distance: Option<i64> = row.get(4)?;
         if row.get(2)? {
             repeats.add(&fingerprint);
-        } else if let Ok(at) = DateTime::parse_from_rfc3339(&row.get::<_, String>(1)?) {
-            repeats.add_related(&fingerprint, at.to_utc(), row.get(3)?);
+            continue;
+        }
+        if distance == Some(0) {
+            repeats.add_copied(&fingerprint);
+        }
+        if let Ok(at) = DateTime::parse_from_rfc3339(&row.get::<_, String>(1)?) {
+            repeats.add_related(&fingerprint, at.to_utc(), !about_writer, distance.is_some() || !about_writer);
         }
     }
     Ok(repeats)

@@ -493,7 +493,7 @@ mod tests {
             let record = |at: &str, copied: bool| json!({ "type": "user", "timestamp": at, "message": { "content": text },
                 "forkedFrom": from.filter(|_| copied).map(|from| json!({ "sessionId": from, "messageUuid": "one" })) });
             let path = project.join(format!("{log}.jsonl"));
-            fs::write(&path, format!("{}\n{}\n", record("2026-01-01T00:00:00Z", true), record("2026-01-03T00:00:00Z", false))).unwrap();
+            fs::write(&path, format!("{}\n{}\n{}\n", record("2026-01-01T00:00:00Z", true), record("2026-01-03T00:00:00Z", true), record("2026-01-04T00:00:00Z", false))).unwrap();
             let file = Some(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap()))
                 .map(|inode| format!("{}:{inode}", std::os::unix::fs::MetadataExt::dev(&fs::metadata(&path).unwrap())));
             save(&store, user, None, "claude", &Session { id: format!("demo/{log}"), file }, Utc::now()).unwrap();
@@ -513,19 +513,19 @@ mod tests {
             let page = sessions.call(&store, Some(&reader), "session.read", json!({ "username": name, "link_id": link })).unwrap();
             page["data"].as_array().unwrap().iter().map(|entry| entry["kind"] == "hidden").collect::<Vec<_>>()
         };
-        assert_eq!(hidden("atlas"), [true, true], "the author");
-        assert_eq!(hidden("maker"), [true, false], "a subagent of the author");
-        assert_eq!(hidden("hermes"), [true, false], "a fork that the feedback is about: only the copied entry");
-        assert_eq!(hidden("nova"), [true, false], "a fork of a fork");
-        assert_eq!(hidden("iris"), [false, false], "another agent can only guess");
+        assert_eq!(hidden("atlas"), [true, true, true], "the author");
+        assert_eq!(hidden("maker"), [true, false, false], "a subagent of the author");
+        assert_eq!(hidden("hermes"), [true, true, false], "a fork that the feedback is about: only the copied entries");
+        assert_eq!(hidden("nova"), [true, false, false], "a fork of a fork: the other fork can have written the second one");
+        assert_eq!(hidden("iris"), [false, false, false], "another agent can only guess");
         // An account without a link of its own ran in the session too.
         assert!(list(&store, second, None).unwrap().is_empty());
         store.db().execute_batch("DROP TRIGGER feedback_immutable").unwrap();
         store.db().execute("UPDATE feedback SET author_id = ?1", [second]).unwrap();
-        assert_eq!(hidden("atlas"), [true, true]);
+        assert_eq!(hidden("atlas"), [true, true, true]);
         store.db().execute("DELETE FROM session_links WHERE user_id = ?1", [author]).unwrap();
         store.db().execute("UPDATE feedback SET author_id = ?1", [author]).unwrap();
-        assert_eq!(hidden("nova"), [true, false], "an author without its old link");
+        assert_eq!(hidden("nova"), [true, false, false], "an author without its old link");
         drop(store);
         fs::remove_dir_all(home).unwrap();
     }

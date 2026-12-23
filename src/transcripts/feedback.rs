@@ -89,16 +89,25 @@ impl Repeats {
         }
     }
 
+    /// The feedback of an agent that wrote the session from which this one was copied. It
+    /// wrote the copied entries, so none of them is a guess.
+    pub fn add_copied(&mut self, fingerprint: &[u8]) {
+        for run in fingerprint.as_chunks().0 {
+            self.insert(run, Until { written: DateTime::<Utc>::MIN_UTC, copied: DateTime::<Utc>::MAX_UTC });
+        }
+    }
+
     /// The feedback of an agent that wrote another log. The writer of this log could see by a
     /// hidden entry that a guess is right. So only older entries count, and only eight words
-    /// in a row or a complete shorter text. If the feedback is about the writer, only what the
-    /// program copied counts.
-    pub fn add_related(&mut self, fingerprint: &[u8], at: DateTime<Utc>, about_writer: bool) {
+    /// in a row or a complete shorter text. The two flags say which entries can count: those
+    /// that the agent wrote here, and those that the program copied.
+    pub fn add_related(&mut self, fingerprint: &[u8], at: DateTime<Utc>, written: bool, copied: bool) {
         let all = fingerprint.as_chunks::<9>().0;
         let long = all.iter().filter(|run| usize::from(run[0]) == RUN);
         let complete = all.last().filter(|run| usize::from(run[0]) < RUN && long.clone().next().is_none());
+        let until = |counts| if counts { at } else { DateTime::<Utc>::MIN_UTC };
         for run in long.chain(complete) {
-            self.insert(run, Until { written: if about_writer { DateTime::<Utc>::MIN_UTC } else { at }, copied: at });
+            self.insert(run, Until { written: until(written), copied: until(copied) });
         }
     }
 
@@ -175,8 +184,8 @@ mod tests {
         let long = "It never runs the program before\nit reports that the work is done.\nBad";
         let (part, line) = ("the program before it reports that the work", "it never runs the program before");
         let mut repeats = Repeats::default();
-        repeats.add_related(&Repeats::fingerprint(long), at(10).unwrap(), false);
-        repeats.add_related(&Repeats::fingerprint("Careful and quick"), at(10).unwrap(), false);
+        repeats.add_related(&Repeats::fingerprint(long), at(10).unwrap(), true, true);
+        repeats.add_related(&Repeats::fingerprint("Careful and quick"), at(10).unwrap(), true, true);
         for (second, text, hidden) in [(9, long, true), (9, part, true), (9, "careful and quick", true), (9, line, false),
             (10, long, false), (11, long, false), (11, "careful and quick", false)]
         {
@@ -185,10 +194,13 @@ mod tests {
         assert!(!repeats.hides(&Entry::new(None, "text", long.into())), "an entry without a time counts as new");
 
         let mut about_writer = Repeats::default();
-        about_writer.add_related(&Repeats::fingerprint(long), at(10).unwrap(), true);
+        about_writer.add_related(&Repeats::fingerprint(long), at(10).unwrap(), false, true);
         assert!(!about_writer.hides(&entry(9, false, long)), "the subject can write guesses early");
         assert!(about_writer.hides(&entry(9, true, long)), "it did not write a copied entry");
         assert!(!about_writer.hides(&entry(11, true, long)));
+        about_writer.add_copied(&Repeats::fingerprint(long));
+        assert!(about_writer.hides(&entry(11, true, line)), "the author wrote it, and a fork copied it");
+        assert!(!about_writer.hides(&entry(9, false, long)));
         about_writer.add(&Repeats::fingerprint(long));
         assert!(about_writer.hides(&entry(11, false, line)), "an author of this log knows the text");
     }
