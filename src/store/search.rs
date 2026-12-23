@@ -205,7 +205,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
         let Some(fields) = result.as_object_mut() else { return false };
         for (name, erased) in [("title", json!(ERASED)), ("description", json!("")), ("body", json!(ERASED)), ("unresolved_mentions", json!([])),
             ("undeliverable_mentions", json!([])), ("tags", json!([])),
-            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null), ("prs", json!([])), ("reactions", json!([]))] {
+            ("repo", Value::Null), ("branch", Value::Null), ("pr", Value::Null), ("prs", json!([])), ("reactions", json!([])), ("emoji", json!(""))] {
             if let Some(value) = fields.get_mut(name) {
                 *value = erased;
             }

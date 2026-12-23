@@ -44,8 +44,8 @@ pub(super) fn erase(ctx: &Ctx, kind: &str, id: i64) -> Res<()> {
 pub fn react(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let (id, emoji) = (args.id(), args.str("emoji"));
     let kind = ctx.command.split(' ').next().unwrap_or_default();
-    // The event tells an open page to load the item again.
-    let (event, redacted) = match kind {
+    // The event tells an open page to load the item again. `reaction` says that nothing is new.
+    let (mut event, redacted) = match kind {
         "message" => messages::require_open(ctx, id)?,
         "ticket" => boards::require_open(ctx, id)?,
         _ => {
@@ -71,6 +71,7 @@ pub fn react(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         added
     };
     if changed {
+        event["reaction"] = true.into();
         ctx.emit(event);
     }
     Ok(json!({ "kind": kind, "id": id, "emoji": emoji, "changed": changed, "reactions": all(ctx, kind, id)? }))

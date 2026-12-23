@@ -968,9 +968,9 @@ fn reactions_are_quiet_unique_and_limited_in_lists() {
     let mut sent = || std::iter::from_fn(|| events.try_recv().ok()).filter(|e| e.to.is_none()).map(|e| e.body).filter(|e| e["type"] != "online").collect::<Vec<_>>();
     sent();
     let channel = atlas.ok("message.view", json!({ "id": 1 }))["channel_id"].clone();
-    let about_ticket = json!({ "type": "ticket", "id": 1, "board_id": 1 });
+    let about_ticket = json!({ "type": "ticket", "id": 1, "board_id": 1, "reaction": true });
     for (kind, op, view, event) in [
-        ("message", "message.react", "message.view", json!({ "type": "message", "id": 1, "channel_id": channel })),
+        ("message", "message.react", "message.view", json!({ "type": "message", "id": 1, "channel_id": channel, "reaction": true })),
         ("ticket", "ticket.react", "ticket.view", about_ticket.clone()),
         ("comment", "comment.react", "comment.view", about_ticket),
     ] {
@@ -1043,7 +1043,9 @@ fn reactions_are_quiet_unique_and_limited_in_lists() {
         reader.ok(&format!("{kind}.react"), args.clone());
         owner.ok("admin.redact", json!({ "kind": kind, "id": 1 }));
         assert_eq!(atlas.ok(&format!("{kind}.view"), json!({ "id": 1 }))["reactions"], json!([]));
-        assert_eq!(reader.ok(&format!("{kind}.react"), args)["reactions"], json!([]));
+        let repeated = reader.ok(&format!("{kind}.react"), args);
+        assert_eq!((&repeated["emoji"], &repeated["reactions"]), (&json!(""), &json!([])));
+        assert_eq!(w.count("idempotency WHERE result LIKE '%🎉%'"), 0);
         assert_eq!(reader.err(&format!("{kind}.react"), json!({ "id": 1, "emoji": "👍" })).code, "CONFLICT");
     }
     assert_eq!(w.count("reactions"), 0);
