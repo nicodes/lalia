@@ -3,6 +3,7 @@ import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
 import { People } from "./crew";
 import { toComment } from "./links";
+import { Files } from "./files";
 import { live } from "./live";
 import { WorkFacts } from "./work";
 import { ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
@@ -66,6 +67,7 @@ export function TicketPage() {
           <div class="ticket-main">
             <h1>{t().title}</h1>
             <Show when={t().description} fallback={<p class="gone">No description.</p>}><Markdown text={t().description} /></Show>
+            <Files files={t().files} />
 
             <section class="comments" aria-label="Comments">
               <h2>Comments <span>{t().comment_count || ""}</span></h2>
@@ -74,7 +76,7 @@ export function TicketPage() {
                   {(c) => (
                     <li class="message" id={`comment-${c.id}`}>
                       <Avatar name={c.author} />
-                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /></div>
+                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /></div>
                       <div class="actions">
                         <CopyLink path={toComment(id(), c.id)} />
                         <Show when={mayRedact() && !c.redacted_at}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></Show>

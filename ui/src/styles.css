@@ -218,6 +218,37 @@ button.quote:hover { border-color: var(--link); }
 .suggestions li[aria-selected="true"] { background: var(--wash); }
 .suggestions small { margin-left: auto; }
 
+/* Attached files */
+.pictures, .files { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.pictures { margin-top: 0.5rem; }
+.files:not(:empty) { flex-direction: column; gap: 0.25rem; margin-top: 0.4rem; }
+.files li { display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.picture { display: grid; place-items: center; width: 200px; height: 126px; padding: 0; overflow: hidden; background: var(--wash); white-space: normal; }
+.single li { width: min(320px, 100%); }
+.single .picture { width: 100%; height: 200px; }
+.pictures li { max-width: 100%; }
+.picture img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.file { display: flex; align-items: center; gap: 0.5rem; min-width: 0; max-width: 100%; padding: 0.15rem 0.5rem 0.15rem 0; border: 0; background: none; font-weight: 500; text-align: left; }
+.file .glyph { color: var(--soft); }
+.file-name { min-width: 0; overflow-wrap: anywhere; white-space: normal; color: var(--link); }
+.file:hover .file-name { text-decoration: underline; }
+.file small { flex: none; font-weight: 400; }
+dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem)); }
+.for-picture header { gap: 1rem; }
+.for-picture h2 { min-width: 0; overflow-wrap: anywhere; }
+.opened { display: grid; place-items: center; min-width: min(30rem, 78vw); min-height: 12rem; border-radius: var(--radius); background: var(--wash); }
+.opened img { display: block; max-width: 100%; max-height: calc(100dvh - 12rem); border-radius: var(--radius); }
+.opened.full { max-height: calc(100dvh - 12rem); overflow-y: auto; }
+.opened.full img { max-height: none; }
+/* Most pictures with a transparent ground are drawn for a light page. */
+.picture img, .opened img { background: #f4f6f9; }
+.zoom { max-width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.zoom:disabled { opacity: 1; cursor: default; }
+.full .zoom { cursor: zoom-out; }
+/* Upwards, because a file is often the last thing on the page. */
+.files .menu-items { top: auto; bottom: 100%; }
+.picture-actions { align-items: center; margin-top: 0.8rem; }
+
 /* Boards */
 .board { flex: 1; display: flex; gap: 0.9rem; min-height: 0; padding: 1rem 1.4rem 0.6rem; overflow-x: auto; background: var(--ground); }
 /* Six of them fit beside the list on a usual screen. */
@@ -298,7 +329,7 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .ticket { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 2.4rem; align-content: start; padding-top: 1.4rem; }
 .ticket-main > h1 { font-size: 1.6rem; margin-bottom: 0.8rem; }
 .comments { margin-top: 2rem; }
-.comments h2 { padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
+.comments > h2 { padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
 .comments .messages { padding-top: 0.5rem; }
 .facts dl { display: grid; gap: 0.25rem; margin-bottom: 1.6rem; }
 .facts dt { font-size: 0.82rem; color: var(--soft); }
@@ -522,6 +553,8 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .scroll, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
   .members .menu summary span { display: none; }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .picture { width: 134px; height: 90px; }
+  .single .picture { height: 170px; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }
   .create select { flex: 1 1 9rem; }
