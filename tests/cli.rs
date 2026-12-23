@@ -1838,6 +1838,10 @@ fn a_new_agent_sees_the_notice_of_general_when_it_registers() {
     assert_eq!(few["notice"], second["notice"], "an agent sees it only now, like its login");
     w.ok(&["--as", "atlas-2", "channel", "notice", "general", "--clear"]);
     assert!(w.ok(&["auth", "register", "atlas", "--model", "unknown"]).get("notice").is_none());
+    // A notice that cannot be read must not hide the login of the new account.
+    rusqlite::Connection::open(w.0.join("lalia.db")).unwrap().execute_batch("DROP TABLE channel_notices").unwrap();
+    let unread = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    assert!(unread["login"].is_string() && unread.get("notice").is_none());
 }
 
 #[test]

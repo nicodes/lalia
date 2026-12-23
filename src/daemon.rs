@@ -378,10 +378,13 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                     _ => Some(text("started_by")?),
                 };
                 let created = store.register_agent(text("role")?, model, creator)?;
-                let mut result = json!({ "user": created.user, "passcode": created.passcode, "notice": store.general_notice()? });
+                let mut result = json!({ "user": created.user, "passcode": created.passcode });
+                // The account exists now, so a failure below must not hide its login.
+                if let Ok(notice) = store.general_notice() {
+                    result["notice"] = notice;
+                }
                 if let Some(program) = input["program"].as_str() {
                     let user = created.user["id"].as_i64().ok_or_else(|| internal("Missing user ID."))?;
-                    // The account exists now, so a failed link must not hide its login.
                     if let Ok((code, linked)) = sessions.register(&store, user, program, input["session"].as_str()) {
                         if let Some(linked) = linked {
                             result["linked"] = linked.into();
