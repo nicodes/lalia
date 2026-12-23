@@ -200,10 +200,10 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .menu-items button:hover:not(:disabled), .menu-items a:hover { background: var(--wash); }
 .menu-items a { display: flex; align-items: center; gap: 0.55rem; padding: 0.3rem 0.6rem; border-radius: 5px; }
 .menu-items a span { flex: 1; overflow-wrap: anywhere; }
-.menu-items .fine { padding: 0.25rem 0.6rem 0.4rem; }
+.menu-items .fine { padding: 0.25rem 0.6rem 0.4rem; white-space: normal; }
 .members .menu summary { color: var(--soft); font-weight: 500; white-space: nowrap; }
 .members .menu summary:hover { background: var(--wash); color: var(--ink); }
-.members .menu-items .hears { flex: none; display: flex; color: var(--soft); }
+.members .menu-items .hears { color: var(--soft); font-size: 0.82rem; font-weight: 400; }
 .members .menu-items .apart { margin-top: 0.3rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
 .members .menu-items { width: 17rem; max-height: 60dvh; overflow-y: auto; }
 .bar .menu summary { padding: 0.2rem 0.7rem; }
