@@ -69,9 +69,11 @@ impl Program for Claude {
 
     fn count(&self, session: &Session, counted: &mut Counted) -> bool {
         let Some(mut file) = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok()) else { return false };
-        if file.metadata().map_or(true, |meta| meta.len() < counted.position) {
+        let Ok(meta) = file.metadata() else { return false };
+        if meta.len() < counted.position {
             counted.position = 0;
         }
+        counted.began = meta.created().ok().map(DateTime::from);
         let read = jsonl::read_appended(&mut file, &mut counted.position, |line| {
             // Each part of an answer is a line with the count of the whole answer.
             if line["type"] == "assistant" && let Some(id) = line["message"]["id"].as_str() && let Some(at) = timestamp(&line) {

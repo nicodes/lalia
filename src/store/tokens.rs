@@ -1,15 +1,24 @@
 //! Tokens that agents spent on tickets, or on a board without a ticket. Lalia counts them in
 //! the session of the agent, or the agent gives the numbers. Nobody is notified.
 use super::*;
-use crate::programs::Tokens;
+use crate::programs::{Session, Tokens};
 
 const MAX_TICKETS: usize = 20;
 
 /// What Lalia counted for a report.
 pub(crate) struct Count {
     pub tokens: Tokens,
-    /// When the newest counted answer began.
-    pub until: DateTime<Utc>,
+    pub parts: Vec<Part>,
+    /// How many older sessions of the agent cannot be counted now.
+    pub missing: usize,
+}
+
+/// The counted part of a session, from the first to the last new answer.
+pub(crate) struct Part {
+    pub program: String,
+    pub session: Session,
+    pub first: DateTime<Utc>,
+    pub last: DateTime<Utc>,
 }
 
 /// The part of a report that belongs to one place.
@@ -54,7 +63,7 @@ impl Sum {
     }
 }
 
-const SHARES: &str = "SELECT u.name, s.ticket_id, r.created_at, s.input, s.output, s.cached, r.counted_until IS NULL,
+const SHARES: &str = "SELECT u.name, s.ticket_id, r.created_at, s.input, s.output, s.cached, r.self_reported,
         (SELECT count(*) FROM token_shares WHERE report_id = r.id) > 1
     FROM token_shares s JOIN token_reports r ON r.id = s.report_id JOIN users u ON u.id = r.user_id";
 
@@ -94,10 +103,13 @@ pub(crate) fn by_hand(args: &Value) -> bool {
     ["input", "output", "cached"].iter().any(|name| !args[name].is_null())
 }
 
-/// The time of the newest answer that an earlier report counted.
-pub(crate) fn counted_until(db: &Connection, user: i64) -> Res<Option<DateTime<Utc>>> {
-    let at: Option<String> = db.query_row("SELECT max(counted_until) FROM token_reports WHERE user_id = ?1", [user], |r| r.get(0))?;
-    at.map(|at| DateTime::parse_from_rfc3339(&at).map(|at| at.to_utc()).map_err(internal)).transpose()
+/// The first and the last answer of each part of a session that a report of any account covers.
+pub(crate) fn covered(db: &Connection, program: &str, session: &Session) -> Res<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    let mut query = db.prepare_cached("SELECT first, last FROM token_counts
+        WHERE program = ?1 AND CASE WHEN ?3 IS NULL THEN session = ?2 ELSE file = ?3 END")?;
+    let time = |at: String| DateTime::parse_from_rfc3339(&at).map(|at| at.to_utc()).map_err(internal);
+    query.query_map(params![program, session.id, session.file], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .map(|row| row.map_err(Error::from).and_then(|(first, last)| Ok((time(first)?, time(last)?)))).collect()
 }
 
 /// Divide a number by weights without losing any of it.
@@ -138,22 +150,30 @@ pub(super) fn report(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
     let number = |name| args.opt_int(name).unwrap_or(0);
     let by_hand = by_hand(&json!(args.0));
-    let (tokens, until) = if by_hand {
-        (Tokens { input: number("input"), output: number("output"), cached: number("cached") }, None)
+    let (tokens, parts, missing) = if by_hand {
+        (Tokens { input: number("input"), output: number("output"), cached: number("cached") }, vec![], 0)
     } else {
         let count = ctx.counted.take().ok_or_else(|| internal("Nothing was counted."))??;
-        (count.tokens, Some(stamp(count.until)))
+        (count.tokens, count.parts, count.missing)
     };
     if tokens == Tokens::default() {
         if by_hand {
             return Err(invalid("Give a number other than zero.").with("argument", "input"));
         }
+        let mut note = "The session has no new tokens since your last report. Nothing was saved.".to_owned();
+        if let Some(more) = missing_note(missing) {
+            note = format!("{note} {more}");
+        }
         return Ok(json!({ "id": null, "username": ctx.me.name, "self_reported": false, "divided": false, "tokens": tokens.json(), "shares": [],
-            "created_at": ctx.now, "note": "The session has no new tokens since your last report. Nothing was saved." }));
+            "created_at": ctx.now, "note": note }));
     }
     let [input, output, cached] = [tokens.input, tokens.output, tokens.cached].map(|number| divide(number, &weights));
-    ctx.tx.execute("INSERT INTO token_reports (user_id, counted_until, created_at) VALUES (?1, ?2, ?3)", params![ctx.me.id, until, ctx.now])?;
+    ctx.tx.execute("INSERT INTO token_reports (user_id, self_reported, created_at) VALUES (?1, ?2, ?3)", params![ctx.me.id, by_hand, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();
+    for part in parts {
+        ctx.tx.execute("INSERT INTO token_counts (report_id, program, session, file, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, part.program, part.session.id, part.session.file, stamp(part.first), stamp(part.last)])?;
+    }
     for (index, (ticket, board, mut event)) in places.into_iter().enumerate() {
         ctx.tx.execute("INSERT INTO token_shares (report_id, ticket_id, board_id, input, output, cached) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, ticket, board, input[index], output[index], cached[index]])?;
@@ -167,10 +187,19 @@ pub(super) fn report(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         event["tokens"] = true.into();
         ctx.emit(event);
     }
-    ctx.tx.query_row(&format!("{REPORT} WHERE r.id = ?1"), [id], |r| Ok(report_json(ctx, r)))?
+    let mut report = ctx.tx.query_row(&format!("{REPORT} WHERE r.id = ?1"), [id], |r| Ok(report_json(ctx, r)))??;
+    if let Some(note) = missing_note(missing) {
+        report["note"] = note.into();
+    }
+    Ok(report)
 }
 
-const REPORT: &str = "SELECT r.id, u.name, r.counted_until IS NULL, r.created_at FROM token_reports r JOIN users u ON u.id = r.user_id";
+/// What the agent must know if a part of its work is not in the count.
+pub(crate) fn missing_note(missing: usize) -> Option<String> {
+    (missing > 0).then(|| format!("Lalia cannot count {missing} older linked session(s) of this agent now, so their tokens are not in this number. A later count adds them if Lalia can read them again."))
+}
+
+const REPORT: &str = "SELECT r.id, u.name, r.self_reported, r.created_at FROM token_reports r JOIN users u ON u.id = r.user_id";
 
 fn report_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;

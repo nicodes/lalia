@@ -590,7 +590,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
-    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));

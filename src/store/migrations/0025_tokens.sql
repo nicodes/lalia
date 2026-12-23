@@ -2,11 +2,24 @@
 CREATE TABLE token_reports (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
-  -- When the newest answer that Lalia counted began. Null if the agent gave the numbers.
-  counted_until TEXT,
+  -- Whether the agent gave the numbers. If not, token_counts says what Lalia counted.
+  self_reported INTEGER NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
-CREATE INDEX token_reports_user ON token_reports(user_id, counted_until);
+CREATE INDEX token_reports_user ON token_reports(user_id);
+
+-- The part of a session that a report covers: the first and the last answer that Lalia counted.
+-- No later report of any account counts an answer in it.
+CREATE TABLE token_counts (
+  report_id INTEGER NOT NULL REFERENCES token_reports(id),
+  program TEXT NOT NULL,
+  session TEXT NOT NULL,
+  file TEXT,
+  first TEXT NOT NULL,
+  last TEXT NOT NULL
+) STRICT;
+CREATE INDEX token_counts_session ON token_counts(program, session);
+CREATE INDEX token_counts_file ON token_counts(program, file);
 
 -- Where a report belongs: tickets, or a board for work without a ticket.
 CREATE TABLE token_shares (

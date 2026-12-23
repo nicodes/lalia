@@ -133,6 +133,9 @@ impl std::ops::AddAssign for Tokens {
 pub(crate) struct Counted {
     /// Where the next look starts. Only the adapter knows what it means.
     pub position: u64,
+    /// When the session began. A program can start a session with copies of the answers of
+    /// another one, with their old times, so an answer from before is not of this session.
+    pub began: Option<DateTime<Utc>>,
     /// When each answer began, and its tokens. A copy of an answer has the same ID.
     pub answers: HashMap<String, (DateTime<Utc>, Tokens)>,
 }

@@ -94,7 +94,7 @@ const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_
 const RESTORE_PROGRAM_LINKS: &str = include_str!("sql/before_22.sql");
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
 const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
-const DOWNGRADE_PRS: &str = "DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
+const DOWNGRADE_PRS: &str = "DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
@@ -942,7 +942,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Branch and pull request" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pull request only" }));
-    w.sql("DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
+    w.sql("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
     w.sql(RESTORE_PROGRAM_LINKS);
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
@@ -1085,7 +1085,7 @@ fn upgrading_from_format_19_adds_reactions_to_items_and_retries() {
     let post = json!({ "channel": "lobby", "body": "Before", "idempotency_key": "post" });
     atlas.ok("message.send", post.clone());
     w.sql(RESTORE_PROGRAM_LINKS);
-    w.sql("DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
+    w.sql("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);

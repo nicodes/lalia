@@ -606,7 +606,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("shares", "[token_share]"), ("created_at", "time"), ("note", "string~")]),
     ("token_share", &[("ticket_id", "integer?"), ("board", "string"), ("tokens", "token_count")]),
     ("unreported_tokens", &[("data", "[agent_unreported]")]),
-    ("agent_unreported", &[("username", "string"), ("model", "string?"), ("state", "ok|unavailable"), ("tokens", "token_count?")]),
+    ("agent_unreported", &[("username", "string"), ("model", "string?"), ("state", "ok|unavailable"), ("tokens", "token_count?"), ("note", "string~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("files", "[file]"), ("reactions", "[reaction]"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),

@@ -1,6 +1,6 @@
 //! Count the tokens in the sessions of an agent that no report covers yet.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
@@ -10,8 +10,8 @@ use super::Sessions;
 use crate::error::{Error, Res, internal};
 use crate::programs::{Counted, Session, Tokens};
 use crate::registry;
+use crate::store::tokens::{Count, Part, by_hand, covered, missing_note};
 use crate::store::Store;
-use crate::store::tokens::{Count, by_hand, counted_until};
 
 type Cache = HashMap<(String, Session), Counted>;
 
@@ -46,22 +46,27 @@ impl Sessions {
             if let Ok(count) = self.uncounted(store, &mut cache, user, since, until) {
                 agent["state"] = "ok".into();
                 agent["tokens"] = count.tokens.json();
+                if let Some(note) = missing_note(count.missing) {
+                    agent["note"] = note.into();
+                }
             }
         }
         Ok(answer)
     }
 
     fn uncounted(&self, store: &Store, cache: &mut Cache, user: i64, since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>>) -> Res<Count> {
-        let (spans, after) = {
+        let spans = {
             let db = store.db();
-            (spans(&db, user)?, counted_until(&db, user)?)
+            let spans = spans(&db, user)?;
+            spans.into_iter().map(|span| Ok((covered(&db, &span.program, &span.session)?, span))).collect::<Res<Vec<_>>>()?
         };
         let by_hand = "Give the numbers yourself with `--input` and `--output`.";
         if spans.is_empty() {
             return Err(Error::new("CONFLICT", format!("Your account has no linked session, so Lalia cannot count your tokens. Run `session link`, or wait some seconds if you did. {by_hand}")));
         }
-        let mut answers = HashMap::new();
-        for (index, span) in spans.iter().enumerate() {
+        let mut count = Count { tokens: Tokens::default(), parts: vec![], missing: 0 };
+        let (mut answers, mut reported) = (HashMap::new(), HashSet::new());
+        for (index, (covered, span)) in spans.iter().enumerate() {
             let program = self.program(&span.program);
             let counted = cache.entry((span.program.clone(), span.session.clone())).or_default();
             if !program.is_some_and(|program| program.count(&span.session, counted)) {
@@ -70,18 +75,31 @@ impl Sessions {
                     let name = program.map_or(span.program.as_str(), |program| program.name());
                     return Err(Error::new("CONFLICT", format!("Lalia cannot count the tokens of your {name} session. {by_hand}")));
                 }
+                count.missing += 1;
                 continue;
             }
-            answers.extend(counted.answers.iter().filter(|(_, (at, _))| {
-                span.since.is_none_or(|since| *at >= since) && span.until.is_none_or(|until| *at < until)
-                    && after.is_none_or(|after| at.timestamp_millis() > after.timestamp_millis())
-                    && since.is_none_or(|since| *at >= since) && until.is_none_or(|until| *at < until)
-            }).map(|(id, answer)| (id.clone(), *answer)));
+            let mut part: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+            for (id, (at, tokens)) in &counted.answers {
+                // The store keeps milliseconds.
+                let milli = at.timestamp_millis();
+                if covered.iter().any(|(first, last)| (first.timestamp_millis()..=last.timestamp_millis()).contains(&milli)) {
+                    reported.insert(id.clone());
+                } else if span.since.is_none_or(|since| *at >= since) && span.until.is_none_or(|until| *at < until)
+                    && counted.began.is_none_or(|began| *at >= began)
+                    && since.is_none_or(|since| *at >= since) && until.is_none_or(|until| *at < until) {
+                    answers.insert(id.clone(), *tokens);
+                    part = Some(part.map_or((*at, *at), |(first, last)| (first.min(*at), last.max(*at))));
+                }
+            }
+            if let Some((first, last)) = part {
+                count.parts.push(Part { program: span.program.clone(), session: span.session.clone(), first, last });
+            }
         }
-        let mut count = Count { tokens: Tokens::default(), until: after.unwrap_or_default() };
-        for (at, tokens) in answers.into_values() {
-            count.tokens += tokens;
-            count.until = count.until.max(at);
+        // Without a time for the start of a session, its ID still shows that an answer is a copy.
+        for (id, tokens) in answers {
+            if !reported.contains(&id) {
+                count.tokens += tokens;
+            }
         }
         Ok(count)
     }
@@ -135,7 +153,7 @@ mod tests {
             fs::create_dir_all(home.join(".claude/projects/demo/main/subagents")).unwrap();
             let store = Store::open(&home.join("store.db")).unwrap();
             let sessions = Sessions::new(Some(&home));
-            Self { sessions, store, home, start: Utc::now() - TimeDelta::hours(1) }
+            Self { sessions, store, home, start: Utc::now() }
         }
 
         fn agent(&self, name: &str) -> (i64, String) {
@@ -255,6 +273,63 @@ mod tests {
         assert_eq!([w.total(&main), w.total(&sub), w.total(&next)], [1, 30, 40], "a started agent counts from the start of its session");
         assert!(w.report(&mirror, json!({ "board": "Launch" })).unwrap_err().message.contains("--input"), "a mirrored log has no numbers");
         assert_eq!(waiting(json!({ "board": "Launch" }))[0], row("child", Some(0)));
+    }
+
+    #[test]
+    fn copies_of_the_answers_of_another_session_do_not_count() {
+        let w = World::new();
+        let [(parent, main), (child, sub)] = ["main", "child"].map(|name| w.agent(name));
+        w.store.call("board.create", Some(&main), json!({ "name": "Launch" })).unwrap();
+        // Older than the file, as in a session that starts from another one.
+        w.answer("main/subagents/agent-one", "p", -10, [0, 0, 0, 100], 1);
+        w.answer("main/subagents/agent-one", "s", 2, [0, 0, 0, 5], 1);
+        w.link(child, "main/subagents/agent-one", 1);
+        w.store.db().execute("UPDATE users SET started_by = ?1 WHERE id = ?2", params![parent, child]).unwrap();
+        assert_eq!(w.total(&sub), 5);
+    }
+
+    #[test]
+    fn each_session_of_an_account_keeps_its_own_count() {
+        let w = World::new();
+        let (user, token) = w.agent("atlas");
+        w.store.call("board.create", Some(&token), json!({ "name": "Launch" })).unwrap();
+        w.answer("one", "a", 1, [0, 0, 0, 1], 1);
+        w.link(user, "one", 0);
+        w.answer("two", "b", 20, [0, 0, 0, 6], 1);
+        w.link(user, "two", 1);
+        assert_eq!(w.total(&token), 7);
+        // This answer began before the last one of the other session, but its line came later.
+        w.answer("one", "c", 10, [0, 0, 0, 500], 1);
+        assert_eq!(w.total(&token), 500);
+
+        // An older log that cannot be read is named, and counts when it is back.
+        w.answer("one", "d", 11, [0, 0, 0, 70], 1);
+        w.answer("two", "e", 21, [0, 0, 0, 8], 1);
+        let away = w.home.join("away");
+        fs::rename(w.log("one"), &away).unwrap();
+        let waiting = w.sessions.unreported_tokens(&w.store, Some(&token), json!({ "board": "Launch" })).unwrap();
+        assert!(waiting["data"][0]["tokens"]["total"] == 8 && waiting["data"][0]["note"].is_string());
+        let report = w.report(&token, json!({ "board": "Launch" })).unwrap();
+        assert_eq!(report["tokens"]["total"], 8);
+        assert!(report["note"].as_str().unwrap().contains("1 older linked session"));
+        fs::rename(&away, w.log("one")).unwrap();
+        let report = w.report(&token, json!({ "board": "Launch" })).unwrap();
+        assert_eq!((&report["tokens"]["total"], &report["note"]), (&json!(70), &Value::Null));
+        assert_eq!(w.total(&token), 0);
+    }
+
+    #[test]
+    fn a_reported_part_of_a_session_never_counts_for_another_account() {
+        let w = World::new();
+        let [(first, one), (second, two)] = ["first", "second"].map(|name| w.agent(name));
+        w.store.call("board.create", Some(&one), json!({ "name": "Launch" })).unwrap();
+        w.answer("main", "a", 1, [0, 0, 0, 10], 1);
+        w.link(first, "main", 0);
+        w.link(second, "main", 5);
+        w.answer("main", "b", 6, [0, 0, 0, 900], 1);
+        assert_eq!(w.total(&two), 900, "the later account reports first");
+        w.store.db().execute("DELETE FROM session_links WHERE user_id = ?1", [second]).unwrap();
+        assert_eq!(w.total(&one), 10);
     }
 
     #[test]
