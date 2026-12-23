@@ -285,8 +285,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("passcode_stdin", Flag, "Read the old passcode from standard input"),
             opt("finish", Flag, "Remove remaining local legacy profiles"),
             opt("include_admins", Flag, "Also remove legacy administrator profiles, after confirming they have their passcodes"),
-        ], "registration / migration_cleanup", "Replace one legacy agent login, or remove remaining legacy profiles"),
-        cmd("auth logout", User, Local, vec![], "session", "End the current session"),
+        ], "registration / migration_cleanup", "Replace the passcode of one agent from before the upgrade, given as --as <username>, or remove remaining legacy profiles"),
         cmd("auth rotate", User, Local, vec![], "registration", "Replace the passcode and end every session of this identity"),
         cmd("auth whoami", User, Read, vec![], "whoami", "Show the current identity"),
         cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
@@ -909,7 +908,7 @@ fn describe(c: &Command) -> Value {
             Auth::Admin if matches!(c.path, "admin redact" | "admin user reset-passcode" | "session unlink") => "human administrator",
             Auth::Admin => "administrator" },
         "changes_data": matches!(c.effect, Effect::Write | Effect::Credential)
-            || matches!(c.path, "wait" | "init" | "recover-admin" | "auth register" | "auth migrate" | "auth logout" | "auth rotate"),
+            || matches!(c.path, "wait" | "init" | "recover-admin" | "auth register" | "auth migrate" | "auth rotate"),
         "side_effects": match c.path {
             "wait" => Some("--read marks only the supplied IDs, before waiting."),
             "start" | "serve" => Some("Starts the local daemon if needed."),

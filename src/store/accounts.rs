@@ -285,7 +285,8 @@ impl Store {
         if let Some(model) = model {
             record_model(&tx, id, None, model, &now)?;
         }
-        let (session_id, token) = open_session(self, &tx, id)?;
+        // An agent sends its login with each command, so it needs no session of its own.
+        let (session_id, token) = if model.is_some() { (0, format!("{name}:{passcode}")) } else { open_session(self, &tx, id)? };
         let user = load(self, &tx, id)?;
         tx.commit()?;
         self.emit(sessions_changed());
@@ -372,7 +373,7 @@ impl Store {
         still_valid(&tx, me)?;
         tx.execute("UPDATE users SET verifier = ?1 WHERE id = ?2", params![verifier, me.id])?;
         end_sessions(&tx, self, me.id, None)?;
-        let (session_id, token) = open_session(self, &tx, me.id)?;
+        let (session_id, token) = if me.human { open_session(self, &tx, me.id)? } else { (0, format!("{}:{passcode}", me.name)) };
         let user = load(self, &tx, me.id)?;
         tx.commit()?;
         self.emit(sessions_changed());

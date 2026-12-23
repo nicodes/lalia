@@ -336,7 +336,8 @@ fn ending_one_session_leaves_the_others() {
     w.send("atlas-1", "@hermes-1 one");
     assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "list"])["data"], json!([]));
     let before = w.ok(&["--as", "hermes-1", "auth", "whoami"])["session_id"].clone();
-    w.ok(&["--as", "hermes-1", "auth", "logout"]);
+    assert_eq!(w.ok(&["--as", "hermes-1", "auth", "sessions"])["data"].as_array().unwrap().len(), 1, "registration opens no session");
+    w.ok(&["--as", "hermes-1", "auth", "revoke", &before.to_string()]);
     let after = w.ok(&["--as", "hermes-1", "auth", "whoami"])["session_id"].clone();
     assert_ne!(before, after);
     w.ok(&["--as", "atlas-1", "auth", "whoami"]);
@@ -368,6 +369,8 @@ fn explicit_logins_do_not_get_posted_or_copied_into_commands() {
         assert_eq!(result.err["error"]["message"], "This text contains a login. Nothing was posted.");
         assert!(!result.err.to_string().contains(passcode));
     }
+    let model = w.run(&["auth", "register", "maker", "--model", passcode]);
+    assert_eq!(model.err["error"]["message"], "These arguments contain a passcode. Nothing was registered.");
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "Example"]);
     for args in [vec!["ticket", "comment", "1", passcode], vec!["ticket", "tag", "1", "--add", passcode]] {
         let result = w.run(&[&["--as", "atlas-1"][..], &args].concat());
@@ -434,6 +437,21 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let early = w.run(&["--as", &format!("atlas-1:{}", old.passcode), "auth", "whoami"]);
     assert_eq!(early.err["error"]["code"], "INVALID_CREDENTIALS");
     assert!(early.err["error"]["hint"].as_str().unwrap().contains("auth migrate --as atlas-1"));
+
+    // Each place that the previous version leads to names the migration.
+    let advice = "lalia auth migrate --as <username> --passcode-stdin";
+    let says = |result: Output, code: i32| {
+        assert_eq!(result.code, code);
+        result.err["error"]["message"].as_str().unwrap().to_owned()
+    };
+    assert!(says(w.run(&["auth", "whoami"]), 3).contains(advice));
+    assert!(says(w.run(&["auth", "login", "atlas-1"]), 3).contains(advice));
+    assert!(says(w.run(&["auth", "migrate", "--as", "atlas-1"]), 3).contains("--passcode-stdin"));
+    let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    let ended = ureq::post(format!("{url}/api/v1/auth.whoami")).config().http_status_as_error(false).build()
+        .header("content-type", "application/json").header("authorization", format!("Bearer {}", old.token))
+        .send("{}").unwrap().body_mut().read_to_string().unwrap();
+    assert!(ended.contains(advice), "{ended}");
 
     let args = ["auth", "migrate", "--as", "atlas-1", "--passcode-stdin"];
     assert_eq!(w.feed(&args, "wrong passcode").code, 3);
