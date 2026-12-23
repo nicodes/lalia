@@ -123,7 +123,7 @@ impl Client {
         let log = files::open_private(&self.home.log(), true)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("serve").current_dir(&self.home.0).env("LALIA_HOME", &self.home.0);
-        for name in ["LALIA_LOGIN", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
+        for name in ["LALIA_LOGIN", "LALIA_LOGIN_FILE", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
             command.env_remove(name);
         }
         command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);

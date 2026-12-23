@@ -8,6 +8,7 @@ mod archives;
 mod attachments;
 mod boards;
 pub(crate) mod feedback;
+mod notices;
 mod here;
 mod inbox;
 mod messages;
@@ -40,7 +41,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -233,6 +234,8 @@ fn handler(op: &str) -> Option<Handler> {
         "message.search" => search::in_messages,
         "ticket.search" => search::in_tickets,
         "admin.redact" => search::redact,
+        "channel.notice" => notices::set,
+        "channel.notices" => notices::history,
         "feedback.send" => feedback::send,
         "feedback.list" => feedback::list,
         _ => return None,
@@ -322,6 +325,9 @@ impl Store {
         }
         if version < 22 {
             tx.execute_batch(include_str!("migrations/0022_session_links.sql"))?;
+        }
+        if version < 23 {
+            tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -464,6 +470,21 @@ impl Store {
 
     pub(crate) fn authenticate_command(&self, token: Option<&str>) -> Res<Actor> {
         self.authenticate_as(token, true)
+    }
+
+    fn notice(&self, db: &Connection, me: &Actor) -> Res<Value> {
+        if me.human {
+            return Ok(Value::Null);
+        }
+        let unread: i64 = db.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [me.id], |r| r.get(0))?;
+        Ok(json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) }))
+    }
+
+    /// Add the reminder to an answer that was made outside the store.
+    pub(crate) fn remind(&self, token: Option<&str>, answer: Value) -> Res<Value> {
+        let me = self.authenticate(token)?;
+        let notice = self.notice(&self.db(), &me)?;
+        Ok(with_notice(answer, notice))
     }
 
     fn authenticate_as(&self, token: Option<&str>, command: bool) -> Res<Actor> {
@@ -752,11 +773,7 @@ impl Ctx<'_> {
 
     /// The reminder added to every authenticated result.
     fn notice(&self) -> Res<Value> {
-        if self.me.human {
-            return Ok(Value::Null);
-        }
-        let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
-        Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
+        self.store.notice(self.tx, &self.me)
     }
 
     /// Run a mutation at most once per key, replaying the first result to later retries.

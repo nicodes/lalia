@@ -349,7 +349,10 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
     }
     if op.starts_with("session.") {
         let app = app.clone();
-        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
+        return blocking(move || {
+            let answer = app.sessions.call(&app.store, token.as_deref(), &op, input)?;
+            app.store.remind(token.as_deref(), answer)
+        }).await;
     }
     let (store, sessions) = (app.store.clone(), app.sessions.clone());
     if op == "auth.register" && crate::transcripts::contains_agent_passcode(&input) {
@@ -376,9 +379,12 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                 };
                 let created = store.register_agent(text("role")?, model, creator)?;
                 let mut result = json!({ "user": created.user, "passcode": created.passcode });
+                // The account exists now, so a failure below must not hide its login.
+                if let Ok(notice) = store.general_notice() {
+                    result["notice"] = notice;
+                }
                 if let Some(program) = input["program"].as_str() {
                     let user = created.user["id"].as_i64().ok_or_else(|| internal("Missing user ID."))?;
-                    // The account exists now, so a failed link must not hide its login.
                     if let Ok((code, linked)) = sessions.register(&store, user, program, input["session"].as_str()) {
                         if let Some(linked) = linked {
                             result["linked"] = linked.into();
