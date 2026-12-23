@@ -896,7 +896,7 @@ fn agents_do_not_see_feedback_in_a_log() {
         out.out
     };
     call(&["init", "owner"]);
-    for role in ["atlas", "hermes", "maker"] {
+    for role in ["atlas", "hermes"] {
         call(&["auth", "register", role, "--model", "unknown"]);
     }
     let line = |role: &str, block: Value| json!({
@@ -917,8 +917,17 @@ fn agents_do_not_see_feedback_in_a_log() {
     let sent = call(&["--as", "atlas-1", "feedback", "send", "hermes-1", text]);
     assert_eq!(sent["feedback"], "stored");
     let list = "# Hermes\n- never runs the program\n- answers each question late\n";
-    // This account has no link to the log, for example because it is a subagent.
-    call(&["--as", "maker-1", "feedback", "send", "hermes-1", list]);
+    call(&["--as", "atlas-1", "feedback", "send", "hermes-1", list]);
+    // The subject is a subagent in the same harness session, and guesses the text in its own log.
+    let code = call(&["--as", "hermes-1", "session", "link"]);
+    let own = project.join("session-1/subagents/agent-hermes.jsonl");
+    let guesses = [shell("g1", &format!("echo '{text}'")), result("g1", text), result("g2", list)];
+    fs::write(&own, format!("{}\n{}\n", result("g0", &code.to_string()), guesses.join("\n"))).unwrap();
+    let view = || call(&["--as", "hermes-1", "session", "view", "hermes-1"]);
+    w.until("the subject's session is linked", || view()["state"] == "ok");
+    let own = call(&["--as", "hermes-1", "session", "read", "hermes-1", "--link-id", view()["link"]["id"].as_str().unwrap()]);
+    let shown: Vec<_> = own["data"].as_array().unwrap().iter().skip(1).map(|entry| entry["kind"].as_str().unwrap()).collect();
+    assert_eq!(shown, ["call", "result", "result"], "a log of another author gives no sign of feedback");
     let lines = [
         line("assistant", json!({ "type": "text", "text": "Before: I answered the feedback on the pull request." })),
         line("assistant", json!({ "type": "thinking", "thinking": format!("I want to say: {text}") })),

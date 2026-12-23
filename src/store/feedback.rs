@@ -1,7 +1,7 @@
 //! Feedback about an agent. Agents write it, and only a human administrator reads it, so
 //! nothing here may reach an agent: no notification, history, index entry, count or ID.
 use super::*;
-use crate::transcripts::Repeats;
+use crate::transcripts::{Location, Repeats};
 
 pub(super) fn send(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     // A log can show the answer to other agents, so errors do not repeat the arguments.
@@ -59,11 +59,14 @@ fn announce(ctx: &mut Ctx, subject: i64) -> Res<()> {
     Ok(())
 }
 
-/// What all authors wrote. A log can hold the work of an account that has no link to it.
-pub(crate) fn repeats(db: &Connection) -> Res<Repeats> {
-    let mut query = db.prepare_cached("SELECT fingerprint FROM feedback")?;
+/// What the authors of one log file wrote. Only their own log: in any other log, an agent
+/// could write guesses and see which of them Lalia hides. A harness session is not exact
+/// enough, because a subagent has the session of its main agent.
+pub(crate) fn repeats(db: &Connection, log: &Location) -> Res<Repeats> {
+    let mut query = db.prepare_cached("SELECT fingerprint FROM feedback WHERE author_id IN
+        (SELECT user_id FROM transcript_links WHERE device = ?1 AND inode = ?2)")?;
     let mut repeats = Repeats::default();
-    for fingerprint in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+    for fingerprint in query.query_map([log.device, log.inode], |r| r.get::<_, Vec<u8>>(0))? {
         repeats.add(&fingerprint?);
     }
     Ok(repeats)

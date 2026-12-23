@@ -12,6 +12,7 @@ static SEND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r#"(?-u:\b)feedback["'\\,. \t\r\n]+(?:-{value}[ \t\r\n]+(?:{value}[ \t\r\n]+)?){{0,4}}["']?send(?-u:\b)"#)).unwrap()
 });
 static STORED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""feedback\\*"[ \t\r\n]*:[ \t\r\n]*\\*"stored"#).unwrap());
+static ESCAPED_CHAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+u([0-9a-fA-F]{4})").unwrap());
 static ESCAPED_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+n").unwrap());
 static ESCAPED_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+[rt]").unwrap());
 
@@ -29,8 +30,11 @@ fn mix(hash: u64, value: u64) -> u64 {
 /// The hash of each word, by line. A path or a link is one word. Numbers and marks at the
 /// start of a line do not count: a tool can add them, and a list or a heading has them.
 fn lines(text: &str) -> Vec<Vec<u64>> {
-    let text = ESCAPED_LINE.replace_all(text, "\n");
-    let text = ESCAPED_SPACE.replace_all(&text, " ").replace("://", "/");
+    let text = ESCAPED_CHAR.replace_all(text, |code: &regex::Captures<'_>| {
+        u32::from_str_radix(&code[1], 16).ok().and_then(char::from_u32).unwrap_or(' ').to_string()
+    });
+    let text = ESCAPED_LINE.replace_all(&text, "\n");
+    let text = ESCAPED_SPACE.replace_all(&text, " ").replace("%20", " ").replace("://", "/");
     text.lines().map(|line| {
         line.trim_start_matches(|c: char| !c.is_alphabetic())
             .split(|c: char| !c.is_alphanumeric() && !"/._-@~%#".contains(c))
@@ -138,6 +142,11 @@ mod tests {
             assert!(repeats.hides(&entry("result", copy)), "{copy}");
         }
         assert!(!repeats.hides(&entry("result", "# Hermes\n- good")));
+
+        repeats.add(&Repeats::fingerprint("Hermes doesn’t answer – and he won’t say why"));
+        for copy in [r"Hermes doesn\u2019t answer \u2013 and he won\u2019t say why", "?text=never%20runs%20the%20program"] {
+            assert!(repeats.hides(&entry("result", copy)), "{copy}");
+        }
 
         let path = "/srv/work/demo/worktrees/lalia-engineer-7/src/store/mod.rs";
         let link = "https://example.org/demo/lalia/pull/50/files/src/store/mod.rs";
