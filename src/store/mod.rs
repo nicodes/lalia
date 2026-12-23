@@ -42,7 +42,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -213,8 +213,8 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.view" => messages::view_channel,
         "channel.join" => messages::join_channel,
         "channel.leave" => messages::leave_channel,
-        "channel.subscribe" | "ticket.subscribe" => subscriptions::subscribe,
-        "channel.unsubscribe" | "ticket.unsubscribe" => subscriptions::unsubscribe,
+        "channel.subscribe" | "ticket.subscribe" | "board.subscribe" => subscriptions::subscribe,
+        "channel.unsubscribe" | "ticket.unsubscribe" | "board.unsubscribe" => subscriptions::unsubscribe,
         "subscription.list" => subscriptions::list,
         "channel.update" => messages::update_channel,
         "channel.archive" => messages::archive_channel,
@@ -377,6 +377,9 @@ impl Store {
         }
         if version < 26 {
             tx.execute_batch(include_str!("migrations/0026_deliveries.sql"))?;
+        }
+        if version < 27 {
+            tx.execute_batch(include_str!("migrations/0027_board_subscriptions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

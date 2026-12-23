@@ -435,6 +435,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("finished_columns", Csv, "Names of finished columns; by default all columns are open")], "board", "Create a board"),
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
+        cmd("board subscribe", User, Write, vec![board()], "subscription_state", "Get notified for each new ticket on a board, and for new comments and changes to all its tickets. Quick changes arrive together. To leave out one ticket, use `ticket unsubscribe`"),
+        cmd("board unsubscribe", User, Write, vec![board()], "subscription_state", "Stop board subscription notifications; keep subscriptions to single tickets"),
         cmd("board stats", User, Read, vec![board(),
             opt("since", MillisecondTime, "Start of the period, inclusive"), opt("until", MillisecondTime, "End of the period, exclusive"),
             opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
@@ -474,7 +476,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters). --full gives whole texts: the description and the newest comments, together about 24 KiB"),
         cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket. Quick changes arrive together in one notification"),
-        cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications"),
+        cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications, also if you subscribed to the board of the ticket"),
         cmd("ticket pr", User, Write, vec![id("Ticket ID"),
             opt("add", Urls, "Comma-separated addresses to add, up to 50 per ticket; use --json if one has a comma"),
             opt("remove", Urls, "Comma-separated addresses to remove; use --json if one has a comma")],
@@ -522,8 +524,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("tokens unreported", User, Read, vec![board(), opt("since", MillisecondTime, "Only tokens from this time on"), opt("until", MillisecondTime, "Only tokens before this time")],
             "unreported_tokens", "Count the tokens of each agent on a board that no report covers yet. An agent on two boards is in the answer for both"),
         // Inbox and delivery
-        cmd("subscription list", User, Read, paged(vec![opt("kind", Choice(&["channel", "ticket"]), "Only subscriptions of this kind")]),
-            "page<subscription>", "List your channel and ticket subscriptions, including archived ones"),
+        cmd("subscription list", User, Read, paged(vec![opt("kind", Choice(&["channel", "ticket", "board"]), "Only subscriptions of this kind")]),
+            "page<subscription>", "List your channel, ticket and board subscriptions, including archived ones. `left_out` is a ticket that you left out of a board"),
         cmd("inbox list", User, Read, ranged(vec![
             opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), author(), kinds(),
         ]), "page<notification>", "List your notifications, newest first; never marks anything read"),
@@ -544,6 +546,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("unread_at", Time, ""),
             // For `wait`: without what it delivered a short time ago, and with whole texts.
             opt("fresh", Flag, ""), opt("direct", Flag, ""), opt("whole", Flag, ""), opt("collect", Int(0, 300), ""), opt("within", Int(0, i64::MAX), ""),
+            // When this `wait` first looked. What another one delivered since then is new to it.
+            opt("started", Time, ""),
         ], "batch", "Long poll behind `listen` and `wait`").hide(),
         cmd("listen", User, Local, vec![
             opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),
@@ -612,8 +616,8 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("channel_notice", &[("id", "integer"), ("body", "string?"), ("author", "string"), ("created_at", "time"), ("redacted_at", "time?")]),
     ("channel_member", &[("username", "string"), ("state", "working|waiting|idle|offline")]),
     ("channel_membership", &[("channel_id", "integer"), ("joined", "boolean"), ("changed", "boolean"), ("notice", "channel_notice?~")]),
-    ("subscription", &[("kind", "channel|ticket"), ("id", "integer"), ("name", "string"), ("archived", "boolean")]),
-    ("subscription_state", &[("kind", "channel|ticket"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
+    ("subscription", &[("kind", "channel|ticket|board"), ("id", "integer"), ("name", "string"), ("archived", "boolean"), ("left_out", "boolean~")]),
+    ("subscription_state", &[("kind", "channel|ticket|board"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
     ("subscription_change", &[("id", "integer"), ("type", "string"), ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
@@ -625,7 +629,8 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("here_delivery", &[("notified", "integer"), ("online", "integer"), ("hint", "string~")]),
     ("people_result", &[("changed", "boolean"), ("hint", "string~")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer"), ("finished", "boolean")]),
-    ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
+    ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?"),
+        ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("board_stats", &[
         ("board_id", "integer"), ("board", "string"), ("since", "time"), ("until", "time"), ("has_finished_columns", "boolean"),
         ("min_trend_tickets", "integer"), ("work_start", "first_assignment|column_entry"), ("work_column_id", "integer?"),

@@ -86,7 +86,10 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    load_board(ctx, ctx.container("boards", args.str("board"))?)
+    let id = ctx.container("boards", args.str("board"))?;
+    let mut board = load_board(ctx, id)?;
+    subscriptions::view(ctx, &mut board, "board", id)?;
+    Ok(board)
 }
 
 pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -380,6 +383,11 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let recipients = assignees.into_iter().map(|u| (u, Role::Assignee.reason()))
         .chain(reviewers.into_iter().map(|u| (u, Role::Reviewer.reason()))).collect();
     describe(ctx, id, recipients)
+}
+
+/// The text of a new ticket for those who subscribed to its board.
+pub(super) fn announcement(ctx: &Ctx, id: i64) -> Res<String> {
+    Ok(load(ctx, id)?.snapshot())
 }
 
 /// Index a ticket's text and notify anyone it newly mentions, along with `to`.

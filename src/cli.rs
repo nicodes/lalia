@@ -878,7 +878,7 @@ impl Call<'_> {
                 Ok(found) => found,
                 // A daemon that is older than this command: every unread item ends the wait.
                 Err(e) if e.extra.contains_key("accepts") && query["whole"] == true => {
-                    for name in ["whole", "fresh", "direct", "collect", "within"] {
+                    for name in ["whole", "fresh", "direct", "collect", "within", "started"] {
                         query.as_object_mut().expect("the query is an object").remove(name);
                     }
                     continue;
@@ -888,6 +888,9 @@ impl Call<'_> {
                     None => e,
                 }),
             };
+            if query["fresh"] == true && query["started"].is_null() {
+                query["started"] = found["now"].clone();
+            }
             let remaining = found["remaining"].as_i64().unwrap_or_default();
             let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
             if !data.is_empty() {

@@ -1368,7 +1368,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.

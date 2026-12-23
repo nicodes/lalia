@@ -750,20 +750,39 @@ fn a_wait_that_cannot_print_leaves_its_items_for_the_next() {
     w.team(&["atlas-1", "hermes-1"]);
     w.send("atlas-1", "@hermes-1 one");
     let mut lost = w.command(&["--as", "hermes-1", "wait"]);
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    assert!(lost.stdout(writer).spawn().unwrap().wait().unwrap().success());
-    // Two at the same time both get a new item, so no session misses it.
+    // Closed for each process: another test that starts a program can hold a copy of a pipe for a moment.
+    let (output, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    output.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(lost.stdout(std::os::fd::OwnedFd::from(output)).spawn().unwrap().wait().unwrap().success());
     let first = w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
     assert_eq!(first["groups"][0]["notifications"][0]["content"], "@hermes-1 one");
-    let both = [0, 1].map(|_| w.command(&["--as", "hermes-1", "wait", "--timeout", "20"]).spawn().unwrap());
-    w.until("both are listening", || w.ok(&["--as", "hermes-1", "auth", "sessions"]).to_string().contains("\"listening\":true"));
-    std::thread::sleep(Duration::from_millis(500));
-    w.send("atlas-1", "@hermes-1 two");
-    for waiting in both {
+}
+
+/// Two sessions of one account can wait. What one of them delivers still ends the other.
+#[test]
+fn a_wait_gets_what_another_one_delivered_after_it_started() {
+    let w = World::new("two-waits");
+    w.team(&["atlas-1", "hermes-1"]);
+    let hermes = w.login("hermes-1");
+    let deliver_first = |change: &dyn Fn(&lalia::store::Store), id: i64| {
+        let waiting = w.command(&["--as", "hermes-1", "wait", "--timeout", "30"]).spawn().unwrap();
+        w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+        // While the daemon is away, the open command cannot look. So the other delivery is always first.
+        w.ok(&["stop"]);
+        let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
+        change(&store);
+        store.call("inbox.delivered", Some(&hermes), json!({ "ids": [id] })).unwrap();
+        drop(store);
+        w.ok(&["start"]);
         let got = finish(waiting);
-        assert_eq!(got.out["groups"][0]["notifications"][0]["content"], "@hermes-1 two", "{}", got.err);
-    }
+        assert_eq!(got.code, 0, "{}", got.err);
+        assert_eq!(got.out["groups"][0]["notifications"][0]["id"], id);
+    };
+    let atlas = w.login("atlas-1");
+    deliver_first(&|store| drop(store.call("message.send", Some(&atlas), json!({ "channel": "lobby", "body": "@hermes-1 new" })).unwrap()), 1);
+    // The same for an old item that the agent marks as unread.
+    deliver_first(&|store| drop(store.call("inbox.unread", Some(&hermes), json!({ "id": 1 })).unwrap()), 1);
+    assert_eq!(w.run(&["--as", "hermes-1", "wait", "--timeout", "0"]).code, 7, "a wait that starts later does not repeat it");
 }
 
 #[test]
