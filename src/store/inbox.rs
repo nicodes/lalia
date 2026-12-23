@@ -10,29 +10,44 @@ const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, f.name, n.source, n.c
     END,
     (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id)";
 
-fn select(search: bool) -> String {
+fn select(search: bool, full: bool) -> String {
+    let changes = if full {
+        "(SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
+          FROM json_each(n.source, '$.change_ids') ids JOIN ticket_events e ON e.id = ids.value)"
+    } else {
+        "NULL"
+    };
     let (snippet, join) = if search {
         (", snippet(notifications_fts, 0, char(30), char(31), ' … ', 20)", " JOIN notifications_fts ON notifications_fts.rowid = n.id")
     } else {
         ("", "")
     };
-    format!("{NOTIFICATION_FIELDS}{snippet} FROM notifications n JOIN users f ON f.id = n.from_id{join}")
+    format!("{NOTIFICATION_FIELDS}, {changes}{snippet} FROM notifications n JOIN users f ON f.id = n.from_id{join}")
 }
 
 fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
     let body: String = r.get(4)?;
     let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
-    Ok(json!({
-        "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": parse(3)?,
+    let mut source = parse(3)?;
+    let changes = source.as_object_mut().and_then(|fields| fields.remove("change_ids"));
+    let mut record = json!({
+        "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": source,
         "source_state": r.get::<_, Option<String>>(7)?.unwrap_or("available".into()), "content": content, "truncated": truncated,
         "created_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?,
-    }))
+    });
+    if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
+        record["change_count"] = ids.into();
+        if let Some(json) = r.get::<_, Option<String>>(9)? {
+            record["changes"] = serde_json::from_str(&json).map_err(internal)?;
+        }
+    }
+    Ok(record)
 }
 
 fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
-        .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| Ok(json_of(r, true, PREVIEW)))
+        .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false, true)), [id, ctx.me.id], |r| Ok(json_of(r, true, PREVIEW)))
         .optional()?
         .ok_or_else(|| not_found(format!("Notification {id}")))?
 }
@@ -67,10 +82,10 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let full = args.flag("full");
     let search = args.opt("query").is_some();
-    ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |_, row| {
+    ctx.page(args, &select(search, full), "n.id", filter(ctx, args)?, true, |_, row| {
         let mut record = json_of(row, full || search, PREVIEW)?;
         if search && !full {
-            let (text, truncated) = search::excerpt(&row.get::<_, String>(9)?, record["content"].as_str().unwrap_or_default());
+            let (text, truncated) = search::excerpt(&row.get::<_, String>(10)?, record["content"].as_str().unwrap_or_default());
             record["content"] = text.into();
             record["truncated"] = truncated.into();
         }
@@ -154,7 +169,7 @@ pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now, "remaining": 0 }));
     }
     let filter = filter(ctx, args)?;
-    let mut page = ctx.page(args, &select(false), "n.id", filter, false, |_, row| {
+    let mut page = ctx.page(args, &select(false, false), "n.id", filter, false, |_, row| {
         let mut item = json_of(row, false, STREAM_PREVIEW)?;
         // A channel can be renamed between delivery and a grouped wait.
         if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {

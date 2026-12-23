@@ -9,6 +9,7 @@ mod boards;
 mod here;
 mod inbox;
 mod messages;
+mod subscriptions;
 pub(crate) mod presence;
 mod search;
 mod tags;
@@ -35,7 +36,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -161,6 +162,9 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.view" => messages::view_channel,
         "channel.join" => messages::join_channel,
         "channel.leave" => messages::leave_channel,
+        "channel.subscribe" | "ticket.subscribe" => subscriptions::subscribe,
+        "channel.unsubscribe" | "ticket.unsubscribe" => subscriptions::unsubscribe,
+        "subscription.list" => subscriptions::list,
         "channel.update" => messages::update_channel,
         "channel.archive" => messages::archive_channel,
         "channel.restore" => messages::restore_channel,
@@ -278,6 +282,9 @@ impl Store {
         }
         if version < 15 {
             tx.execute_batch(include_str!("migrations/0015_builtin_general.sql"))?;
+        }
+        if version < 16 {
+            tx.execute_batch(include_str!("migrations/0016_subscriptions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -823,7 +830,7 @@ impl Ctx<'_> {
             self.window(
                 "SELECT created_at FROM notifications
                  WHERE user_id = ?1 AND from_id = ?2 AND (source_kind IN ('message', 'comment')
-                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here'))
+                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value IN ('here', 'subscription')))
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1)],
                 minutes,
@@ -898,16 +905,38 @@ impl Ctx<'_> {
         }
         let mut notified = Vec::new();
         let mut here_count = 0;
-        for (user, reasons) in merged {
+        for (user, mut reasons) in merged {
             let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
                 continue;
             };
-            if source["kind"] != "ticket" || reasons.contains(&"here") {
+            let ticket = if source["kind"] == "ticket" { source["id"].as_i64() } else { source["ticket_id"].as_i64() };
+            let changes = match ticket {
+                Some(ticket) => subscriptions::take(self, ticket, user)?,
+                None => None,
+            };
+            if changes.is_some() && !reasons.contains(&"subscription") {
+                reasons.push("subscription");
+            }
+            let direct = reasons.iter().any(|reason| *reason != "subscription");
+            let protected_direct = direct && (source["kind"] != "ticket" || reasons.contains(&"here"));
+            let mut notice_source = source.clone();
+            if protected_direct {
                 self.break_loop(user, &name)?;
+            } else if reasons.contains(&"subscription") {
+                match self.break_loop(user, &name) {
+                    Err(error) if error.code == "RATE_LIMITED" => reasons.retain(|reason| *reason != "subscription"),
+                    outcome => outcome?,
+                }
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+            if let Some(changes) = changes.filter(|_| reasons.contains(&"subscription")) {
+                notice_source["change_ids"] = changes;
             }
             self.tx.execute(
                 "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), source.to_string(), content, self.now],
+                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), notice_source.to_string(), content, self.now],
             )?;
             let id = self.tx.last_insert_rowid();
             self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;

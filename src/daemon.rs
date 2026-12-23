@@ -84,6 +84,10 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 store.check_online();
+                let store = store.clone();
+                if let Err(error) = blocking(move || store.flush_subscriptions(chrono::Utc::now())).await {
+                    eprintln!("subscription delivery failed: {}", error.code);
+                }
             }
         });
         let links = app.clone();

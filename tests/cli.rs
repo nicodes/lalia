@@ -133,6 +133,31 @@ fn local_links_open_exact_items_and_survive_a_channel_rename() {
     assert_eq!(cli(&["message", "list", "work"])["data"].as_array().unwrap().len(), 3);
 }
 
+#[test]
+fn overdue_subscription_batches_deliver_after_daemon_restart() {
+    let w = World::new("subscription-restart");
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Tasks", "--columns", "Ready,Review,Done"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Tasks", "--title", "First"]);
+    w.ok(&["--as", "hermes-1", "ticket", "subscribe", "1"]);
+    w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Review"]);
+    w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done"]);
+    w.ok(&["stop"]);
+    {
+        let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+        db.execute("UPDATE subscription_batches SET due_at = '2000-01-01T00:00:00.000Z'", []).unwrap();
+    }
+    let batch = w.ok(&["--as", "hermes-1", "wait", "--type", "subscription", "--timeout", "10"]);
+    let notice = &batch["groups"][0]["notifications"][0];
+    assert_eq!(notice["change_count"], 2);
+    assert!(notice.get("changes").is_none());
+    let id = notice["id"].to_string();
+    let full = w.ok(&["--as", "hermes-1", "inbox", "view", &id]);
+    assert_eq!(full["changes"][1]["data"]["to"], "Done");
+    let inbox = w.ok(&["--as", "hermes-1", "inbox", "list", "--type", "subscription"]);
+    assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
+}
+
 struct Listener {
     child: Child,
     lines: Receiver<Value>,

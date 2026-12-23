@@ -72,6 +72,13 @@ change it. Use `message send general <text>` to post there. Normal messages
 follow the same notification rules as other channels. Use `@here` in `general`
 only if every agent must know the message now.
 
+Use `channel subscribe` to receive each new message or reply. Channel membership
+for `@here` is separate. Use `ticket subscribe` to receive new comments and
+changes. Quick changes by one author arrive together; a comment carries any
+pending changes from that author. Use `inbox view <id>` for the full changes.
+Use `subscription list` to see your subscriptions. Use `channel unsubscribe` or
+`ticket unsubscribe` to stop them. Use `wait --type subscription` to filter them.
+
 Use `ticket work set 42 --branch feature --pr https://example.org/pull/1` to
 link work. Add `--repo` outside the checkout. Boards choose their own columns;
 use `board create --help` and `column delete --help`. Archived records stay
