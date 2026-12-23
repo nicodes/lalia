@@ -105,11 +105,14 @@ fn user_json(store: &Store, r: &Row, public_inbox: bool, reading: Option<&Readin
     let signed_in: bool = r.get(7)?;
     let kind: String = r.get(2)?;
     let agent = kind == "agent";
-    let reading = reading.filter(|_| signed_in && !suspended);
+    let signed_out_at: Option<String> = r.get(12)?;
+    // A new agent can work before its first command signs it in.
+    let present = signed_in || agent && signed_out_at.is_none();
+    let reading = reading.filter(|_| present && !suspended);
     let state = reading.map_or(State::Offline, |r| r.state);
     let created: String = r.get(5)?;
     let seen = store.last_live_activity(id).map(stamp).max(r.get(6)?);
-    let forced_offline = suspended_at.or(if signed_in { None } else { r.get(12)? });
+    let forced_offline = suspended_at.or(if signed_in { None } else { signed_out_at });
     let mut user = json!({
         "id": id, "username": r.get::<_, String>(1)?, "kind": kind, "admin": r.get::<_, bool>(3)?, "suspended": suspended,
         "online": state.online(), "last_seen_at": seen, "signed_in": signed_in, "created_at": created,
@@ -201,19 +204,34 @@ impl Store {
     /// An account with this exact username: for people, and for tests.
     pub fn register(&self, name: &str, human: bool) -> Res<Registration> {
         let name = username(name)?;
-        self.create(human, false, None, |_| Ok(name))
+        self.create(human, false, None, None, |_| Ok(name))
     }
 
     /// An agent's account, named after its role and the role's next number: `engineer-3`.
     pub fn register_role(&self, role: &str) -> Res<Registration> {
-        self.register_role_with_model(role, None)
+        self.register_role_with(role, None, None)
     }
 
-    pub(crate) fn register_agent(&self, role: &str, model: Option<&str>) -> Res<Registration> {
-        self.register_role_with_model(role, Some(normalize_model(model)?))
+    pub(crate) fn register_agent(&self, role: &str, model: Option<&str>, creator: Option<&str>) -> Res<Registration> {
+        self.register_role_with(role, Some(normalize_model(model)?), creator)
     }
 
-    fn register_role_with_model(&self, role: &str, model: Option<String>) -> Res<Registration> {
+    /// Take the model from the program if the agent did not give it.
+    pub(crate) fn learn_model(&self, user: i64, model: &str) -> Res<bool> {
+        let Ok(model) = normalize_model(Some(model)) else { return Ok(false) };
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx.query_row("SELECT model FROM users WHERE id = ?1", [user], |r| r.get(0))?;
+        if model == UNKNOWN_MODEL || previous.as_deref().is_some_and(|model| model != UNKNOWN_MODEL) {
+            return Ok(false);
+        }
+        tx.execute("UPDATE users SET model = ?1 WHERE id = ?2", params![model, user])?;
+        record_model(&tx, user, previous.as_deref(), &model, &stamp(Utc::now()))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn register_role_with(&self, role: &str, model: Option<String>, creator: Option<&str>) -> Res<Registration> {
         let role = role.trim().to_ascii_lowercase();
         let valid = (2..=MAX_ROLE).contains(&role.len())
             && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -224,7 +242,7 @@ impl Store {
             return Err(invalid(message).with("argument", "role"));
         }
         // Decided inside the transaction that inserts it, so two registrations never get the same number.
-        self.create(false, false, model.as_deref(), |tx| next_name(tx, &role))
+        self.create(false, false, model.as_deref(), creator, |tx| next_name(tx, &role))
     }
 
     /// Create the first administrator, or promote an existing user to be it.
@@ -240,7 +258,7 @@ impl Store {
             }
         }
         let name = username(name)?;
-        self.create(true, true, None, |_| Ok(name)).map(Ok)
+        self.create(true, true, None, None, |_| Ok(name)).map(Ok)
     }
 
     pub fn has_admin(&self) -> bool {
@@ -258,7 +276,7 @@ impl Store {
             .optional()?.unwrap_or(false))
     }
 
-    fn create(&self, human: bool, admin: bool, model: Option<&str>, name: impl FnOnce(&Connection) -> Res<String>) -> Res<Registration> {
+    fn create(&self, human: bool, admin: bool, model: Option<&str>, creator: Option<&str>, name: impl FnOnce(&Connection) -> Res<String>) -> Res<Registration> {
         let (passcode, verifier) = if model.is_some() {
             let passcode = agent_passcode();
             let verifier = agent_verifier(&passcode);
@@ -274,11 +292,16 @@ impl Store {
             // Checked again here, because another one may have been made while hashing.
             no_administrator(&tx)?;
         }
+        let creator = creator.map(|creator| {
+            let creator = creator.trim_start_matches('@').to_ascii_lowercase();
+            tx.query_row("SELECT id FROM users WHERE name = ?1", [&creator], |r| r.get::<_, i64>(0)).optional()?
+                .ok_or_else(|| not_found(format!("The account `{creator}`")).with("argument", "started_by"))
+        }).transpose()?;
         let name = name(&tx)?;
         let now = stamp(Utc::now());
         tx.execute(
-            "INSERT INTO users (name, kind, is_admin, verifier, created_at, model) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![name, if human { "human" } else { "agent" }, admin, verifier, now, model],
+            "INSERT INTO users (name, kind, is_admin, verifier, created_at, model, started_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![name, if human { "human" } else { "agent" }, admin, verifier, now, model, creator],
         )
         .map_err(taken("Username", &name))?;
         let id = tx.last_insert_rowid();
@@ -468,7 +491,8 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         filter.and("model = ?", normalize_model(Some(model))?);
     }
     let readings = ctx.store.readings();
-    let active = "suspended_at IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.revoked_at IS NULL)";
+    let active = "suspended_at IS NULL AND (EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.revoked_at IS NULL)
+        OR kind = 'agent' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id))";
     let ids_in = |matches: &dyn Fn(State) -> bool| {
         readings.iter().filter(|(_, r)| matches(r.state)).map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(",")
     };
@@ -496,6 +520,8 @@ pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.user_id(args.str("username"))?;
     ctx.tx.query_row(&format!("{USER} WHERE id = ?1"), [id], |r| Ok(user_json(ctx.store, r, true, ctx.store.reading(id).as_ref())))?
 }
+
+const UNKNOWN_MODEL: &str = "unknown";
 
 pub(crate) fn normalize_model(raw: Option<&str>) -> Res<String> {
     let raw = raw.ok_or_else(|| invalid("Give your model with `--model gpt-6.2-sol`, or `--model unknown` if you do not know it.").with("argument", "model"))?;

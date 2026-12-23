@@ -40,7 +40,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -126,7 +126,7 @@ impl Live {
 #[derive(Default)]
 struct Presence {
     sessions: HashMap<i64, Live>,
-    harness: HashMap<i64, Observation>,
+    programs: HashMap<i64, Observation>,
     announced: HashMap<i64, Reading>,
 }
 
@@ -318,6 +318,9 @@ impl Store {
         }
         if version < 21 {
             tx.execute_batch(include_str!("migrations/0021_feedback.sql"))?;
+        }
+        if version < 22 {
+            tx.execute_batch(include_str!("migrations/0022_session_links.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

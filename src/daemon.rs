@@ -2,7 +2,6 @@
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -90,7 +89,7 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     files::write_private(&home.control(), control.as_bytes())?;
     let url = format!("http://127.0.0.1:{port}");
     let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
-    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(),
+    let app = App { store, sessions: Arc::new(Sessions::new(crate::agent_sessions::home().as_deref())), port, control: control.into(),
         closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
         failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) };
 
@@ -133,14 +132,14 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 }
             }
         });
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        if let Some(home) = crate::agent_sessions::home() {
             let store = app.store.clone();
             tokio::spawn(async move {
-                let mut monitor = crate::agent_sessions::Monitor::default();
+                let mut monitor = crate::agent_sessions::Monitor::new(&crate::programs::all(&home));
                 loop {
-                    let (store, home) = (store.clone(), home.clone());
+                    let store = store.clone();
                     let checked = tokio::task::spawn_blocking(move || {
-                        if let Err(error) = monitor.refresh(&store, &home) {
+                        if let Err(error) = monitor.refresh(&store) {
                             eprintln!("agent state check failed: {}", error.code);
                         }
                         monitor
@@ -352,7 +351,7 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
         let app = app.clone();
         return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
     }
-    let store = app.store.clone();
+    let (store, sessions) = (app.store.clone(), app.sessions.clone());
     if op == "auth.register" && crate::transcripts::contains_agent_passcode(&input) {
         return Err(invalid("These arguments contain a passcode. Nothing was registered."));
     }
@@ -371,8 +370,23 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                     Value::Null => None,
                     _ => Some(text("model")?),
                 };
-                let created = store.register_agent(text("role")?, model)?;
-                json!({ "user": created.user, "passcode": created.passcode })
+                let creator = match &input["started_by"] {
+                    Value::Null => None,
+                    _ => Some(text("started_by")?),
+                };
+                let created = store.register_agent(text("role")?, model, creator)?;
+                let mut result = json!({ "user": created.user, "passcode": created.passcode });
+                if let Some(program) = input["program"].as_str() {
+                    let user = created.user["id"].as_i64().ok_or_else(|| internal("Missing user ID."))?;
+                    // The account exists now, so a failed link must not hide its login.
+                    if let Ok((code, linked)) = sessions.register(&store, user, program, input["session"].as_str()) {
+                        if linked {
+                            result["linked"] = true.into();
+                        }
+                        result["link_code"] = json!(code);
+                    }
+                }
+                result
             }
             "auth.login" => credentials(store.login_human(text("username")?, text("passcode")?)?),
             "auth.human" => json!({ "human": store.is_human(text("username")?)? }),
@@ -569,7 +583,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut store = Store::open(&dir.join("lalia.db")).unwrap();
             store.online_for = online_for;
-            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(),
+            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new(crate::agent_sessions::home().as_deref())), port: 1, control: "x".into(),
                 closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
                 failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) }, dir)
         }

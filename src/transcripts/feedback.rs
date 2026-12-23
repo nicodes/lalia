@@ -86,7 +86,7 @@ mod tests {
     use super::*;
 
     fn entry(kind: &'static str, text: &str) -> Entry {
-        Entry { at: None, kind, text: text.into(), tool: None, tool_id: None, error: false, source_clipped: false }
+        Entry::new(None, kind, text.into())
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Combine linked harness facts with Lalia's short-lived connection and command signals.
+//! Combine the facts of linked programs with Lalia's short-lived connection and command signals.
 
 use std::collections::HashMap;
 
@@ -43,7 +43,7 @@ pub(crate) struct Observation {
     while_listening: Option<Reading>,
     /// Only a listener that connected after this time counts for `while_listening`.
     listener_after: Option<DateTime<Utc>>,
-    /// Idle OpenCode sessions can outlive the client that was using them.
+    /// An idle session can outlive the client that was using it.
     pub inactive_after: Option<DateTime<Utc>>,
     commands: usize,
     agents: usize,
@@ -82,6 +82,35 @@ impl Observation {
             .map(|text| names.map_or_else(|| text.clone(), |names| format!("{text} ({names})")));
         [count(self.commands, "background command", "background commands"), agents]
             .into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
+    /// Set what runs behind the turn. A turn at rest becomes idle or waiting by it.
+    pub fn with_background(mut self, commands: usize, agents: usize) -> Self {
+        if (commands, agents) == (self.commands, self.agents) {
+            return self;
+        }
+        (self.commands, self.agents) = (commands, agents);
+        for reading in [Some(&mut self.reading), self.while_listening.as_mut()].into_iter().flatten() {
+            if matches!(reading.state, State::Idle | State::Waiting) {
+                *reading = Self::resting(reading.since, commands, agents).reading;
+            }
+        }
+        if self.reading.state == State::Waiting {
+            self.inactive_after = None;
+        }
+        self
+    }
+
+    /// Add what another program knows about the same session. Neither sees everything.
+    pub fn merge(self, other: &Self) -> Self {
+        let (commands, agents) = (self.commands.max(other.commands), self.agents.max(other.agents));
+        self.with_background(commands, agents)
+    }
+
+    /// Do not wait for subagents that Lalia knows to be at rest.
+    pub fn without_agents(self, resting: usize) -> Self {
+        let (commands, agents) = (self.commands, self.agents.saturating_sub(resting));
+        self.with_background(commands, agents)
     }
 
     /// The turn is open since `at`, but this is what the agent does. If it depends on a
@@ -148,9 +177,9 @@ impl Store {
         self.announce(&mut self.live());
     }
 
-    pub(crate) fn observe_harnesses(&self, observations: HashMap<i64, Observation>) {
+    pub(crate) fn observe_programs(&self, observations: HashMap<i64, Observation>) {
         let mut live = self.live();
-        live.harness = observations;
+        live.programs = observations;
         self.announce(&mut live);
     }
 
@@ -186,12 +215,12 @@ impl Store {
             }
         }
         let mut readings = HashMap::new();
-        for &user in live.harness.keys().chain(signals.keys()).chain(live.announced.keys()) {
+        for &user in live.programs.keys().chain(signals.keys()).chain(live.announced.keys()) {
             if readings.contains_key(&user) {
                 continue;
             }
             let (connected, listening, command) = signals.get(&user).copied().unwrap_or_default();
-            let mut reading = if let Some(observation) = live.harness.get(&user) {
+            let mut reading = if let Some(observation) = live.programs.get(&user) {
                 observation.resolve(now, listening)
             } else {
                 let recently = command.and_then(|t| TimeDelta::from_std(t.elapsed()).ok());
@@ -234,7 +263,7 @@ mod tests {
         let now = Utc::now();
         let mut idle = Observation::new(State::Idle, now - TimeDelta::minutes(31));
         idle.inactive_after = Some(now - TimeDelta::minutes(1));
-        store.observe_harnesses(HashMap::from([(actor.id, idle)]));
+        store.observe_programs(HashMap::from([(actor.id, idle)]));
         let offline = store.reading(actor.id).unwrap();
         assert_eq!(offline.state, State::Offline);
         assert!(offline.is_guess);

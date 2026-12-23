@@ -29,7 +29,7 @@ impl World {
 
     fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
+        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID", "CLAUDECODE"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -447,6 +447,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
     store.db().execute_batch("DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
@@ -1675,4 +1676,44 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
     assert!(!w.0.join("profiles").exists());
+}
+
+#[test]
+fn registration_names_the_creator_and_links_its_own_log() {
+    let w = World::new("creator");
+    let home = w.0.join("home");
+    let project = home.join(".claude/projects/work");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        let result = finish(w.command(args).env("HOME", &home).env("CLAUDECODE", "1").spawn().unwrap());
+        w.remember(&result.out);
+        result
+    };
+    let main = run(&["auth", "register", "main", "--model", "unknown"]);
+    assert!(main.out["user"]["started_by"].is_null());
+    let helper = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "@main-1"]);
+    assert_eq!(helper.out["user"]["started_by"], "main-1");
+    let missing = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "nobody"]);
+    assert_eq!((missing.code, &missing.err["error"]["argument"]), (5, &json!("started_by")));
+    assert_eq!(run(&["auth", "register", "person", "--human", "--started-by", "main-1"]).code, 2);
+
+    let line = json!({ "type": "user", "timestamp": lalia::store::stamp(chrono::Utc::now()),
+        "message": { "content": [{ "type": "tool_result", "tool_use_id": "shell", "content": main.out.to_string() }] } });
+    std::fs::write(project.join("own.jsonl"), format!("{line}\n")).unwrap();
+    let view = |name: &str| run(&["--as", "main-1", "session", "view", name]).out;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while view("main-1")["state"] != "ok" {
+        assert!(Instant::now() < deadline, "the registration did not link");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(view("helper-1")["link"].is_null(), "its output is in no log");
+    assert_eq!(main.out["linked"], Value::Null, "the code links it");
+    let link = view("main-1")["link"]["id"].as_str().unwrap().to_owned();
+    let log = run(&["--as", "main-1", "session", "read", "main-1", "--link-id", &link]).out;
+    let entry = log["data"][0]["id"].as_str().unwrap();
+    let log = run(&["--as", "main-1", "session", "entry", "main-1", "--link-id", &link, "--id", entry]).out.to_string();
+    assert!(log.contains("main-1:[redacted]"));
+    for secret in [w.login("main-1").split_once(':').unwrap().1, main.out["link_code"].as_str().unwrap()] {
+        assert!(!log.contains(secret));
+    }
 }
