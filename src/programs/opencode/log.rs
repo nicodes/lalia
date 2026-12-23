@@ -584,6 +584,29 @@ mod tests {
     }
 
     #[test]
+    fn a_write_is_proved_only_by_the_command_that_made_it() {
+        use crate::store::activity::{Moment, Source};
+        let write = Moment { user: 1, username: "atlas-1".into(), at: millis(&json!(500_000)).unwrap(), source: Some(Source::Message(7)) };
+        let answer = r#"{"id":7,"url":"http://127.0.0.1:1/m/7","channel":"demo","author":"atlas-1","created_at":"1970-01-01T00:08:20.000Z","notified":[]}"#;
+        // What the log explains and what it proves.
+        let look = |message: &str, command: &str, output: &str, created: i64| {
+            let step = json!({ "id": message, "type": "assistant", "time": { "created": created - 1, "completed": created + 9 }, "content": [
+                { "type": "tool", "id": "a", "name": "shell", "state": { "status": "completed", "input": { "command": command }, "content": [{ "type": "text", "text": output }] },
+                    "time": { "created": created, "completed": created + 5 } }] });
+            let log = &mut log(&Arc::new(Mutex::new((false, vec![user(1), step]))));
+            let recent = transcripts::recent(log, millis(&json!(400_000)).unwrap()).unwrap().unwrap();
+            (recent.explains(&write), recent.proves(&write))
+        };
+        let script = "cd /tmp/shared && ./l message send demo Ready";
+        assert_eq!(look("msg_2", script, &format!("Working\n{answer}\n"), 499_999), (true, true));
+        assert_eq!(look("msg_2", script, &answer.replace("\"url\"", "\"body\":\"Ready\",\"url\""), 499_999), (true, false), "the complete record");
+        assert_eq!(look("msg_2", script, answer, 500_001), (true, false), "a later command");
+        assert_eq!(look("msg_2", script, &answer.replace("atlas-1", "hermes-1"), 499_999), (true, false), "a post of its own");
+        assert_eq!(look("msg_2", "./l session read atlas-1", answer, 499_999), (true, false), "a command that reads");
+        assert_eq!(look("msg_new_2", script, answer, 499_999), (false, false), "a copy in a fork");
+    }
+
+    #[test]
     fn agents_do_not_see_feedback_or_secrets() {
         let tool = |id: &str, command: &str, output: &str| json!({ "type": "tool", "id": id, "name": "shell",
             "state": { "status": "completed", "input": { "command": command }, "content": [{ "type": "text", "text": output }] }, "time": { "created": 5, "completed": 6 } });

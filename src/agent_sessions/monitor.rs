@@ -16,10 +16,10 @@ pub(crate) struct Monitor {
 }
 
 /// The newest session of an account. Several links show it if more than one program knows it.
-struct Account {
-    user: i64,
-    name: String,
-    links: Vec<Link>,
+pub(super) struct Account {
+    pub user: i64,
+    pub name: String,
+    pub links: Vec<Link>,
     has_creator: bool,
     has_model: bool,
 }
@@ -137,7 +137,7 @@ fn settle_agents(accounts: &[Account], agents: HashMap<i64, (&str, Vec<String>)>
     }
 }
 
-fn linked_accounts(db: &Connection) -> Res<Vec<Account>> {
+pub(super) fn linked_accounts(db: &Connection) -> Res<Vec<Account>> {
     let mut query = db.prepare(&format!(
         "SELECT {}, l.user_id, l.started_by IS NOT NULL, coalesce(u.model, 'unknown') != 'unknown', u.name
          FROM session_links l JOIN users u ON u.id = l.user_id

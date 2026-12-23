@@ -1,7 +1,7 @@
 use super::*;
 
 /// The reasons that mean this agent itself, also with `@here`.
-pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct"];
+pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct", "login"];
 /// How long an item that `wait` gave to its agent does not end the next one. After that, the
 /// agent probably lost it, for example in a crash.
 const REPEAT_AFTER: TimeDelta = TimeDelta::minutes(15);
@@ -212,7 +212,7 @@ pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
     let mut query = db.prepare_cached(
         "SELECT n.id, f.name, n.source, n.content, f.kind = 'human' FROM notifications n JOIN users f ON f.id = n.from_id
          WHERE n.user_id = ?1 AND n.read_at IS NULL
-           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review', 'direct'))
+           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review', 'direct', 'login'))
          ORDER BY n.id DESC LIMIT 3")?;
     let mut rows = query.query([user])?;
     let mut newest = Vec::new();

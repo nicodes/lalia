@@ -10,7 +10,7 @@ use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
 pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription", "direct"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription", "direct", "login"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -300,7 +300,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct, login");
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
@@ -695,7 +695,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?")]),
     ("source", &[("kind", "message|ticket|comment|direct"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
         ("subscription_overflow", "boolean~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct|login]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
         ("change_count", "integer~"), ("changed", "string~"), ("changes_left", "integer~"), ("changes", "[subscription_change]~")]),

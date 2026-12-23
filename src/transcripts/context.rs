@@ -1,5 +1,5 @@
 //! Select by the time of the entries, then page in the order of the log. Programs can append entries late.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -81,7 +81,12 @@ fn matched(command: &str, username: &str, source: &Source) -> Option<bool> {
     }
     let group = words.next()?;
     let verb = words.next()?;
-    Some(match source {
+    Some(makes(group, verb, source))
+}
+
+/// Whether a command, by its first two words, can make a write.
+fn makes(group: &str, verb: &str, source: &Source) -> bool {
+    match source {
         Source::Message(_) => group == "message" && matches!(verb, "send" | "reply"),
         Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move" | "assign" | "review"),
         Source::Ticket { event, .. } => match (group, event.as_str(), verb) {
@@ -93,7 +98,68 @@ fn matched(command: &str, username: &str, source: &Source) -> Option<bool> {
             ("ticket", "reviewers_changed", "review") | ("admin", "force_released" | "assignees_changed", "release") => true,
             _ => false,
         },
-    })
+    }
+}
+
+/// The end of a log: its shell commands, and the records of Lalia that its results show.
+pub(crate) struct Recent {
+    commands: Vec<(String, DateTime<Utc>, String)>,
+    /// By the ID of the tool call: when it ended, and each line that is a JSON object.
+    results: HashMap<String, (DateTime<Utc>, Vec<Value>)>,
+    pub newest: DateTime<Utc>,
+}
+
+/// Read a log from its end back to a time. None if there is too much for one look.
+pub(crate) fn recent(log: &mut dyn Log, since: DateTime<Utc>) -> Res<Option<Recent>> {
+    let mut found = Recent { commands: vec![], results: HashMap::new(), newest: DateTime::<Utc>::MIN_UTC };
+    let mut reached = false;
+    let walked = log.walk(None, Direction::Older, &mut |entry| {
+        let Some(at) = entry.at else { return ControlFlow::Continue(()) };
+        found.newest = found.newest.max(at);
+        if at < since {
+            reached = true;
+            return ControlFlow::Break(());
+        }
+        // A fork has the entries of the session that it started from.
+        if let Some(id) = entry.tool_id.filter(|_| !entry.copied) {
+            if let Some(command) = entry.command {
+                found.commands.push((id, at, command));
+            } else if entry.kind == "result" {
+                // Lalia prints an answer at the start of a line, and indents the text of others.
+                let lines = entry.text.lines().filter(|line| line.starts_with('{')).filter_map(|line| serde_json::from_str(line).ok()).collect();
+                found.results.insert(id, (at, lines));
+            }
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok((reached || walked.end).then_some(found))
+}
+
+impl Recent {
+    /// The commands that ran at the moment of a write and have its words, with their output if they ended.
+    fn during<'a>(&'a self, moment: &'a Moment, source: &'a Source) -> impl Iterator<Item = Option<&'a Vec<Value>>> {
+        self.commands.iter().filter(|(_, at, _)| *at <= moment.at).filter(|(_, _, command)| {
+            // The agent can use a variable or a script for `lalia` and its login.
+            let words = command.split_whitespace().collect::<Vec<_>>();
+            words.windows(2).any(|pair| makes(pair[0], pair[1], source))
+        }).filter_map(|(id, ..)| match self.results.get(id) {
+            Some((ended, lines)) => (*ended >= moment.at).then_some(Some(lines)),
+            None => Some(None),
+        })
+    }
+
+    /// Whether the agent of this log can have made the write itself.
+    pub fn explains(&self, moment: &Moment) -> bool {
+        moment.source.as_ref().is_some_and(|source| self.during(moment, source).next().is_some()
+            || self.results.values().flat_map(|(_, lines)| lines).any(|line| answers(line, moment, source)))
+    }
+
+    /// Whether the agent of this log certainly made the write: its own command printed the short
+    /// answer. A command that reads gives the text of the record too, or only chosen fields.
+    pub fn proves(&self, moment: &Moment) -> bool {
+        moment.source.as_ref().is_some_and(|source| self.during(moment, source).flatten().flatten()
+            .any(|line| line.get("url").is_some() && line.get("body").is_none() && line.get("title").is_none() && answers(line, moment, source)))
+    }
 }
 
 #[cfg(test)]
@@ -116,7 +182,10 @@ mod tests {
 }
 
 fn matching_result(line: &str, moment: &Moment, source: &Source) -> bool {
-    let Ok(result) = serde_json::from_str::<Value>(line) else { return false };
+    serde_json::from_str(line).is_ok_and(|result| answers(&result, moment, source))
+}
+
+fn answers(result: &Value, moment: &Moment, source: &Source) -> bool {
     let (field, id, author, time) = match source {
         Source::Message(id) | Source::Comment(id) => {
             if matches!(source, Source::Comment(_)) && result["comment_id"].as_i64() == Some(*id) {

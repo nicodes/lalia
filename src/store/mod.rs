@@ -12,6 +12,7 @@ pub(crate) mod feedback;
 mod notices;
 mod here;
 mod inbox;
+mod logins;
 mod messages;
 mod subscriptions;
 pub(crate) mod presence;
