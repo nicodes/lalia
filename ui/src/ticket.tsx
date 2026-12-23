@@ -7,6 +7,7 @@ import { toComment } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { live } from "./live";
+import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
 import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
@@ -112,6 +113,7 @@ export function TicketPage() {
               </Show>
               <PullRequests all={t().prs} />
               <Show when={!t().redacted_at}><Branch ticket={t().id} /></Show>
+              <Show when={t().tokens}>{(tokens) => <TicketTokens {...tokens()} />}</Show>
               <dt>Created by</dt>
               <dd><A class="person" href={`/a/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
             </dl>
