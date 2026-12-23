@@ -349,7 +349,10 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
     }
     if op.starts_with("session.") {
         let app = app.clone();
-        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
+        return blocking(move || {
+            let answer = app.sessions.call(&app.store, token.as_deref(), &op, input)?;
+            app.store.remind(token.as_deref(), answer)
+        }).await;
     }
     let (store, sessions) = (app.store.clone(), app.sessions.clone());
     if op == "auth.register" && crate::transcripts::contains_agent_passcode(&input) {

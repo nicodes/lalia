@@ -466,6 +466,21 @@ impl Store {
         self.authenticate_as(token, true)
     }
 
+    fn notice(&self, db: &Connection, me: &Actor) -> Res<Value> {
+        if me.human {
+            return Ok(Value::Null);
+        }
+        let unread: i64 = db.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [me.id], |r| r.get(0))?;
+        Ok(json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) }))
+    }
+
+    /// Add the reminder to an answer that was made outside the store.
+    pub(crate) fn remind(&self, token: Option<&str>, answer: Value) -> Res<Value> {
+        let me = self.authenticate(token)?;
+        let notice = self.notice(&self.db(), &me)?;
+        Ok(with_notice(answer, notice))
+    }
+
     fn authenticate_as(&self, token: Option<&str>, command: bool) -> Res<Actor> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -752,11 +767,7 @@ impl Ctx<'_> {
 
     /// The reminder added to every authenticated result.
     fn notice(&self) -> Res<Value> {
-        if self.me.human {
-            return Ok(Value::Null);
-        }
-        let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
-        Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
+        self.store.notice(self.tx, &self.me)
     }
 
     /// Run a mutation at most once per key, replaying the first result to later retries.

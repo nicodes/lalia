@@ -289,9 +289,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("model", Line(256), "Required for an agent: its model ID, such as gpt-6.2-sol, or unknown"),
             opt("started_by", Line(33), "The account that started you, if it is in another program"),
             opt("human", Flag, "Mark this account as a person, with the exact username given"),
+            opt("save_login", Line(4096), "Folder: save the login there in the private file <username>.login instead of showing it"),
         ], "registration", "Create an identity and show its login once"),
         cmd("auth migrate", Anyone, Local, vec![
             opt("passcode_stdin", Flag, "Read the old passcode from standard input"),
+            opt("save_login", Line(4096), "Folder: save the new login there in the private file <username>.login instead of showing it"),
             opt("finish", Flag, "Remove remaining local legacy profiles"),
             opt("include_admins", Flag, "Also remove legacy administrator profiles, after confirming they have their passcodes"),
         ], "registration / migration_cleanup", "Replace the passcode of one agent from before the upgrade, given as --as <username>, or remove remaining legacy profiles"),
@@ -604,14 +606,14 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("login_file", "string~"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("migration_cleanup", &[("removed", "integer")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
     ("stopped", &[("stopped", "boolean")]),
     ("ui", &[("url", "string"), ("opened", "boolean")]),
     ("version", &[("version", "string"), ("schema", "string"), ("stable", "boolean")]),
-    ("inbox_notice", &[("unread", "integer"), ("listening", "boolean")]),
+    ("inbox_notice", &[("user", "string"), ("unread", "integer"), ("listening", "boolean")]),
 ];
 
 /// Check a value against a declared type. Used in debug builds and tests to stop drift.
@@ -912,7 +914,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
-            "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
+            "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read. `listen`, `file save` and `auth rotate` do not add it.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },
     }))
@@ -965,6 +967,7 @@ fn describe(c: &Command) -> Value {
     }
     args.push(json!({ "name": "as", "cli": "--as", "type": "string", "required": false, "about": "Select your username:passcode" }));
     args.push(json!({ "name": "login_stdin", "cli": "--login-stdin", "type": "boolean", "required": false, "about": "Read your login from standard input" }));
+    args.push(json!({ "name": "login_file", "cli": "--login-file", "type": "string", "required": false, "about": "Read your login from your own private file" }));
     json!({
         "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
         "authentication": match c.auth { Auth::None => "none", Auth::User if c.agent_only() => "agent", Auth::User => "user",

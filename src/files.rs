@@ -123,7 +123,7 @@ fn remove_empty_profiles(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
