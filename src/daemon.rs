@@ -512,6 +512,7 @@ mod tests {
         w.until(&atlas, "hermes", false).await;
         let waiting = w.wait(&hermes);
         w.until(&atlas, "hermes", true).await;
+        let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
         assert_eq!(sent["notified_online"], json!(["hermes"]));
         let got = waiting.await.unwrap().unwrap();
         assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));
