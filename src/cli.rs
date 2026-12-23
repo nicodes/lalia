@@ -218,10 +218,12 @@ fn run(root: &ArgMatches) -> Res<()> {
     let identity = Identity::resolve(&mut client, &call)?;
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input["program"].is_null() && input["session"].is_null()
-        && let Some((program, Here::Session(session))) = programs::here()
+        && let Some((program, here)) = programs::here(crate::agent_sessions::home().as_deref())
     {
         input["program"] = program.into();
-        input["session"] = session.into();
+        if let Here::Session(session) = here {
+            input["session"] = session.into();
+        }
     }
     if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
         input["limit"] = limit.into();
@@ -444,6 +446,13 @@ impl Call<'_> {
     }
 
     fn print(&self, result: &mut Value) -> Res<()> {
+        // A program shows standard error to its agent too. So the code still reaches the log
+        // if the agent keeps its login out of it.
+        if matches!(self.command.path, "auth register" | "session link") && let Some(code) = result["link_code"].as_str()
+            && (self.pretty || self.fields().is_some() || !same_output())
+        {
+            eprintln!("{}", json!({ "link_code": code }));
+        }
         if let Some(fields) = self.fields() {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
@@ -618,7 +627,7 @@ impl Call<'_> {
             }
             json!({ "username": args.str("role"), "human": true })
         } else {
-            let (program, session) = match programs::here() {
+            let (program, session) = match programs::here(crate::agent_sessions::home().as_deref()) {
                 Some((program, Here::Session(session))) => (Some(program), Some(session)),
                 Some((program, Here::Code)) => (Some(program), None),
                 None => (None, None),
@@ -978,12 +987,22 @@ fn registration(created: Value) -> Value {
         "passcode": (!is_agent).then_some(passcode),
         "next": is_agent.then(|| next_step("--as '<your-login>'", "")) });
     // The code links the session if it appears in the log of this command.
-    for key in ["linked", "link_code"] {
+    for key in ["linked", "note", "link_code"] {
         if !created[key].is_null() {
             output[key] = created[key].clone();
         }
     }
     output
+}
+
+/// Whether standard output and standard error go to the same place.
+fn same_output() -> bool {
+    use std::os::fd::AsFd;
+    let place = |fd: std::os::fd::BorrowedFd<'_>| {
+        let metadata = std::fs::File::from(fd.try_clone_to_owned().ok()?).metadata().ok()?;
+        Some((std::os::unix::fs::MetadataExt::dev(&metadata), std::os::unix::fs::MetadataExt::ino(&metadata)))
+    };
+    place(io::stdout().as_fd()).is_some_and(|stdout| Some(stdout) == place(io::stderr().as_fd()))
 }
 
 /// The exact command that starts listening. It repeats LALIA_HOME and the path to this

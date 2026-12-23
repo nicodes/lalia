@@ -34,10 +34,10 @@ struct Pending {
     /// The login that asked. If it ends, the link does not happen. A registration has
     /// none: nobody asked, so its link never takes the session of another account.
     login: Option<i64>,
-    /// The program that the agent runs in, if its shell said so. Then a code in another
-    /// program only counts if that program mirrors the session. If its own tool printed
-    /// the code, that is the log of the agent that started this one.
-    program: Option<&'static str>,
+    /// The program that the agent runs in, or `UNKNOWN` if its shell is not certain. Then a
+    /// code in another program only counts if that program mirrors the session. If its own
+    /// tool printed the code, that is the log of the agent that started this one.
+    program: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -124,6 +124,9 @@ impl Sessions {
                     format!("Lalia shows the state of this {name} session, but cannot read its log. If another program keeps a copy of the log, Lalia finds it with the link code.")
                 }.into();
             }
+            if args.opt("program") == Some(programs::UNKNOWN) {
+                result["note"] = "More than one agent program can be the owner of this shell, so nothing is linked yet. To link the session, give `--program`, and `--session` if the shell has the ID of the session.".into();
+            }
             return Ok(result);
         }
         if (op == "session.unlink" && !(actor.human && actor.admin)) || (actor.human && !actor.admin) {
@@ -186,21 +189,22 @@ impl Sessions {
     }
 
     /// Link a new account to the session that registered it, if that is certain. Returns
-    /// a code to print if the link still depends on it, and whether the link is done.
-    pub fn register(&self, store: &Store, user: i64, program: &str, session: Option<&str>) -> Res<(Option<String>, bool)> {
-        if self.program(program).is_none() {
-            return Ok((None, false));
-        }
+    /// a code to print if a link still depends on it, and whether the link is done. False
+    /// means that another account has the session.
+    pub fn register(&self, store: &Store, user: i64, program: &str, session: Option<&str>) -> Res<(Option<String>, Option<bool>)> {
         let (code, linked) = self.link(store, user, None, Some(program), session)?;
-        Ok(((linked != Some(Linked::Taken)).then_some(code), linked == Some(Linked::Yes)))
+        Ok(((linked != Some(Linked::Taken)).then_some(code), match linked {
+            Some(Linked::Yes) => Some(true),
+            Some(Linked::Taken) => Some(false),
+            Some(Linked::Unknown) | None => None,
+        }))
     }
 
     fn link(&self, store: &Store, user: i64, login: Option<i64>, program: Option<&str>, session: Option<&str>) -> Res<(String, Option<Linked>)> {
         let issued = Utc::now();
         let mut linked = None;
-        let known = program.and_then(|key| self.program(key));
         if let Some(session) = session {
-            let program = known
+            let program = program.and_then(|key| self.program(key))
                 .ok_or_else(|| invalid("Lalia does not know this program.").with("argument", "program"))?;
             linked = Some(if !program.confirm(session) {
                 Linked::Unknown
@@ -212,7 +216,7 @@ impl Sessions {
         }
         let code = secret();
         if linked != Some(Linked::Taken) {
-            self.pending.lock().expect("session links mutex").insert(user, Pending { code: code.clone(), issued, login, program: known.map(|program| program.key()) });
+            self.pending.lock().expect("session links mutex").insert(user, Pending { code: code.clone(), issued, login, program: program.map(str::to_owned) });
         }
         Ok((code, linked))
     }
@@ -317,7 +321,7 @@ impl Sessions {
                 if let Some((user, p)) = active.get(&code)
                     && at.timestamp_millis() >= p.issued.timestamp_millis()
                     && at.timestamp_millis() < (p.issued + DISCOVERY_WINDOW).timestamp_millis()
-                    && !(own_tool && p.program.is_some_and(|key| key != program.key()))
+                    && !(own_tool && p.program.as_deref().is_some_and(|key| key != program.key()))
                 {
                     matches.entry((*user, program.key())).or_default().insert(session);
                 }
@@ -327,6 +331,9 @@ impl Sessions {
             }
         }
         let mut pending = self.pending.lock().expect("session links mutex");
+        // If one command registered several accounts, the first one gets the link.
+        let mut matches = matches.into_iter().collect::<Vec<_>>();
+        matches.sort_by_key(|((user, _), _)| (pending.get(user).map(|request| request.issued), *user));
         for ((user, program), sessions) in matches {
             // A code in two logs of a program links neither.
             if sessions.len() == 1 && let Some(request) = pending.get(&user).filter(|request| active.contains_key(&request.code)) {
@@ -423,10 +430,14 @@ mod tests {
         let store = Store::open(&home.join("store.db")).unwrap();
         let sessions = Sessions::new(Some(&home));
         // No OpenCode answers here. The code alone must not lead to the wrong log.
-        for (name, result, links) in [("shell", json!({ "stdout": "", "stderr": "" }), 0), ("mirror", json!("text of a plugin"), 1)] {
+        let shell = json!({ "stdout": "", "stderr": "" });
+        for (name, program, session, result, links) in [
+            ("shell", "opencode", Some("ses_demo"), &shell, 0), ("mirror", "opencode", Some("ses_demo"), &json!("text of a plugin"), 1),
+            ("nested", programs::UNKNOWN, None, &shell, 0), ("own", "claude", None, &shell, 1),
+        ] {
             let user = store.register(name, false).unwrap().user["id"].as_i64().unwrap();
-            let (code, linked) = sessions.register(&store, user, "opencode", Some("ses_demo")).unwrap();
-            assert!(!linked);
+            let (code, linked) = sessions.register(&store, user, program, session).unwrap();
+            assert!(linked.is_none());
             let issued = sessions.pending.lock().unwrap()[&user].issued;
             let record = json!({ "type": "user", "timestamp": stamp(issued), "toolUseResult": result, "message": { "content": [
                 { "type": "tool_result", "tool_use_id": "tool", "content": json!({ "link_code": code }).to_string() }] } });

@@ -31,6 +31,13 @@ impl Program for OpenCode {
 
     fn name(&self) -> &'static str { "OpenCode" }
 
+    fn mark(&self) -> &'static str { "OPENCODE_SESSION_ID" }
+
+    fn process(&self, ancestors: &[u32]) -> Option<u32> {
+        // Another service can run too, so its process counts only if it is above this one.
+        Server::local(&self.home).map(|server| server.pid).filter(|pid| ancestors.contains(pid))
+    }
+
     fn here(&self) -> Option<Here> {
         std::env::var("OPENCODE_SESSION_ID").ok().filter(|id| opencode_id(id)).map(Here::Session)
     }

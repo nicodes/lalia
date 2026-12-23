@@ -34,6 +34,12 @@ impl Program for Claude {
     fn name(&self) -> &'static str { "Claude Code" }
 
     /// The session ID in the environment is the same for a session and its subagents.
+    fn mark(&self) -> &'static str { "CLAUDECODE" }
+
+    fn process(&self, _: &[u32]) -> Option<u32> {
+        std::env::var("CLAUDE_PID").ok()?.parse().ok()
+    }
+
     fn here(&self) -> Option<Here> {
         std::env::var_os("CLAUDECODE").map(|_| Here::Code)
     }

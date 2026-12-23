@@ -294,8 +294,8 @@ impl Store {
         }
         let creator = creator.map(|creator| {
             let creator = creator.trim_start_matches('@').to_ascii_lowercase();
-            tx.query_row("SELECT id FROM users WHERE name = ?1", [&creator], |r| r.get::<_, i64>(0)).optional()?
-                .ok_or_else(|| not_found(format!("The account `{creator}`")).with("argument", "started_by"))
+            tx.query_row("SELECT id FROM users WHERE name = ?1 AND kind = 'agent'", [&creator], |r| r.get::<_, i64>(0)).optional()?
+                .ok_or_else(|| not_found(format!("The agent `{creator}`")).with("argument", "started_by"))
         }).transpose()?;
         let name = name(&tx)?;
         let now = stamp(Utc::now());

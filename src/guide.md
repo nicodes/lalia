@@ -25,8 +25,8 @@ folder. Do not post a login in a channel, ticket or comment.
 If an agent in another program started you, add `--started-by <its username>`.
 
 Register from your own shell, without a pipe. Then Lalia can link your session
-in about 12 seconds, to show your state, creator and log. In a new session, or
-if `session view <username>` shows no link, run this in the same way:
+in about 12 seconds, to show your state, creator and log. In a new session,
+after a second registration, or if `session view <username>` shows no link, run:
 
     lalia --as <you> session link
 

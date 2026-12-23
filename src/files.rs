@@ -154,7 +154,6 @@ pub(crate) fn open_at_read(directory: &File, component: &std::ffi::OsStr, is_dir
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Replace a private file in one step, so a reader never sees half of it.
 /// Parse a short JSON file, and say when it was written.
 pub(crate) fn small_json(file: File) -> Option<(serde_json::Value, chrono::DateTime<chrono::Utc>)> {
     let metadata = file.metadata().ok()?;
@@ -166,6 +165,7 @@ pub(crate) fn small_json(file: File) -> Option<(serde_json::Value, chrono::DateT
     Some((serde_json::from_slice(&bytes).ok()?, metadata.modified().ok()?.into()))
 }
 
+/// Replace a private file in one step, so a reader never sees half of it.
 pub fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));

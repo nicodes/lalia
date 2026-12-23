@@ -604,7 +604,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("linked", "boolean~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("linked", "boolean~"), ("note", "string~"), ("link_code", "string~"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("migration_cleanup", &[("removed", "integer")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
@@ -911,7 +911,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now.",
-            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the agent gave when it registered, otherwise the linked parent account if known.",
+            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

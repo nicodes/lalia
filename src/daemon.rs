@@ -380,8 +380,11 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                     let user = created.user["id"].as_i64().ok_or_else(|| internal("Missing user ID."))?;
                     // The account exists now, so a failed link must not hide its login.
                     if let Ok((code, linked)) = sessions.register(&store, user, program, input["session"].as_str()) {
-                        if linked {
-                            result["linked"] = true.into();
+                        if let Some(linked) = linked {
+                            result["linked"] = linked.into();
+                        }
+                        if linked == Some(false) {
+                            result["note"] = "Another account has the link to this session. To move the link to this account, run `session link`.".into();
                         }
                         result["link_code"] = json!(code);
                     }

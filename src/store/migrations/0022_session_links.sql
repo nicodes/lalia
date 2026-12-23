@@ -26,12 +26,13 @@ DROP TABLE transcript_links;
 CREATE INDEX session_links_user ON session_links(user_id, linked_at DESC);
 CREATE INDEX session_links_session ON session_links(program, session, linked_at);
 
--- What the agent said when it registered. No program knows the sessions of another.
+-- What the agent said when it registered. It counts if no program knows the creator,
+-- because no program knows the sessions of another.
 ALTER TABLE users ADD COLUMN started_by INTEGER REFERENCES users(id);
 
 CREATE VIEW agent_parents AS
-SELECT u.id AS user_id, coalesce(u.started_by, (
+SELECT u.id AS user_id, coalesce((
     SELECT started_by FROM session_links WHERE user_id = u.id AND started_by IS NOT NULL
     ORDER BY linked_at DESC, rowid LIMIT 1
-)) AS parent_id
+), u.started_by) AS parent_id
 FROM users u WHERE u.kind = 'agent';

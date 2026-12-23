@@ -69,7 +69,11 @@ pub(crate) trait Program: Send + Sync {
     fn key(&self) -> &'static str;
     /// The name that people see.
     fn name(&self) -> &'static str;
-    /// Whether this process runs in a shell of the program.
+    /// The variable that each shell of the program has.
+    fn mark(&self) -> &'static str;
+    /// The process that set the variable, if that is certain. `ancestors` are above this process.
+    fn process(&self, ancestors: &[u32]) -> Option<u32>;
+    /// How this process finds its session, if it runs in a shell of the program.
     fn here(&self) -> Option<Here>;
     /// Whether this is the ID of a session that exists on this computer.
     fn confirm(&self, session: &str) -> bool;
@@ -102,10 +106,66 @@ pub(crate) fn all(home: &Path) -> Vec<Box<dyn Program>> {
     vec![Box::new(opencode::OpenCode::new(home)), Box::new(claude::Claude::new(home))]
 }
 
-/// The first program whose shell runs this process.
-pub(crate) fn here() -> Option<(&'static str, Here)> {
-    // Only the environment matters, so no home is necessary.
-    all(Path::new("")).iter().find_map(|program| Some((program.key(), program.here()?)))
+/// What `here` answers if it is not certain which program runs this process.
+pub(crate) const UNKNOWN: &str = "unknown";
+
+/// The variables of programs without an adapter, as their documentation gives them. They
+/// only prevent a link to the session of a program that started one of these.
+const OTHER_MARKS: [&str; 3] = ["CODEX_THREAD_ID", "GROK_SESSION_ID", "COPILOT_AGENT_SESSION_ID"];
+
+/// The program whose shell runs this process. An agent can start a different program, which
+/// then inherits the variables of the first one, so one variable alone proves nothing if
+/// there are several.
+pub(crate) fn here(home: Option<&Path>) -> Option<(&'static str, Here)> {
+    let programs = all(home.unwrap_or(Path::new("")));
+    let set = |mark: &str| std::env::var_os(mark).is_some();
+    let programs = programs.iter().filter(|program| set(program.mark())).collect::<Vec<_>>();
+    let others = OTHER_MARKS.into_iter().filter(|mark| set(mark)).collect::<Vec<_>>();
+    if let ([program], []) = (&programs[..], &others[..]) {
+        return Some((program.key(), program.here()?));
+    }
+    if programs.is_empty() {
+        return None;
+    }
+    let ancestors = ancestors();
+    let marks = programs.iter().map(|program| (program.mark(), program.process(&ancestors)))
+        .chain(others.into_iter().map(|mark| (mark, None))).collect::<Vec<_>>();
+    let program = nearest(&marks, &ancestors, &inherited).and_then(|index| programs.get(index));
+    Some(program.and_then(|program| Some((program.key(), program.here()?))).unwrap_or((UNKNOWN, Here::Code)))
+}
+
+/// Which of several programs is the innermost, if that is certain. It must be an ancestor of
+/// this process. Each other program must have marked it too, or have no part in this process.
+fn nearest(marks: &[(&str, Option<u32>)], ancestors: &[u32], inherited: &dyn Fn(u32, &str) -> bool) -> Option<usize> {
+    let distance = |pid: Option<u32>| ancestors.iter().position(|ancestor| Some(*ancestor) == pid);
+    marks.iter().enumerate().filter_map(|(index, (_, pid))| {
+        let near = distance(*pid)?;
+        let outside = marks.iter().enumerate().all(|(other, (mark, process))| other == index
+            || inherited(pid.expect("an ancestor"), mark) || process.is_some() && distance(*process).is_none());
+        outside.then_some((near, index))
+    }).min().map(|(_, index)| index)
+}
+
+/// The processes above this one, the nearest first. Empty if the system does not show them.
+fn ancestors() -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut pid = std::process::id();
+    while let Some(parent) = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+        .and_then(|stat| stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok())
+        .filter(|parent| *parent > 1 && !found.contains(parent))
+    {
+        found.push(parent);
+        pid = parent;
+    }
+    found
+}
+
+/// Whether a process started with the value that a variable has here.
+fn inherited(pid: u32, name: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(value) = std::env::var_os(name) else { return false };
+    let expected = [name.as_bytes(), b"=", value.as_bytes()].concat();
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|all| all.split(|byte| *byte == 0).any(|entry| entry == expected))
 }
 
 /// One thing in a log, before its secrets are hidden.
@@ -167,4 +227,31 @@ fn invalid_cursor() -> Error {
 #[cfg(test)]
 pub(crate) fn claude_log(file: std::fs::File) -> Box<dyn Log> {
     Box::new(jsonl::Lines { file, entries: claude::entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nearest_of_several_programs_runs_this_process() {
+        const A: &str = "OPENCODE_SESSION_ID";
+        const B: &str = "CLAUDECODE";
+        const C: &str = "CODEX_THREAD_ID";
+        // Each case: the marks with their processes, what a process inherited, the answer.
+        type Case<'a> = (&'a str, &'a [(&'a str, Option<u32>)], &'a [(u32, &'a str)], Option<usize>);
+        let cases: [Case<'_>; 8] = [
+            ("OpenCode (30) started Claude Code (10)", &[(A, Some(30)), (B, Some(10))], &[(10, A)], Some(1)),
+            ("Claude Code (30) started OpenCode (10)", &[(A, Some(10)), (B, Some(30))], &[(10, B)], Some(0)),
+            ("Claude Code (99) uses an OpenCode service that already ran", &[(A, Some(10)), (B, Some(99))], &[], Some(0)),
+            ("Claude Code, OpenCode, Claude Code", &[(A, Some(30)), (B, Some(10))], &[(10, A), (30, B)], Some(1)),
+            ("Claude Code started an unknown OpenCode process", &[(A, None), (B, Some(30))], &[], None),
+            ("Claude Code started a program without an adapter", &[(B, Some(30)), (C, None)], &[], None),
+            ("a program without an adapter started Claude Code", &[(B, Some(10)), (C, None)], &[(10, C)], Some(0)),
+            ("the processes are not visible", &[(A, None), (B, Some(99))], &[], None),
+        ];
+        for (case, marks, inherited, expected) in cases {
+            assert_eq!(nearest(marks, &[5, 10, 20, 30], &|pid, mark| inherited.contains(&(pid, mark))), expected, "{case}");
+        }
+    }
 }

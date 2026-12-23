@@ -139,7 +139,7 @@ fn settle_agents(accounts: &[Account], agents: HashMap<i64, (&str, Vec<String>)>
 
 fn linked_accounts(db: &Connection) -> Res<Vec<Account>> {
     let mut query = db.prepare(&format!(
-        "SELECT {}, l.user_id, coalesce(u.started_by, l.started_by) IS NOT NULL, coalesce(u.model, 'unknown') != 'unknown', u.name
+        "SELECT {}, l.user_id, l.started_by IS NOT NULL, coalesce(u.model, 'unknown') != 'unknown', u.name
          FROM session_links l JOIN users u ON u.id = l.user_id
          WHERE l.linked_at = (SELECT max(linked_at) FROM session_links WHERE user_id = l.user_id)
          ORDER BY l.user_id, l.rowid", super::LINK))?;

@@ -29,7 +29,7 @@ impl World {
 
     fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID", "CLAUDECODE"] {
+        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1696,6 +1696,29 @@ fn registration_names_the_creator_and_links_its_own_log() {
     let missing = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "nobody"]);
     assert_eq!((missing.code, &missing.err["error"]["argument"]), (5, &json!("started_by")));
     assert_eq!(run(&["auth", "register", "person", "--human", "--started-by", "main-1"]).code, 2);
+    run(&["auth", "register", "person", "--human"]);
+    assert_eq!(run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "person"]).code, 5, "only an agent creates agents");
+    // The code also goes to standard error, without the login, for an agent that saves the output in a file.
+    assert_eq!(main.err, json!({ "link_code": main.out["link_code"] }));
+
+    // A shell can have the variables of several programs. Only the processes show which one runs it.
+    let nested = |script: &str| {
+        let linked = w.command(&["--as", "helper-1", "session", "link"]);
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script, linked.get_program().to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (name, value) in linked.get_envs() {
+            match value { Some(value) => shell.env(name, value), None => shell.env_remove(name) };
+        }
+        finish(shell.env("HOME", &home).spawn().unwrap()).out
+    };
+    let uncertain = "CLAUDECODE=1 CLAUDE_PID=$$ CODEX_THREAD_ID=demo \"$0\" session link; exit $?";
+    assert!(nested(uncertain)["note"].as_str().unwrap().contains("nothing is linked yet"));
+    if cfg!(target_os = "linux") {
+        // The inner shell stands for a program that inherited the variable.
+        let inner = "export CODEX_THREAD_ID=demo; sh -c 'CLAUDECODE=1 CLAUDE_PID=$$ \"$0\" session link; exit $?' \"$0\"; exit $?";
+        let link = nested(inner);
+        assert!(link["link_code"].is_string() && link["note"].is_null(), "{link}");
+    }
 
     let line = json!({ "type": "user", "timestamp": lalia::store::stamp(chrono::Utc::now()),
         "message": { "content": [{ "type": "tool_result", "tool_use_id": "shell", "content": main.out.to_string() }] } });
