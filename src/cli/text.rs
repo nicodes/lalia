@@ -42,6 +42,10 @@ pub(super) fn render(kind: &str, answer: &Value) -> String {
     if kind != "wait_batch" && inbox["unread"].as_i64().is_some_and(|unread| unread > 0) {
         let _ = writeln!(out, "inbox of {}: {} unread{}", word(&inbox["user"]), inbox["unread"],
             if inbox["listening"] == true { "" } else { ", and you are not listening" });
+        for newest in list(&inbox["newest"]) {
+            let place = if newest["channel"].is_string() { format!("#{}", word(&newest["channel"])) } else { format!("ticket {}", newest["ticket_id"]) };
+            let _ = writeln!(out, "unread {} · {} · {place}: {}", newest["id"], word(&newest["from"]), quoted(newest["text"].as_str().unwrap_or_default()));
+        }
     }
     out.truncate(out.trim_end().len());
     out

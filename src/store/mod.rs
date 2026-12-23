@@ -416,7 +416,7 @@ impl Store {
         if !uploads.is_empty() && (!command.accepts_files() || command.param("note").is_some() && request.args.opt("note").is_none()) {
             return Err(invalid("Attach files only when posting a message, ticket, or comment. A command with `--note` needs a note to attach files."));
         }
-        if command.write_preview().is_some() {
+        if command.short_answer().is_some() {
             request.args.0.remove("full");
         }
         let mut db = self.db();
@@ -488,18 +488,33 @@ impl Store {
         self.authenticate_as(token, true)
     }
 
-    fn notice(&self, db: &Connection, me: &Actor) -> Res<Value> {
+    /// Nothing if everything is read. Otherwise also the newest items that somebody sent to this
+    /// agent itself, unless the command shows the inbox anyway.
+    ///
+    /// Only a command that reads gets their text. Lalia compares the output of other commands with
+    /// the feedback of the author, so the text of another agent in it could be a guess.
+    fn notice(&self, db: &Connection, me: &Actor, command: &str, reads: bool) -> Res<Value> {
         if me.human {
             return Ok(Value::Null);
         }
         let unread: i64 = db.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [me.id], |r| r.get(0))?;
-        Ok(json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) }))
+        if unread == 0 {
+            return Ok(Value::Null);
+        }
+        let mut notice = json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) });
+        if !matches!(command, "inbox next" | "inbox list" | "inbox search" | "inbox view") {
+            let newest = inbox::newest(db, me.id, reads)?;
+            if !newest.is_empty() {
+                notice["newest"] = newest.into();
+            }
+        }
+        Ok(notice)
     }
 
     /// Add the reminder to an answer that was made outside the store.
     pub(crate) fn remind(&self, token: Option<&str>, answer: Value) -> Res<Value> {
         let me = self.authenticate(token)?;
-        let notice = self.notice(&self.db(), &me)?;
+        let notice = self.notice(&self.db(), &me, "", false)?;
         Ok(with_notice(answer, notice))
     }
 
@@ -789,7 +804,7 @@ impl Ctx<'_> {
 
     /// The reminder added to every authenticated result.
     fn notice(&self) -> Res<Value> {
-        self.store.notice(self.tx, &self.me)
+        self.store.notice(self.tx, &self.me, self.command, registry::find(&self.command.replace(' ', ".")).is_some_and(|command| command.effect == Effect::Read))
     }
 
     /// Run a mutation at most once per key, replaying the first result to later retries.

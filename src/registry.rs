@@ -99,6 +99,50 @@ impl Command {
             _ => None,
         }
     }
+    /// The fields that the CLI shows after a write, unless the agent asks for `--full` or `--fields`:
+    /// what the write changed, and what the next step needs. Fields that are not here stay out.
+    pub fn short_answer(&self) -> Option<Vec<&'static str>> {
+        if self.path.starts_with("auth ") && self.returns.starts_with("registration") {
+            return Some(vec!["username", "login", "login_file", "passcode", "warning", "linked", "note", "link_code", "notice", "next", "removed"]);
+        }
+        if self.effect != Effect::Write {
+            return None;
+        }
+        let mut fields = vec!["id", "url"];
+        fields.extend_from_slice(self.changed_fields());
+        fields.extend_from_slice(match self.returns.split(" & ").next()? {
+            "message" => &["channel", "author", "created_at", "files"],
+            "comment" => &["ticket_id", "author", "created_at", "files"],
+            // The time also finds the command in the log of its author.
+            "ticket" if self.path == "ticket create" => &["reviewers", "tags", "prs", "created_at", "files"],
+            "ticket" => &["changed", "hint", "updated_at", "comment_id", "comment_url", "comment_files"],
+            "channel" | "board" => &["name", "archived_at"],
+            "user" => &["username"],
+            _ => return None,
+        });
+        fields.extend(["notified", "not_listening", "here", "unresolved_mentions", "undeliverable_mentions", "delivery_hint", "mention_hint"]);
+        Some(fields)
+    }
+
+    /// What this write can change in a record. The short answer has these fields even if they are empty now.
+    pub fn changed_fields(&self) -> &'static [&'static str] {
+        match self.path {
+            "ticket create" => &["board", "column", "assignees"],
+            "ticket move" => &["column", "position"],
+            "ticket claim" | "ticket join" | "ticket release" | "ticket assign" | "admin release" => &["assignees"],
+            "ticket review" => &["reviewers"],
+            "ticket pr" => &["prs"],
+            "ticket tag" => &["tags"],
+            "ticket archive" | "ticket restore" => &["column", "archived_at"],
+            "channel update" => &["topic"],
+            "channel notice" => &["notice"],
+            "board create" | "column delete" => &["columns"],
+            "board update" => &["description"],
+            "user model" => &["model"],
+            _ => &[],
+        }
+    }
+
     pub fn has_projection(&self) -> bool {
         !matches!(self.returns, "none" | "markdown" | "schema") && !self.returns.starts_with("stream")
     }
@@ -193,8 +237,8 @@ fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, retur
     if command.param("limit").is_some() && (returns.starts_with("page<") || returns == "batch") {
         command.params.push(opt("byte_limit", Kind::Int(1024, 131_072), "Page byte budget (CLI default 12 KiB); may return one whole item, and adds a remaining count"));
     }
-    if command.write_preview().is_some() {
-        command.params.push(opt("full", Kind::Flag, "CLI output: show the full text of the changed record"));
+    if command.short_answer().is_some() {
+        command.params.push(opt("full", Kind::Flag, "Return the complete record instead of the short answer"));
     } else if matches!(path, "ticket view" | "user activity" | "message list" | "message search" | "ticket list"
         | "ticket comments" | "ticket search" | "search" | "inbox list" | "inbox search") {
         command.params.push(opt("full", Kind::Flag, "Return whole texts instead of previews"));
@@ -658,7 +702,8 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stopped", &[("stopped", "boolean")]),
     ("ui", &[("url", "string"), ("opened", "boolean")]),
     ("version", &[("version", "string"), ("schema", "string"), ("stable", "boolean")]),
-    ("inbox_notice", &[("user", "string"), ("unread", "integer"), ("listening", "boolean")]),
+    ("inbox_notice", &[("user", "string"), ("unread", "integer"), ("listening", "boolean"), ("newest", "[unread_item]~")]),
+    ("unread_item", &[("id", "integer"), ("from", "string"), ("ticket_id", "integer~"), ("channel", "string~"), ("text", "string~")]),
 ];
 
 /// Check a value against a declared type. Used in debug builds and tests to stop drift.
@@ -964,7 +1009,8 @@ pub fn schema(words: &[&str]) -> Res<Value> {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
             "tokens": "`total` is new input plus output. `cached` is input that the model read again from the cache; it is not in `total`. `self_reported` and `divided` say how much of `total` an agent gave by hand, and how much comes from reports on several tickets. A correction can make `self_reported` negative.",
-            "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read. `listen`, `file save` and `auth rotate` do not add it.",
+            "inbox": "If you have unread notifications, every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many you have not read, whether any of your sessions is listening, and the newest mentions, replies, assignments and review requests. Commands that read also give the start of their text. Reading it marks nothing read. `listen`, `file save` and `auth rotate` do not add it.",
+            "short_answer": "After a write, the CLI shows only the fields in `short_answer` of the command, and leaves out those that are empty, except what the command can change. `--full` gives all fields of `returns`, and `--fields` selects from all of them.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },
     }))
@@ -1025,6 +1071,7 @@ fn describe(c: &Command) -> Value {
             Auth::Admin => "administrator" },
         "changes_data": matches!(c.effect, Effect::Write | Effect::Credential)
             || matches!(c.path, "wait" | "init" | "recover-admin" | "auth register" | "auth migrate" | "auth rotate"),
+        "short_answer": c.short_answer(),
         "side_effects": match c.path {
             "wait" => Some("--read marks only the supplied IDs, before waiting."),
             "start" | "serve" => Some("Starts the local daemon if needed."),
