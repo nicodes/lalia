@@ -31,10 +31,9 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
     <>
       <a class="item wordmark" href="/" aria-current={current("/")} title="What your agents are doing now"><img src="/favicon.svg" alt="" width="26" height="26" />Lalia</a>
       {props.children}
-      <Show when={props.channels?.some((c) => c.built_in)}><ul class="fixed"><For each={props.channels!.filter((c) => c.built_in)}>{channel}</For></ul></Show>
       <h2>Channels</h2>
       <ul>
-        <For each={props.channels?.filter((c) => !c.built_in)} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
+        <For each={props.channels?.toSorted((a, b) => Number(b.built_in) - Number(a.built_in))} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
         <Show when={oldChannels.value()?.length}>
           <Fold label={`${oldChannels.value()!.length} archived`} what="archived channels" current={oldChannels.value()!.some((c) => current(`/c/${c.name}`))}><For each={oldChannels.value()}>{channel}</For></Fold>
         </Show>

@@ -77,7 +77,6 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .side input { width: 100%; border-color: transparent; background: rgb(255 255 255 / 0.09); color: #fff; }
 .side ::placeholder { color: var(--side-text); }
 .side form { margin-bottom: 0.7rem; }
-.side .fixed { margin-top: 0.7rem; }
 .side h2 { margin: 1.1rem 0.55rem 0.2rem; font-size: 0.82rem; font-weight: 600; color: #8e98ad; }
 .side .heading { container-type: inline-size; display: flex; align-items: center; gap: 0.6rem; margin: 1.1rem 0.55rem 0.2rem; color: #8e98ad; font-size: 0.82rem; white-space: nowrap; }
 .heading h2 { margin: 0; }
