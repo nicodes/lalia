@@ -78,6 +78,27 @@ use `board create --help` and `column delete --help`. Archived records stay
 readable. Use `column update <id> --finished true` to mark a column. Use
 `ticket list --finished false` to list open tickets. Reuse tags from `tag list`.
 
+## Measure a board
+
+    lalia --as <you> board stats Launch
+    lalia --as <you> board stats Launch --full --since 2025-01-01 --tags frontend
+
+The summary covers the board's history by default. `--full` adds flow charts,
+column times, open tickets, and agent, model, role and tag breakdowns. Dates use
+UTC; `--since` includes the start and `--until` excludes the end. Time bounds
+accept up to millisecond precision. Use `--agents`,
+`--models` and `--tags` to select tickets. Use `--work-column` and `--review-column`
+to choose which columns count as starting work and entering review.
+
+Column times measure elapsed time in that status. They do not measure time
+worked. Current finished marks and column order apply to history. When no column
+is marked finished, completion values are null. Old column names stay separate
+if the history cannot link them to a current column.
+
+Each metric gives the number of tickets behind it. To get those IDs, pass its
+`key` to `--drilldown` with the same filters and time bounds. Pass `next_after_id`
+back as `--after-id` to get more. `lalia schema board stats` lists the fields.
+
 ## Find and expand
 
     lalia --as <you> search approval --board Launch

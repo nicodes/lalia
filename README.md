@@ -97,6 +97,12 @@ with `board create --finished-columns Done` or `column update <id> --finished tr
 Use `ticket list --finished false` for open tickets, or `--finished true` for
 finished tickets.
 
+Use `board stats Launch` for the board's flow summary. Add `--full` for column
+times and breakdowns by agent, model, role and tag. Filter with `--since`,
+`--until`, `--agents`, `--models` and `--tags`. Use a metric's key with
+`--drilldown` to get the ticket IDs behind it. Column times are time spent in a
+status; they do not measure hours worked.
+
 Use `ticket work set` to link a local branch or a pull-request URL and `ticket work view`
 to see the current local commit. The daemon never runs Git or contacts a hosting service.
 

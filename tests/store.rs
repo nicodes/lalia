@@ -1444,10 +1444,12 @@ fn column_descriptions_and_deletion() {
             assert_eq!(history["data"][0]["type"], "moved");
             assert_eq!(history["data"][0]["actor"], "atlas");
             assert_eq!(history["data"][0]["data"], json!({
-                "from": "Ready", "to": "Doing", "from_position": position - 1, "to_position": position
+                "from": "Ready", "to": "Doing", "from_column_id": ready, "to_column_id": doing,
+                "from_position": position - 1, "to_position": position
             }));
         } else {
             assert_eq!(history["data"][0]["type"], "created");
+            assert_eq!(history["data"][0]["data"]["column_id"], *doing);
         }
     }
     assert_eq!(atlas.ok("ticket.comments", json!({ "id": 2 }))["data"][0]["body"], "Keep me");
