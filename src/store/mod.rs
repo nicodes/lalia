@@ -101,6 +101,7 @@ struct Live {
     user: i64,
     /// Held long polls and event streams.
     connections: usize,
+    listeners: usize,
     web: bool,
     command: Option<Instant>,
 }
@@ -412,13 +413,15 @@ impl Store {
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
+        entry.listeners += usize::from(!web);
         self.announce(&mut live);
     }
 
-    pub fn disconnect(&self, me: &Actor) {
+    pub fn disconnect(&self, me: &Actor, web: bool) {
         let mut live = self.live();
         if let Some(entry) = live.sessions.get_mut(&me.session) {
             entry.connections = entry.connections.saturating_sub(1);
+            entry.listeners = entry.listeners.saturating_sub(usize::from(!web));
         }
         self.announce(&mut live);
     }

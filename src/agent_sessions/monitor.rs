@@ -185,6 +185,19 @@ fn resolve_parent(db: &Connection, user: i64, link: &str, start: &str, parent: P
     let candidates = select.query_map(parameters.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     let Some(parent) = choose_parent(candidates.into_iter(), start) else { return Ok(false) };
+    let cycle = db.query_row(
+        "WITH RECURSIVE edges(user_id, parent_id) AS (
+             SELECT user_id, started_by FROM transcript_links WHERE started_by IS NOT NULL
+             UNION ALL SELECT user_id, started_by FROM opencode_links WHERE started_by IS NOT NULL
+         ), ancestors(id) AS (
+             SELECT ?1 UNION SELECT edges.parent_id FROM edges JOIN ancestors ON edges.user_id = ancestors.id
+         )
+         SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = ?2)",
+        params![parent, user], |r| r.get::<_, bool>(0),
+    )?;
+    if cycle {
+        return Ok(false);
+    }
     // Relinking or unlinking while a scan runs cannot add a parent to another link.
     Ok(db.execute(&format!("UPDATE {table} SET started_by = ?1 WHERE link_id = ?2 AND started_by IS NULL"), params![parent, link])? != 0)
 }
@@ -361,6 +374,14 @@ mod tests {
         assert_eq!(w.view(&parent, "child")["started_by"], "atlas", "choose the account linked when the child started");
         assert_eq!(w.view(&parent, "nested")["started_by"], "child", "a parent can link after its child");
         assert_eq!(w.view(&parent, "nested")["state"], "working");
+        for (name, would_be_parent) in [("agent-direct-cycle", "child"), ("agent-indirect-cycle", "nested")] {
+            w.append(Some(name), tool(now, "bash", "Bash", json!({})));
+            fs::write(w.path(Some(name)).with_extension("meta.json"),
+                json!({ "spawnDepth": 2, "parentAgentId": would_be_parent }).to_string()).unwrap();
+            w.link(&parent, Some(name), now + Duration::seconds(1));
+            w.refresh();
+            assert!(w.view(&later, "atlas")["started_by"].is_null(), "a saved parent cannot introduce a cycle");
+        }
         w.append(Some("agent-nested"), result(at, "bash", json!({})));
         w.append(Some("agent-nested"), json!({ "type": "assistant", "timestamp": stamp(at), "message": {
             "content": [{ "type": "text", "text": "Done" }], "stop_reason": "end_turn" } }));
@@ -372,6 +393,39 @@ mod tests {
         assert_eq!(w.view(&parent, "child")["state"], "offline", "the parent of a long-running tool is gone");
         let children = w.store.call("user.list", Some(&parent.token), json!({ "started_by": "@child", "state": "offline" })).unwrap();
         assert_eq!(children["data"][0]["username"], "nested", "lineage survives removal of the log");
+        w.link(&child, None, now + Duration::seconds(2));
+        w.refresh();
+        assert_eq!(w.view(&parent, "child")["started_by"], "atlas", "a new link without a parent keeps the known parent");
+    }
+
+    #[test]
+    fn a_closed_child_is_connected_only_while_its_listener_runs() {
+        let mut w = World::new();
+        let child = w.store.register("child", false).unwrap();
+        let observer = w.store.register("observer", false).unwrap();
+        let actor = w.store.authenticate(Some(&child.token)).unwrap();
+        let at = w.now;
+        w.owner("busy", true);
+        w.append(Some("agent-child"), tool(at, "shell", "Bash", json!({ "command": "background-job" })));
+        w.append(Some("agent-child"), result(at, "shell", json!({ "backgroundTaskId": "job" })));
+        w.append(Some("agent-child"), json!({ "type": "assistant", "timestamp": stamp(at),
+            "message": { "content": [], "stop_reason": "end_turn" } }));
+        w.link(&child, Some("agent-child"), at);
+        w.refresh();
+        assert_eq!(w.view(&observer, "child")["state"], "offline");
+        w.store.connect(&actor, true);
+        assert_eq!(w.view(&observer, "child")["state"], "offline", "a web page is not a notification listener");
+        w.store.connect(&actor, false);
+        let waiting = w.view(&observer, "child");
+        assert_eq!((waiting["state"].as_str(), waiting["waiting_for"].as_str()), (Some("waiting"), Some("1 background command")));
+        w.append(Some("agent-child"), json!({ "type": "queue-operation", "timestamp": stamp(at), "stoppedTaskId": "job" }));
+        fs::write(w.path(Some("agent-child")).with_extension("meta.json"), r#"{"spawnDepth":1,"finished":true}"#).unwrap();
+        w.refresh();
+        let idle = w.view(&observer, "child");
+        assert_eq!(idle["state"], "idle", "finished metadata alone does not disconnect a child that listens");
+        w.store.disconnect(&actor, false);
+        assert_eq!(w.view(&observer, "child")["state"], "offline");
+        w.store.disconnect(&actor, true);
     }
 
     #[test]

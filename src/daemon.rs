@@ -269,24 +269,24 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
 }
 
 /// Counts an open connection as listening until shortly after it closes.
-struct Listening(App, Actor, Duration);
+struct Listening(App, Actor, Duration, bool);
 
 impl Listening {
     fn start(app: &App, me: Actor, web: bool) -> Self {
         app.store.connect(&me, web);
-        Self(app.clone(), me, GRACE)
+        Self(app.clone(), me, GRACE, web)
     }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let (app, me, grace) = (self.0.clone(), self.1.clone(), self.2);
+        let (app, me, grace, web) = (self.0.clone(), self.1.clone(), self.2, self.3);
         if grace.is_zero() {
-            return app.store.disconnect(&me);
+            return app.store.disconnect(&me, web);
         }
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            app.store.disconnect(&me);
+            app.store.disconnect(&me, web);
             let _ = tokio::task::spawn_blocking(move || app.store.save_last_seen(&me)).await;
         });
     }

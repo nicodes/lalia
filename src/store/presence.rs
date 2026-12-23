@@ -40,6 +40,7 @@ pub(super) struct Reading {
 
 pub(crate) struct Observation {
     reading: Reading,
+    while_listening: Option<Reading>,
     /// Idle OpenCode sessions can outlive the client that was using them.
     pub inactive_after: Option<DateTime<Utc>>,
 }
@@ -48,6 +49,7 @@ impl Observation {
     pub fn new(state: State, at: DateTime<Utc>) -> Self {
         Self {
             reading: Reading { state, since: at, waiting_for: None, is_guess: false },
+            while_listening: None,
             inactive_after: None,
         }
     }
@@ -70,7 +72,17 @@ impl Observation {
         observation
     }
 
+    pub fn closed_child(at: DateTime<Utc>, commands: usize, agents: usize) -> Self {
+        Self {
+            while_listening: Some(Self::resting(at, commands, agents).reading),
+            ..Self::new(State::Offline, at)
+        }
+    }
+
     fn resolve(&self, now: DateTime<Utc>, listening: bool) -> Reading {
+        if listening && let Some(reading) = &self.while_listening {
+            return reading.clone();
+        }
         if !listening && let Some(deadline) = self.inactive_after && now >= deadline {
             return Self::new(State::Offline, deadline).guess().reading;
         }
@@ -101,8 +113,9 @@ impl Store {
         let now = Utc::now();
         let mut signals = HashMap::new();
         for session in live.sessions.values() {
-            let (listening, command): &mut (bool, Option<_>) = signals.entry(session.user).or_default();
-            *listening |= session.connections > 0;
+            let (connected, listening, command): &mut (bool, bool, Option<_>) = signals.entry(session.user).or_default();
+            *connected |= session.connections > 0;
+            *listening |= session.listeners > 0;
             if !session.web {
                 *command = (*command).max(session.command);
             }
@@ -112,7 +125,7 @@ impl Store {
             if readings.contains_key(&user) {
                 continue;
             }
-            let (listening, command) = signals.get(&user).copied().unwrap_or_default();
+            let (connected, listening, command) = signals.get(&user).copied().unwrap_or_default();
             let mut reading = if let Some(observation) = live.harness.get(&user) {
                 observation.resolve(now, listening)
             } else {
@@ -120,7 +133,7 @@ impl Store {
                 let window = TimeDelta::from_std(self.online_for).expect("online window");
                 let (state, since) = match recently {
                     Some(age) if age < window => (State::Working, now - age),
-                    _ if listening => (State::Idle, recently.map_or(now, |age| now - age + window)),
+                    _ if connected => (State::Idle, recently.map_or(now, |age| now - age + window)),
                     Some(age) => (State::Offline, now - age + window),
                     None => (State::Offline, now),
                 };
@@ -164,7 +177,7 @@ mod tests {
         let idle = store.reading(actor.id).unwrap();
         assert_eq!(idle.state, State::Idle);
         assert!(!idle.is_guess);
-        store.disconnect(&actor);
+        store.disconnect(&actor, false);
         assert_eq!(store.reading(actor.id).unwrap().state, State::Offline);
         drop(store);
         fs::remove_dir_all(dir).unwrap();

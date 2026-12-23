@@ -124,11 +124,11 @@ impl Log {
             return Observation::new(State::Offline, now);
         }
         if child && let Some((meta, at)) = meta && meta["finished"] == true && self.at.is_none_or(|last| last <= *at) {
-            return Observation::new(State::Offline, *at);
+            return Observation::closed_child(*at, self.commands.len(), self.agent_count);
         }
         match self.turn.filter(|(_, at)| child || owner.born.is_none_or(|born| *at >= born)) {
             Some((true, at)) => Observation::new(State::Working, at),
-            Some((false, at)) if child && self.commands.is_empty() && self.agent_count == 0 => Observation::new(State::Offline, at),
+            Some((false, at)) if child => Observation::closed_child(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             Some((false, at)) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             None if child => Observation::new(State::Offline, now).guess(),
             None => owner.fallback(now),
@@ -295,16 +295,18 @@ pub(super) fn lalia_listener(command: &str) -> bool {
     static LISTENER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r#"^[[:blank:]]*(?:exec[[:blank:]]+)?(?:[A-Za-z_][A-Za-z_0-9]*=[^[:space:];&|]+[[:blank:]]+)*(?:[^[:space:];&|]+/)?lalia(?:[[:blank:]]+--as(?:=|[[:blank:]]+)[^[:space:];&|]+)?[[:blank:]]+(?:wait|listen)(?:[[:blank:]]|$)"#,
     ).expect("listener pattern"));
-    let Some(prefix) = LISTENER.find(command.trim()) else { return false };
-    let mut bytes = command.trim()[prefix.end()..].bytes().peekable();
+    let command = command.trim();
+    let mut bytes = command.bytes().enumerate().peekable();
     let mut quote = None;
     let mut substitutions = Vec::new();
-    while let Some(byte) = bytes.next() {
+    let mut start = 0;
+    let mut last = "";
+    while let Some((index, byte)) = bytes.next() {
         match (quote, byte) {
             (Some(b'\''), b'\'') => quote = None,
             (Some(b'\''), _) => {}
             (_, b'\\') => { bytes.next(); }
-            (_, b'$') if bytes.peek() == Some(&b'(') => {
+            (_, b'$') if bytes.peek().is_some_and(|(_, next)| *next == b'(') => {
                 bytes.next();
                 substitutions.push(quote.take());
             }
@@ -312,11 +314,23 @@ pub(super) fn lalia_listener(command: &str) -> bool {
             (None, b'\'' | b'"' | b'`') => quote = Some(byte),
             (None, b'(') if !substitutions.is_empty() => substitutions.push(None),
             (None, b')') if !substitutions.is_empty() => quote = substitutions.pop().flatten(),
-            (None, b';' | b'&' | b'|' | b'\n') if substitutions.is_empty() => return false,
+            (None, b'&') if command.as_bytes().get(index.wrapping_sub(1)).is_some_and(|b| matches!(b, b'<' | b'>'))
+                || bytes.peek().is_some_and(|(_, next)| *next == b'>') => {}
+            (None, b';' | b'&' | b'|' | b'\n') if substitutions.is_empty() => {
+                let part = command[start..index].trim();
+                if !part.is_empty() {
+                    last = part;
+                }
+                start = index + 1;
+            }
             _ => {}
         }
     }
-    quote.is_none() && substitutions.is_empty()
+    let part = command[start..].trim();
+    if !part.is_empty() {
+        last = part;
+    }
+    quote.is_none() && substitutions.is_empty() && LISTENER.is_match(last)
 }
 
 pub(super) fn parent(meta: &Value) -> Option<Option<String>> {
@@ -324,5 +338,19 @@ pub(super) fn parent(meta: &Value) -> Option<Option<String>> {
         Some(id) if transcripts::known_id(id) => Some(Some(if id.starts_with("agent-") { id.to_owned() } else { format!("agent-{id}") })),
         None if meta["spawnDepth"] == 1 => Some(None),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lalia_listener;
+
+    #[test]
+    fn counts_only_the_last_simple_command_when_excluding_a_listener() {
+        assert!(lalia_listener(r#"lalia --as atlas ticket comment 42 'ready; still here'; lalia --as atlas wait --read "$(ids; more)" 2>&1"#));
+        assert!(lalia_listener("prepare &&\n lalia --as atlas listen;"));
+        assert!(!lalia_listener("lalia wait; do-work"));
+        assert!(!lalia_listener(r#"printf "ready; lalia wait""#));
+        assert!(!lalia_listener(r#"lalia wait ';' && printf '%s' 'done'"#));
     }
 }

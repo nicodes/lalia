@@ -14,10 +14,12 @@ CREATE INDEX opencode_links_session ON opencode_links(session, linked_at);
 CREATE VIEW agent_parents AS
 SELECT u.id AS user_id, (
     SELECT started_by FROM (
-        SELECT started_by, linked_at, rowid AS sequence FROM transcript_links WHERE user_id = u.id
+        SELECT started_by, linked_at, rowid AS sequence, 0 AS native
+        FROM transcript_links WHERE user_id = u.id AND started_by IS NOT NULL
         UNION ALL
-        SELECT started_by, linked_at, rowid AS sequence FROM opencode_links WHERE user_id = u.id
-    ) ORDER BY linked_at DESC, started_by IS NOT NULL DESC, sequence DESC LIMIT 1
+        SELECT started_by, linked_at, rowid AS sequence, 1 AS native
+        FROM opencode_links WHERE user_id = u.id AND started_by IS NOT NULL
+    ) ORDER BY linked_at DESC, native DESC, sequence DESC LIMIT 1
 ) AS parent_id
 FROM users u WHERE u.kind = 'agent';
 
