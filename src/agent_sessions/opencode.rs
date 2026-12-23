@@ -64,8 +64,9 @@ impl Server {
     }
 
     fn get(&self, path: &str) -> Option<Value> {
-        // A crashed service leaves its descriptor behind, and another program can take
-        // the port. Never send the password there.
+        // A crashed service leaves its descriptor behind, and another program can take the
+        // port. This keeps the password from it, except in the moment between check and
+        // connection. A program of the same user can read the descriptor itself anyway.
         if !listens(self.pid, self.port) {
             return None;
         }

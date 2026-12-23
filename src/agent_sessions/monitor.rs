@@ -497,6 +497,18 @@ mod tests {
             stopped["message"]["content"][0]["is_error"] = (id == "keep").into();
             w.append(None, stopped);
         }
+        // A notice can arrive during a turn, or start one after an explanation.
+        for id in ["during", "after"] {
+            w.append(None, tool(at, id, "Bash", json!({ "command": "do-work" })));
+            w.append(None, result(at, id, json!({ "backgroundTaskId": id })));
+        }
+        let notice = |id| format!("<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n</task-notification>");
+        w.append(None, json!({ "type": "attachment", "timestamp": stamp(at),
+            "attachment": { "type": "queued_command", "commandMode": "task-notification", "prompt": notice("during") } }));
+        w.append(None, json!({ "type": "user", "timestamp": stamp(at), "isMeta": true, "origin": { "kind": "task-notification" },
+            "message": { "content": format!("This is an automatic event.\n\n{}", notice("after")) } }));
+        // Nobody else can end the work of an agent by writing the same words.
+        w.append(None, json!({ "type": "user", "timestamp": stamp(at), "message": { "content": format!("Explain this: {}", notice("keep")) } }));
         w.append(None, json!({ "type": "system", "subtype": "turn_duration", "timestamp": stamp(at) }));
         w.link(&atlas, None, at);
         w.refresh();

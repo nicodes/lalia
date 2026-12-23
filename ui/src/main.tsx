@@ -32,7 +32,7 @@ function Shell(props: RouteSectionProps) {
   // Channels with something new since they were last open here.
   const [fresh, setFresh] = createSignal(new Set<number>());
   const open = () => channels.value()?.find((c) => location.pathname === `/c/${c.name}`)?.id;
-  onChange((c) => c.type === "message" && c.channel_id !== open() && setFresh((s) => new Set(s).add(c.channel_id!)));
+  onChange((c) => c.type === "message" && !c.reaction && c.channel_id !== open() && setFresh((s) => new Set(s).add(c.channel_id!)));
   createEffect(() => {
     const id = open();
     if (id) setFresh((s) => new Set([...s].filter((x) => x !== id)));

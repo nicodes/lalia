@@ -13,6 +13,7 @@ mod inbox;
 mod messages;
 mod subscriptions;
 pub(crate) mod presence;
+mod reactions;
 mod search;
 mod tags;
 mod ticket_people;
@@ -213,6 +214,7 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.work.set" => boards::set_work,
         "ticket.work.clear" => boards::clear_work,
         "ticket.pr" => boards::change_prs,
+        "message.react" | "ticket.react" | "comment.react" => reactions::react,
         "ticket.tag" => boards::tag,
         "ticket.archive" => boards::archive_ticket,
         "ticket.restore" => boards::restore_ticket,
@@ -310,6 +312,9 @@ impl Store {
         if version < 19 {
             tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
             ticket_prs::normalize(&tx)?;
+        }
+        if version < 20 {
+            tx.execute_batch(include_str!("migrations/0020_reactions.sql"))?;
         }
         if version < 21 {
             tx.execute_batch(include_str!("migrations/0021_feedback.sql"))?;

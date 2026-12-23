@@ -1,159 +1,107 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { ApiError, call, type Channel, type Message, type Page, type User } from "./api";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
-import { live, onChange } from "./live";
-import { ArchivedNote, attempt, Avatar, CopyLink, Dot, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, stateOf, STATES, Time, useSession } from "./shared";
-
-const PAGE = 50;
+import { connected, live, onChange } from "./live";
+import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
+import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
   const params = useParams<{ name: string; message?: string }>();
   const [search] = useSearchParams<{ m?: string }>();
   const navigate = useNavigate();
-  /** What the address leads to. The message decides the channel, which may have another name by now. */
-  const [place, setPlace] = createSignal<{ name: string; message?: number; missing?: string }>();
-  const channel = live(() => place()?.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
-  const [messages, setMessages] = createSignal<Message[]>();
-  const [earlier, setEarlier] = createSignal(false);
-  const [later, setLater] = createSignal(false);
-  let scroller!: HTMLDivElement;
+  /** The channel of this address, by ID: its name can change while it is open. */
+  let known: { id: number; name: string } | undefined;
+  const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: known?.name === name ? String(known.id) : name }), (c) => c.type === "channels");
+  const [part, setPart] = createSignal<Part>();
+  const [missing, setMissing] = createSignal<number>();
+  const [failed, setFailed] = createSignal<Failed>();
+  let scroller: HTMLDivElement | undefined;
 
-  const id = createMemo(() => channel.value()?.id);
-  const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  const toEnd = () => queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight));
+  const atEnd = () => !scroller?.isConnected || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const toEnd = () => scroller && (scroller.scrollTop = scroller.scrollHeight);
   // A notice above takes room; keep the newest message in sight.
   const room = new ResizeObserver(() => atEnd() && toEnd());
   onCleanup(() => room.disconnect());
-  const list = (args: object) => call<Page<Message>>("message.list", { channel: String(id()), limit: PAGE, full: true, ...args });
 
-  // Counts redactions, so that text fetched before one is never shown after it.
-  let redactions = 0;
-  const steady = async <T,>(fetch: () => Promise<T>): Promise<T> => {
-    for (;;) {
-      const before = redactions;
-      const found = await fetch();
-      if (before === redactions) return found;
-    }
+  const inSight = (id: string) => {
+    const row = document.getElementById(id);
+    const [a, b] = [row, scroller].map((e) => e?.getBoundingClientRect());
+    return a && b && a.bottom > b.top && a.top < b.bottom ? row : undefined;
   };
 
-  /** Fetch what is on screen again, quotes included, without moving anything. */
-  const reload = () => steady(async () => {
-    const [wanted, shown] = [id(), messages()];
-    if (!wanted || !shown?.length) return;
-    const fresh = new Map<number, Message>();
-    for (let before = shown.at(-1)!.id + 1; before > shown[0]!.id;) {
-      const page = await list({ before });
-      for (const m of page.data) fresh.set(m.id, m);
-      if (!page.next_cursor) break;
-      before = page.data.at(-1)!.id;
-    }
-    return { wanted, fresh };
-  }).then((found) => {
-    if (!found || found.wanted !== id()) return;
-    setMessages((all) => all?.map((m) => found.fresh.get(m.id) ?? m));
-  }).catch(() => {});
-
-  /** The newest messages, or the ones around a message somebody linked to. */
-  const load = async (around?: number) => {
-    const wanted = id();
-    const page = await attempt(() => steady(async () => {
-      const before = await list(around ? { before: around + 1 } : {});
-      if (!around) return { data: before.data.reverse(), earlier: !!before.next_cursor, more: false };
-      const after = await list({ after: around, order: "asc" });
-      return { data: [...before.data.reverse(), ...after.data], earlier: !!before.next_cursor, more: !!after.next_cursor };
-    }));
-    if (!page || wanted !== id()) return;
-    setMessages(page.data);
-    setLater(page.more);
-    setEarlier(page.earlier);
+  /** Run something that changes the list, and keep the first message in sight where it is. */
+  const still = (change: () => void) => {
+    const top = scroller?.getBoundingClientRect().top ?? 0;
+    const row = [...scroller?.querySelectorAll(".message") ?? []].find((e) => e.getBoundingClientRect().bottom > top);
+    const [id, was] = [row?.id, row?.getBoundingClientRect().top ?? 0];
+    change();
+    const now = id && document.getElementById(id)?.getBoundingClientRect().top;
+    if (now && scroller) scroller.scrollTop += now - was;
   };
-
-  const jump = async (target: number) => {
-    if (!messages()?.some((m) => m.id === target)) await load(target);
-    point(`message-${target}`);
-  };
-
-  createEffect(on(() => [params.name, params.message, search.m] as const, async ([name, message, old]) => {
+  const view = new View(call, {
+    atEnd,
+    show: (next, to) => {
+      if (to === undefined) return still(() => setPart(next));
+      const linked = to === "end" && inSight(`message-${params.message}`);
+      setPart(next);
+      // Follow the channel, but do not lose the message that the address is about.
+      if (linked) scroller!.scrollTop += Math.max(0, linked.getBoundingClientRect().top - scroller!.getBoundingClientRect().top);
+      else if (to === "end") toEnd();
+      else point(`message-${to}`);
+    },
+    point: (id) => point(`message-${id}`),
+    missing: setMissing,
+    elsewhere: (name, id) => navigate(toMessage(name, id), { replace: true }),
+    failed: setFailed,
+  });
+  let renamed = false;
+  createEffect(on(() => [params.name, params.message, search.m] as const, ([name, message, old]) => {
     // The form of older links.
     if (!message && old) return navigate(toMessage(name, Number(old)), { replace: true });
-    const wanted = Number(message);
-    if (!message || messages()?.some((m) => m.id === wanted && m.channel === name)) return setPlace({ name, message: message ? wanted : undefined });
-    const found = await call<Message>("message.view", { id: wanted }).catch((e: ApiError) => e);
-    if (params.name !== name || params.message !== message) return;
-    if (found instanceof ApiError) return setPlace({ name, missing: message });
-    if (found.channel !== name) return navigate(toMessage(found.channel, wanted), { replace: true });
-    setPlace({ name, message: wanted });
+    // The channel has a new name, and nothing else changed.
+    if (renamed) return void (renamed = false);
+    setMissing(undefined);
+    view.go({ name, message: message ? Number(message) : undefined });
   }));
-  createEffect(on(() => [id(), place()] as const, async ([now, to], before) => {
-    const changed = before?.[0] !== now;
-    if (changed) setMessages(undefined);
-    if (!now || !to) return;
-    if (to.message) return jump(to.message);
-    if (!changed && !later()) return;
-    await load();
-    toEnd();
+  createEffect(on(() => [channel.value()?.id, channel.value()?.name] as const, ([id, name]) => {
+    if (!id || !name) return;
+    known = { id, name };
+    view.known(id, name);
+    if (name === params.name) return;
+    renamed = true;
+    navigate(params.message ? toMessage(name, Number(params.message)) : `/c/${name}`, { replace: true });
   }));
-
-  onChange(async (change) => {
-    if (change.type === "redacted") {
-      redactions++;
-      return reload();
-    }
-    if (!id() || !messages()) return;
-    if (change.type === "hello") {
-      // Catch up after a lost connection without moving somebody who is reading back.
-      if (!later() && atEnd()) await load().then(toEnd);
-      else await reload();
-      return;
-    }
-    if (change.type !== "message" || change.channel_id !== id()) return;
-    const known = messages()!.some((m) => m.id === change.id);
-    const out = !known && (later() || change.id! < (messages()!.at(-1)?.id ?? 0));
-    if (out && !messages()!.some((m) => m.reply_to?.id === change.id)) return;
-    const message = await steady(() => call<Message>("message.view", { id: change.id })).catch(() => undefined);
-    if (!message || message.channel_id !== id()) return;
-    const follow = !known && !out && atEnd();
-    setMessages((all) => {
-      const quoted = (m: Message) => m.reply_to?.id === message.id
-        ? { ...m, reply_to: { ...m.reply_to, body: message.body.slice(0, 200), state: message.redacted_at ? "redacted" as const : message.deleted_at ? "deleted" as const : "available" as const } } : m;
-      const rest = all!.filter((m) => m.id !== message.id).map(quoted);
-      if (out) return rest;
-      const at = rest.findIndex((m) => m.id > message.id);
-      return at < 0 ? [...rest, message] : rest.toSpliced(at, 0, message);
-    });
-    if (follow) toEnd();
+  onChange((change) => {
+    if (change.type === "hello" || change.type === "redacted") view.changed("other");
+    // Until the channel is known, each message can be one of it.
+    else if (change.type === "message" && (!channel.value() || change.channel_id === channel.value()!.id)) view.changed("message");
   });
 
-  const loadEarlier = () => attempt(async () => {
-    const height = scroller.scrollHeight - scroller.scrollTop;
-    const page = await steady(() => list({ before: messages()![0]!.id }));
-    setMessages((all) => [...page.data.reverse(), ...all!]);
-    setEarlier(!!page.next_cursor);
-    queueMicrotask(() => (scroller.scrollTop = scroller.scrollHeight - height));
-  });
+  const unloaded = (what: Failed) => (what === "earlier" ? "Earlier messages" : what === "changes" ? "The newest changes" : params.message ? `Message ${params.message}` : "The channel");
 
   return (
-    <Show when={!channel.error()} fallback={<Failure error={channel.error()!} what="channel" retry={channel.refresh} />}>
+    <Show when={!channel.error() || (part() && channel.error()!.code === "CONNECTION_FAILED")} fallback={<Failure error={channel.error()!} what="channel" retry={() => { void channel.refresh(); view.changed("other"); }} />}>
       <header class="bar">
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
         <Show when={channel.value()?.members?.length || channel.value()?.subscribers?.length}><Members names={channel.value()!.members ?? []} subscribers={channel.value()!.subscribers ?? []} /></Show>
       </header>
-      <Show when={place()?.missing}>{(m) => <p class="notice archived-note">There is no message {m()}.</p>}</Show>
+      <Show when={missing()}>{(id) => <p class="notice archived-note">There is no message {id()}.</p>}</Show>
+      <Show when={failed()}><p class="notice archived-note"><span>{unloaded(failed()!)} did not load.{connected() ? "" : " Lalia tries again when the connection is back."}</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
-        <Show when={earlier()}><button class="link more" onClick={loadEarlier}>Show earlier messages</button></Show>
-        <Show when={messages()}>
-          {(all) => (
+        <Show when={part()?.earlier}><button class="link more" onClick={() => view.earlier()}>Show earlier messages</button></Show>
+        <Show when={part()}>
+          {(shown) => (
             <ol class="messages">
-              <For each={all()} fallback={<Empty title="Nothing here yet"></Empty>}>
-                {(m, i) => <Row message={m} previous={all()[i() - 1]} onJump={(target) => (params.message === String(target) ? void jump(target) : navigate(toMessage(channel.value()!.name, target)))} />}
+              <For each={shown().messages} fallback={<Empty title="Nothing here yet"></Empty>}>
+                {(m, i) => <Row message={m} previous={shown().messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />}
               </For>
             </ol>
           )}
         </Show>
-        <Show when={later()}><button class="link more" onClick={async () => { if (params.message) return navigate(`/c/${params.name}`); await load(); toEnd(); }}>Go to the newest messages</button></Show>
+        <Show when={part()?.later}><button class="link more" onClick={() => (params.message ? navigate(`/c/${params.name}`) : view.go({ name: params.name }))}>Go to the newest messages</button></Show>
       </div>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>
@@ -223,10 +171,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
           </Show>
         </div>
-        <div class="actions">
-          <CopyLink path={toMessage(m().channel, m().id)} />
-          <Show when={!m().redacted_at && me().kind === "human" && me().admin}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "message", id: m().id }))}>Redact</button></Menu></Show>
-        </div>
+        <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin} />
       </li>
     </>
   );

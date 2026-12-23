@@ -258,7 +258,7 @@ fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
         "finished": r.get::<_, bool>(19)?,
-        "files": attachments::list(ctx, "ticket", id)?,
+        "files": attachments::list(ctx, "ticket", id)?, "reactions": reactions::list(ctx, "ticket", id)?,
     }))
 }
 
@@ -316,6 +316,14 @@ fn load(ctx: &Ctx, id: i64) -> Res<Ticket> {
         })
         .optional()?
         .ok_or_else(|| not_found(format!("Ticket {id}")))?
+}
+
+/// Check that the ticket is not archived. Return the event for a change to it or its
+/// comments, and whether its own text was redacted.
+pub(super) fn require_open(ctx: &Ctx, id: i64) -> Res<(Value, bool)> {
+    let ticket = load(ctx, id)?;
+    ticket.require_active()?;
+    Ok((json!({ "type": "ticket", "id": id, "board_id": ticket.board }), !ticket.json["redacted_at"].is_null()))
 }
 
 /// Add to a ticket's history and tell everyone watching.
@@ -443,6 +451,7 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
+    ticket["reactions"] = reactions::all(ctx, "ticket", args.id())?;
     let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT 5"))?;
     let rows = query.query_map([args.id()], |r| Ok(comment_json(ctx, r)))?;
     let comments = rows.map(|row| {
@@ -796,7 +805,7 @@ fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     Ok(json!({
         "id": id, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
         "truncated": false, "created_at": r.get::<_, String>(4)?, "redacted_at": r.get::<_, Option<String>>(5)?,
-        "files": attachments::list(ctx, "comment", id)?,
+        "files": attachments::list(ctx, "comment", id)?, "reactions": reactions::list(ctx, "comment", id)?,
     }))
 }
 
@@ -825,8 +834,10 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'s
 }
 
 pub fn view_comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(ctx, r)))
-        .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))?
+    let mut comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(ctx, r)))
+        .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))??;
+    comment["reactions"] = reactions::all(ctx, "comment", args.id())?;
+    Ok(comment)
 }
 
 pub fn comments(ctx: &mut Ctx, args: &Args) -> Res<Value> {

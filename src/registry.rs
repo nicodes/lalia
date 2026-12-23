@@ -25,6 +25,7 @@ pub enum Kind {
     Bool,
     Csv,
     Url,
+    Emoji,
     Urls,
     Tags,
     Choices(&'static [&'static str]),
@@ -244,6 +245,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
+    let react = |path, item: &str| cmd(path, User, Write, vec![
+        id(match item { "message" => "Message ID", "ticket" => "Ticket ID", _ => "Comment ID" }),
+        pos("emoji", Emoji, "One standard emoji"), opt("remove", Flag, "Take back your own reaction"),
+    ], "reacted", "Add your reaction, or take it back with --remove; notifies nobody");
     let ticket_filters = || [
         opt("board", Line(80), "Only tickets and comments on this board (name or ID)"),
         opt("ticket", Id, "Only this ticket and its comments"),
@@ -350,6 +355,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             "Post in the same channel, quoting an earlier message and notifying its author"),
         cmd("message list", User, Read, ranged(vec![channel(), author()]), "page<message>", "Read a channel, newest first"),
         cmd("message view", User, Read, vec![id("Message ID")], "message", "Show one message in full"),
+        react("message react", "message"),
         cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), channel_filter(), author()]), "page<hit>", "Search messages"),
         cmd("file save", User, Local, vec![id("File ID"), pos("path", Line(4096), "Destination path"),
             opt("overwrite", Flag, "Replace a file at this path")], "file_saved", "Save a file to a local path"),
@@ -365,7 +371,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
             opt("full", Flag, "Include charts and breakdowns"),
             opt("interval", Choice(&["hour", "day", "week", "month"]), "Length of a chart point, up to 200 points (default: chosen by the period, hours up to 3 days)"),
-            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC)"),
+            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC). The built-in zone data is version 2025b, so a zone that changed its rules later can be one hour wrong"),
             opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
             opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
         ], "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
@@ -417,8 +423,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket assign", User, Write, people_change(), "ticket & move_note & people_result", "Add or remove assignees, optionally with a comment"),
         cmd("ticket review", User, Write, people_change(), "ticket & move_note & people_result", "Add or remove reviewers, optionally with a comment"),
         cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignees"),
+        react("ticket react", "ticket"),
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID"), author()]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("comment view", User, Read, vec![id("Comment ID")], "comment", "Show one ticket comment in full"),
+        react("comment react", "comment"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author(), finished_filter()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
@@ -517,7 +525,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("subscription_state", &[("kind", "channel|ticket"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
     ("subscription_change", &[("id", "integer"), ("type", "string"), ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
-    ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("files", "[file]"),
+    ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
     ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]"),
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~"), ("here", "here_delivery~"), ("mention_hint", "string~")]),
@@ -555,12 +563,14 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_tag_column", &[("column_key", "string"), ("time_in_column", "stats_duration")]),
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
-    ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("files", "[file]"), ("command", "string~"), ("url", "string~")]),
+    ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("files", "[file]"), ("reactions", "[reaction]"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
+    ("reaction", &[("emoji", "string"), ("count", "integer"), ("users", "[string]")]),
+    ("reacted", &[("kind", "message|ticket|comment"), ("id", "integer"), ("emoji", "string"), ("changed", "boolean"), ("reactions", "[reaction]")]),
     ("file", &[("id", "integer"), ("name", "string"), ("type", "string"), ("size", "integer"), ("redacted_at", "time?")]),
     ("file_saved", &[("id", "integer"), ("path", "string"), ("size", "integer")]),
     ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared|prs_changed"),
@@ -789,6 +799,9 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
         Kind::Url => text.and_then(|url| normal_url(url.trim())).map(Value::from)
             .ok_or_else(|| bad("an HTTP or HTTPS address without credentials, at most 4,096 bytes")),
+        // Some keyboards leave out the variation selector. Keep one spelling of each emoji.
+        Kind::Emoji => text.and_then(|s| emojis::get(s.trim())).map(|emoji| emoji.as_str().into())
+            .ok_or_else(|| bad("one standard emoji, such as 👍")),
         Kind::Csv | Kind::Choices(_) | Kind::Tags | Kind::Urls => {
             let mut items: Vec<String> = match &value {
                 Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
@@ -925,6 +938,7 @@ fn describe(c: &Command) -> Value {
             Kind::Bool => ("boolean", json!({})),
             Kind::Csv => ("list", json!({ "separator": "," })),
             Kind::Url => ("string", json!({ "schemes": ["http", "https"], "max_bytes": 4096 })),
+            Kind::Emoji => ("string", json!({ "format": "one standard emoji" })),
             Kind::Urls => ("list", json!({ "separator": ",", "items": { "type": "string", "schemes": ["http", "https"], "max_bytes": 4096 } })),
             Kind::Tags => ("list", json!({ "separator": ",", "item_pattern": "^[a-z0-9][a-z0-9.:_/-]{0,39}$", "normalization": "trim and lowercase" })),
             Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),

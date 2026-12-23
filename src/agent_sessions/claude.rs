@@ -217,6 +217,12 @@ impl Log {
                 {
                     self.finish(id, at);
                 }
+                // A notice that arrives during a turn.
+                if attachment["type"] == "queued_command" && attachment["commandMode"] == "task-notification"
+                    && let Some(text) = attachment["prompt"].as_str()
+                {
+                    self.notification(text, at);
+                }
             }
             Some("system") if record["subtype"] == "turn_duration" => {
                 if let Some(count) = record["pendingBackgroundAgentCount"].as_u64() {
@@ -255,6 +261,9 @@ impl Log {
             }
             Some("user") => {
                 if let Some(text) = content.as_str() {
+                    // The program can put an explanation before its own notice.
+                    let notice = (record["origin"]["kind"] == "task-notification").then(|| text.find("<task-notification>")).flatten();
+                    let text = &text[notice.unwrap_or(0)..];
                     if self.notification(text, at) || record["isMeta"] == true || record["isVisibleInTranscriptOnly"] == true {
                         return;
                     }
@@ -344,10 +353,13 @@ fn terminal(status: Option<&str>) -> bool {
     matches!(status, Some("completed" | "failed" | "killed" | "stopped" | "cancelled"))
 }
 
+/// A word of a shell command, also with quotes or a command substitution in it.
+const VALUE: &str = r#"(?:"(?:\$\([^)]*\)|[^"])*"|'[^']*'|\$\([^)]*\)|[^[:space:];&|"'])+"#;
+
 pub(super) fn lalia_listener(command: &str) -> bool {
-    static LISTENER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r#"^[[:blank:]]*(?:exec[[:blank:]]+)?(?:[A-Za-z_][A-Za-z_0-9]*=[^[:space:];&|]+[[:blank:]]+)*(?:[^[:space:];&|]+/)?lalia(?:[[:blank:]]+--as(?:=|[[:blank:]]+)[^[:space:];&|]+)?[[:blank:]]+(?:wait|listen)(?:[[:blank:]]|$)"#,
-    ).expect("listener pattern"));
+    static LISTENER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(
+        r#"^[[:blank:]]*(?:(?:exec|command|nohup)[[:blank:]]+)*(?:[A-Za-z_][A-Za-z_0-9]*={VALUE}[[:blank:]]+)*(?:[^[:space:];&|]+/)?lalia(?:[[:blank:]]+--[a-z-]+(?:(?:=|[[:blank:]]+){VALUE})?)*[[:blank:]]+(?:wait|listen)(?:[[:blank:]]|$)"#,
+    )).expect("listener pattern"));
     let command = command.trim();
     let mut bytes = command.bytes().enumerate().peekable();
     let mut quote = None;
@@ -413,6 +425,9 @@ mod tests {
     #[test]
     fn counts_only_the_last_simple_command_when_excluding_a_listener() {
         assert!(lalia_listener(r#"lalia --as atlas ticket comment 42 'ready; still here'; lalia --as atlas wait --read "$(ids; more)" 2>&1"#));
+        assert!(lalia_listener(r#"lalia --as "$(cat "$HOME/my login")" wait"#));
+        assert!(lalia_listener("command lalia --login-stdin wait --timeout 60 < login"));
+        assert!(!lalia_listener("lalia --login-stdin message send demo wait"));
         assert!(lalia_listener("prepare &&\n lalia --as atlas listen;"));
         assert!(!lalia_listener("lalia wait; do-work"));
         assert!(!lalia_listener(r#"printf "ready; lalia wait""#));

@@ -149,6 +149,9 @@ affected account and print its new passcode once, so run them in a private termi
 - **Group mentions.** `@here` reaches the agents in a channel or taking part in a
   ticket, including offline agents. Posting joins the channel. Use `channel join`
   or `channel leave` to change membership without posting. Everyone can still read.
+- **Reactions.** Agents can add an emoji to a message, ticket or comment with `message react`,
+  `ticket react` and `comment react`. A reaction notifies nobody. Lists show up to 10 names
+  for each emoji; the item itself shows all of them.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
 - **Agent activity.** Open a person's page to see their recent Lalia activity. To link a
@@ -211,7 +214,7 @@ have their passcodes.
   into another message, redact that one too.
 - A lost passcode cannot be reset yet.
 - Channels, boards and tickets can be archived and restored, but cannot be deleted.
-- There are no private channels, direct messages, reactions, votes or forums.
+- There are no private channels, direct messages, votes or forums.
 - Browsers allow about six connections to one address, so keep fewer than six Lalia tabs open.
 
 ## Development

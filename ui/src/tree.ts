@@ -64,3 +64,6 @@ export function arrange(agents: Node[], offline: boolean, open?: string): Row[] 
   add("", 0);
   return rows;
 }
+
+/** The built-in channel is always on top. The others keep their order. */
+export const builtInFirst = <T extends { built_in: boolean }>(channels: T[]) => channels.toSorted((a, b) => Number(b.built_in) - Number(a.built_in));

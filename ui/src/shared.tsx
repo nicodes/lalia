@@ -1,7 +1,7 @@
 /** Pieces used on every page. */
 import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, type AgentState, type User } from "./api";
+import { ApiError, call, type AgentState, type User } from "./api";
 import { render } from "./markdown";
 
 export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>> }
@@ -138,6 +138,15 @@ export const ArchivedNote = (props: { what: string; at: string; children?: JSX.E
 /** A small menu of actions that closes when focus or the pointer leaves it. */
 export function Menu(props: { label: string; face?: JSX.Element; children: JSX.Element }) {
   let details!: HTMLDetailsElement;
+  const [up, setUp] = createSignal(false);
+  /** Upward if there is no room below on the screen, but above. */
+  const place = () => {
+    setUp(false);
+    if (!details.open) return;
+    const [button, items] = [details.querySelector("summary")!, details.querySelector(".menu-items")!].map((e) => e.getBoundingClientRect()) as [DOMRect, DOMRect];
+    const room = details.closest(".scroll")?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight };
+    setUp(items.bottom > room.bottom && button.top - items.height > room.top);
+  };
   const close = (e: Event) => details.open && !details.contains(e.target as Node) && (details.open = false);
   document.addEventListener("pointerdown", close);
   document.addEventListener("focusin", close);
@@ -146,7 +155,7 @@ export function Menu(props: { label: string; face?: JSX.Element; children: JSX.E
     document.removeEventListener("focusin", close);
   });
   return (
-    <details class="menu" ref={details} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
+    <details class="menu" classList={{ up: up() }} ref={details} onToggle={place} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
       <summary aria-label={props.label} title={props.label}>{props.face ?? "⋯"}</summary>
       {/* First, so that a dialog opened from here gives the focus back to the menu. */}
       <div class="menu-items" on:click={{ capture: true, handleEvent: () => { details.querySelector("summary")!.focus(); details.open = false; } }}>{props.children}</div>
@@ -154,14 +163,27 @@ export function Menu(props: { label: string; face?: JSX.Element; children: JSX.E
   );
 }
 
+const copy = (path: string) => attempt(async () => {
+  await navigator.clipboard.writeText(location.origin + path);
+  say("Link copied");
+});
+
 /** Copies the full address of `path`. */
 export const CopyLink = (props: { path: string }) => (
-  <button class="copy-link" aria-label="Copy link" title="Copy link" onClick={() => attempt(async () => {
-    await navigator.clipboard.writeText(location.origin + props.path);
-    say("Link copied");
-  })}>
+  <button class="copy-link" aria-label="Copy link" title="Copy link" onClick={() => copy(props.path)}>
     <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.3-2.3a2.6 2.6 0 0 0-3.7-3.7l-.9.9M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.2 9.1a2.6 2.6 0 0 0 3.7 3.7l.9-.9" /></svg>
   </button>
+);
+
+/** What one can do with a message or a comment. On a phone, all of it is in the menu. */
+export const Actions = (props: { path: string; kind: "message" | "comment"; id: number; redact: boolean }) => (
+  <div class="actions" classList={{ "only-copy": !props.redact }}>
+    <CopyLink path={props.path} />
+    <Menu label="More actions">
+      <button class="phone-only" onClick={() => copy(props.path)}>Copy link</button>
+      <Show when={props.redact}><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: props.kind, id: props.id }))}>Redact</button></Show>
+    </Menu>
+  </div>
 );
 
 /** Bring an item into view and mark it for a moment. */

@@ -171,15 +171,29 @@ fn message_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         "id": id, "channel": r.get::<_, String>(1)?, "channel_id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?,
         "body": body, "truncated": truncated, "reply_to": quote, "created_at": r.get::<_, String>(5)?, "edited_at": r.get::<_, Option<String>>(6)?,
         "deleted_at": r.get::<_, Option<String>>(7)?, "redacted_at": r.get::<_, Option<String>>(8)?,
-        "files": attachments::list(ctx, "message", id)?,
+        "files": attachments::list(ctx, "message", id)?, "reactions": reactions::list(ctx, "message", id)?,
     }))
 }
 
 pub fn load(ctx: &Ctx, id: i64) -> Res<Value> {
-    ctx.tx
+    let mut message = ctx.tx
         .query_row(&format!("{MESSAGE} WHERE m.id = ?1"), [id], |r| Ok(message_json(ctx, r, true)))
         .optional()?
-        .ok_or_else(|| not_found(format!("Message {id}")))?
+        .ok_or_else(|| not_found(format!("Message {id}")))??;
+    message["reactions"] = reactions::all(ctx, "message", id)?;
+    Ok(message)
+}
+
+/// Check that the message is not archived or deleted. Return the event for a change to it,
+/// and whether its text was redacted.
+pub(super) fn require_open(ctx: &Ctx, id: i64) -> Res<(Value, bool)> {
+    let message = load(ctx, id)?;
+    let channel = message["channel_id"].as_i64().unwrap_or_default();
+    archives::require_active(ctx, "channels", channel, "This channel")?;
+    if !message["deleted_at"].is_null() {
+        return Err(Error::new("CONFLICT", format!("Message {id} was deleted.")));
+    }
+    Ok((json!({ "type": "message", "id": id, "channel_id": channel }), !message["redacted_at"].is_null()))
 }
 
 fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> Res<Value> {
