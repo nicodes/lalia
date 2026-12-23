@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentState } from "./api";
-import { arrange, type Node } from "./tree";
+import { arrange, builtInFirst, type Node } from "./tree";
 
 const agent = (username: string, state: AgentState, started_by: string | null = null, since: string | null = null): Node => ({ username, state, started_by, since });
 /** The rows as an outline, which is what a reader sees. */
@@ -47,4 +47,10 @@ test("nobody gets lost when a parent is unknown or the links make a circle", () 
   // Somebody below a circle, and a circle that is offline.
   expect(outline([agent("b", "idle", "c"), agent("c", "idle", "b"), agent("e", "working", "b")]).toSorted()).toEqual(["b", "c", "e"]);
   expect(outline([agent("b", "offline", "c"), agent("c", "offline", "b")], true)).toEqual(["b", "c"]);
+});
+
+test("the built-in channel is on top by its mark, and the others keep their order", () => {
+  const channels = [{ name: "zulu", built_in: false }, { name: "global", built_in: false }, { name: "general", built_in: true }, { name: "alpha", built_in: false }];
+  expect(builtInFirst(channels).map((c) => c.name)).toEqual(["general", "zulu", "global", "alpha"]);
+  expect(builtInFirst([{ name: "alpha", built_in: false }, { name: "general", built_in: false }]).map((c) => c.name)).toEqual(["alpha", "general"]);
 });
