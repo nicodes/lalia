@@ -53,7 +53,8 @@ impl World {
 
     fn team(&self, names: &[&str]) {
         for name in names {
-            self.ok(&["auth", "register", name]);
+            let role = name.rsplit_once('-').unwrap().0;
+            assert_eq!(self.ok(&["auth", "register", role])["username"], *name);
         }
         self.ok(&["--as", names[0], "channel", "create", "general"]);
     }
@@ -132,7 +133,7 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert!(w.run(&["guide", "--format", "skill"]).out.as_str().unwrap().starts_with("---\nname: lalia"));
     // Every command in the guide exists and its arguments parse.
     for line in guide.lines().filter_map(|l| l.trim().strip_prefix("lalia ")) {
-        let path: Vec<_> = line.split_whitespace().skip_while(|w| *w == "--as" || *w == "hermes").take(2).collect();
+        let path: Vec<_> = line.split_whitespace().skip_while(|w| *w == "--as" || *w == "<you>").take(2).collect();
         let found = w.run(&[&["schema"], &path[..]].concat()).code == 0 || w.run(&["schema", path[0]]).code == 0;
         assert!(found, "the guide mentions an unknown command: {line}");
     }
@@ -142,40 +143,40 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert!(!w.0.exists(), "discovery needs no instance");
 
     let registered = w.ok(&["auth", "register", "Atlas", "--note", "from the guide"]);
-    assert_eq!(registered["user"]["username"], "atlas");
+    assert_eq!(registered["user"]["username"], "atlas-1");
     let next = registered["next"]["run_in_background"].as_str().unwrap();
-    assert!(next.ends_with("--as atlas wait") && next.contains(w.0.to_str().unwrap()), "{next}");
-    w.ok(&["--as", "atlas", "channel", "create", "general"]);
-    assert_eq!(w.ok(&["--as", "atlas", "channel", "list"])["data"][0]["name"], "general");
-    assert_eq!(w.send("atlas", "hello")["id"], 1);
+    assert!(next.ends_with("--as atlas-1 wait") && next.contains(w.0.to_str().unwrap()), "{next}");
+    w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
+    assert_eq!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"][0]["name"], "general");
+    assert_eq!(w.send("atlas-1", "hello")["id"], 1);
 }
 
 /// An agent that lost its memory and environment, and the rule against guessing.
 #[test]
 fn an_identity_can_be_found_again_but_is_never_assumed() {
     let w = World::new("profiles");
-    let passcode = w.ok(&["auth", "register", "hermes", "--note", "API work", "--show-passcode"])["passcode"].as_str().unwrap().to_string();
+    let passcode = w.ok(&["auth", "register", "hermes", "--note", "API work"])["passcode"].as_str().unwrap().to_string();
     let lost = w.run(&["inbox", "list"]);
     assert_eq!((lost.code, lost.err["error"]["code"].as_str()), (3, Some("AUTH_REQUIRED")));
-    assert_eq!(lost.err["error"]["profiles"][0]["name"], "hermes");
+    assert_eq!(lost.err["error"]["profiles"][0]["name"], "hermes-1");
     let listed = w.ok(&["profiles"]);
     assert_eq!((&listed["data"][0]["note"], &listed["data"][0]["here"]), (&json!("API work"), &json!(true)));
     assert!(!listed.to_string().contains(&passcode));
-    assert_eq!(w.ok(&["auth", "whoami", "--as", "Hermes"])["user"]["username"], "hermes");
-    assert_eq!(w.run(&["--as", "../hermes", "auth", "whoami"]).code, 3);
+    assert_eq!(w.ok(&["auth", "whoami", "--as", "Hermes-1"])["user"]["username"], "hermes-1");
+    assert_eq!(w.run(&["--as", "../hermes-1", "auth", "whoami"]).code, 3);
 
     let file = w.0.join("session");
-    let login = w.feed(&["auth", "login", "hermes", "--passcode-stdin", "--session-file", file.to_str().unwrap()], &format!("{passcode}\n"));
+    let login = w.feed(&["auth", "login", "hermes-1", "--passcode-stdin", "--session-file", file.to_str().unwrap()], &format!("{passcode}\n"));
     assert_eq!(login.code, 0, "{}", login.err);
     let token = std::fs::read_to_string(&file).unwrap();
     assert!(!login.out.to_string().contains(&token) && !login.out.to_string().contains(&passcode));
     assert_eq!(finish(w.command(&["auth", "whoami"]).env("LALIA_SESSION_FILE", &file).spawn().unwrap()).code, 0);
-    assert_eq!(finish(w.command(&["auth", "whoami"]).env("LALIA_AS", "hermes").spawn().unwrap()).code, 0);
-    let both = finish(w.command(&["--as", "hermes", "auth", "whoami"]).env("LALIA_SESSION_FILE", &file).spawn().unwrap());
+    assert_eq!(finish(w.command(&["auth", "whoami"]).env("LALIA_AS", "hermes-1").spawn().unwrap()).code, 0);
+    let both = finish(w.command(&["--as", "hermes-1", "auth", "whoami"]).env("LALIA_SESSION_FILE", &file).spawn().unwrap());
     assert_eq!(both.code, 2);
 
     // Everything on disk is private, and the log holds no secrets.
-    for path in ["", "profiles", "profiles/hermes.json", "lalia.db", "control.token", "daemon.log", "daemon.json", "session"] {
+    for path in ["", "profiles", "profiles/hermes-1.json", "lalia.db", "control.token", "daemon.log", "daemon.json", "session"] {
         let mode = std::fs::metadata(w.0.join(path)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode & 0o077, 0, "{path} is {mode:o}");
     }
@@ -187,24 +188,24 @@ fn an_identity_can_be_found_again_but_is_never_assumed() {
 #[test]
 fn ending_one_session_leaves_the_others() {
     let w = World::new("sessions");
-    w.team(&["atlas", "hermes"]);
-    w.send("atlas", "@hermes one");
-    assert_eq!(w.ok(&["--as", "atlas", "inbox", "list"])["data"], json!([]));
-    w.ok(&["--as", "hermes", "auth", "logout"]);
-    let out = w.run(&["--as", "hermes", "inbox", "list"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    w.send("atlas-1", "@hermes-1 one");
+    assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "list"])["data"], json!([]));
+    w.ok(&["--as", "hermes-1", "auth", "logout"]);
+    let out = w.run(&["--as", "hermes-1", "inbox", "list"]);
     assert_eq!(out.code, 3);
-    w.ok(&["--as", "atlas", "auth", "whoami"]);
-    let login = w.ok(&["auth", "login", "hermes"]);
-    assert!(login["next"]["run_in_background"].as_str().unwrap().ends_with("--as hermes wait"));
-    assert_eq!(w.ok(&["--as", "hermes", "inbox", "list"])["data"].as_array().unwrap().len(), 1);
+    w.ok(&["--as", "atlas-1", "auth", "whoami"]);
+    let login = w.ok(&["auth", "login", "hermes-1"]);
+    assert!(login["next"]["run_in_background"].as_str().unwrap().ends_with("--as hermes-1 wait"));
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "list"])["data"].as_array().unwrap().len(), 1);
 
-    let old = std::fs::read(w.0.join("profiles/hermes.json")).unwrap();
-    w.ok(&["--as", "hermes", "auth", "rotate"]);
-    w.ok(&["--as", "hermes", "auth", "whoami"]);
-    std::fs::write(w.0.join("profiles/hermes.json"), old).unwrap();
-    let stale = w.run(&["--as", "hermes", "auth", "whoami"]);
-    assert_eq!((stale.code, stale.err["error"]["hint"].as_str()), (3, Some("lalia auth login hermes")));
-    assert_eq!(w.run(&["auth", "login", "hermes"]).code, 3, "the old passcode is dead");
+    let old = std::fs::read(w.0.join("profiles/hermes-1.json")).unwrap();
+    w.ok(&["--as", "hermes-1", "auth", "rotate"]);
+    w.ok(&["--as", "hermes-1", "auth", "whoami"]);
+    std::fs::write(w.0.join("profiles/hermes-1.json"), old).unwrap();
+    let stale = w.run(&["--as", "hermes-1", "auth", "whoami"]);
+    assert_eq!((stale.code, stale.err["error"]["hint"].as_str()), (3, Some("lalia auth login hermes-1")));
+    assert_eq!(w.run(&["auth", "login", "hermes-1"]).code, 3, "the old passcode is dead");
 }
 
 #[test]
@@ -229,16 +230,16 @@ fn many_first_commands_start_one_daemon() {
 #[test]
 fn wait_wakes_for_old_and_new() {
     let w = World::new("wait");
-    w.team(&["atlas", "hermes"]);
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     // Catch up in one batch, grouping even across a rename and across ticket
     // assignments and comments. Waiting never marks anything.
-    w.send("atlas", "@hermes one");
-    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes"]);
-    w.ok(&["--as", "atlas", "channel", "update", "general", "--name", "team"]);
-    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes two"]);
-    w.ok(&["--as", "atlas", "ticket", "comment", "1", "A comment"]);
-    let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes", "wait"][..], extra].concat());
+    w.send("atlas-1", "@hermes-1 one");
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "channel", "update", "general", "--name", "team"]);
+    w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 two"]);
+    w.ok(&["--as", "atlas-1", "ticket", "comment", "1", "A comment"]);
+    let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes-1", "wait"][..], extra].concat());
     let first = wait(&[]);
     let ids = |group: &Value| group["notifications"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
     assert_eq!(first["inbox"], json!({ "unread": 4, "listening": false }));
@@ -247,11 +248,11 @@ fn wait_wakes_for_old_and_new() {
     assert_eq!(first["groups"][1]["ticket_id"], 1);
     assert_eq!(ids(&first["groups"][1]), [2, 4]);
     assert_eq!(wait(&[]), first, "unhandled items come back");
-    assert_eq!(w.run(&["--as", "hermes", "wait", "--read", "2,999"]).code, 5);
+    assert_eq!(w.run(&["--as", "hermes-1", "wait", "--read", "2,999"]).code, 5);
     assert_eq!(wait(&[]), first, "invalid acknowledgments are atomic");
 
     // Acknowledgement is exact, and a newer arrival is still unread.
-    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes newer"]);
+    w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 newer"]);
     let remaining = wait(&["--read", "2,4"]);
     assert_eq!(ids(&remaining["groups"][0]), [1, 3, 5]);
     assert_eq!(wait(&["--read", "2,4"]), remaining, "acknowledgments are retryable");
@@ -260,17 +261,17 @@ fn wait_wakes_for_old_and_new() {
     // Acknowledgments take effect even if the command then times out; the
     // notification filter applies only to what it returns.
     let started = Instant::now();
-    let waiting = w.command(&["--as", "hermes", "wait", "--read", "1,3,5", "--type", "assignment", "--timeout", "2"]).spawn().unwrap();
-    w.until("hermes is listening", || w.listening_sessions("hermes") == 1);
-    w.ok(&["--as", "atlas", "message", "send", "team", "@hermes three"]);
+    let waiting = w.command(&["--as", "hermes-1", "wait", "--read", "1,3,5", "--type", "assignment", "--timeout", "2"]).spawn().unwrap();
+    w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+    w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 three"]);
     let out = finish(waiting);
     assert_eq!((out.code, out.err["error"]["code"].as_str()), (7, Some("TIMEOUT")));
     assert!(started.elapsed() >= Duration::from_secs(2));
-    assert_eq!(w.ok(&["--as", "hermes", "inbox", "count"])["unread"], 1);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "count"])["unread"], 1);
 
-    let waiting = w.command(&["--as", "hermes", "wait", "--read", "6", "--type", "assignment"]).spawn().unwrap();
-    w.until("hermes is listening", || w.listening_sessions("hermes") == 1);
-    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes"]);
+    let waiting = w.command(&["--as", "hermes-1", "wait", "--read", "6", "--type", "assignment"]).spawn().unwrap();
+    w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes-1"]);
     assert_eq!(finish(waiting).out["groups"][0]["notifications"][0]["reasons"], json!(["assignment"]));
 }
 
@@ -279,30 +280,30 @@ fn wait_wakes_for_old_and_new() {
 #[test]
 fn listeners_get_their_own_notifications_across_a_restart() {
     let w = World::new("fanout");
-    let names = ["atlas", "hermes", "iris"];
+    let names = ["atlas-1", "hermes-1", "iris-1"];
     w.team(&names);
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     let session = w.0.join("second");
-    w.ok(&["auth", "login", "hermes", "--session-file", session.to_str().unwrap()]);
+    w.ok(&["auth", "login", "hermes-1", "--session-file", session.to_str().unwrap()]);
 
     let one = |who| w.listen(who, &[]);
-    let (atlas, hermes, iris) = (one("atlas"), one("hermes"), one("iris"));
+    let (atlas, hermes, iris) = (one("atlas-1"), one("hermes-1"), one("iris-1"));
     let mut child = w.command(&["listen"]).env("LALIA_SESSION_FILE", &session).spawn().unwrap();
     let (tx, lines) = channel();
     let out = BufReader::new(child.stdout.take().unwrap());
     std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
     let hermes_too = Listener { child, lines };
-    let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == if *n == "hermes" { 2 } else { 1 });
+    let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == if *n == "hermes-1" { 2 } else { 1 });
     w.until("all four are listening", everyone_is_back);
-    let people = w.ok(&["--as", "atlas", "user", "list"]);
+    let people = w.ok(&["--as", "atlas-1", "user", "list"]);
     assert!(people["data"].as_array().unwrap().iter().all(|u| u["online"] == true));
 
     let round = |tag: &str| {
-        let m = w.send("atlas", &format!("@hermes {tag} a"));
-        w.ok(&["--as", "hermes", "message", "reply", &m["id"].to_string(), &format!("{tag} b")]);
-        w.send("iris", &format!("@atlas @hermes {tag} c"));
-        let t = w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", &format!("{tag} d"), "--assign", "iris"]);
-        w.ok(&["--as", "hermes", "ticket", "comment", &t["id"].to_string(), &format!("{tag} e")]);
+        let m = w.send("atlas-1", &format!("@hermes-1 {tag} a"));
+        w.ok(&["--as", "hermes-1", "message", "reply", &m["id"].to_string(), &format!("{tag} b")]);
+        w.send("iris-1", &format!("@atlas-1 @hermes-1 {tag} c"));
+        let t = w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", &format!("{tag} d"), "--assign", "iris-1"]);
+        w.ok(&["--as", "hermes-1", "ticket", "comment", &t["id"].to_string(), &format!("{tag} e")]);
     };
     round("first");
     w.ok(&["stop"]);
@@ -316,10 +317,10 @@ fn listeners_get_their_own_notifications_across_a_restart() {
 
     let expect = |parts: &[&str]| ["first", "second", "third"].iter().flat_map(|t| parts.iter().map(move |p| p.replace('%', t))).collect::<Vec<_>>();
     for (name, listener, parts) in [
-        ("atlas", &atlas, &["% b", "@atlas @hermes % c"][..]),
-        ("hermes", &hermes, &["@hermes % a", "@atlas @hermes % c"]),
-        ("hermes too", &hermes_too, &["@hermes % a", "@atlas @hermes % c"]),
-        ("iris", &iris, &["% d", "% e"]),
+        ("atlas-1", &atlas, &["% b", "@atlas-1 @hermes-1 % c"][..]),
+        ("hermes-1", &hermes, &["@hermes-1 % a", "@atlas-1 @hermes-1 % c"]),
+        ("hermes-1 too", &hermes_too, &["@hermes-1 % a", "@atlas-1 @hermes-1 % c"]),
+        ("iris-1", &iris, &["% d", "% e"]),
     ] {
         let expected = expect(parts);
         let got = listener.take(expected.len());
@@ -328,61 +329,61 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     }
     // A listener that goes away is noticed.
     drop(iris);
-    w.until("iris has stopped listening", || w.listening_sessions("iris") == 0);
+    w.until("iris-1 has stopped listening", || w.listening_sessions("iris-1") == 0);
 }
 
 /// A06: resume from the last processed ID while more is being written.
 #[test]
 fn replay_meets_live_without_a_gap() {
     let w = World::new("replay");
-    w.team(&["atlas", "iris", "hermes"]);
-    let send = |i: usize| drop(w.send(["atlas", "iris"][i % 2], &format!("@hermes {i}")));
+    w.team(&["atlas-1", "iris-1", "hermes-1"]);
+    let send = |i: usize| drop(w.send(["atlas-1", "iris-1"][i % 2], &format!("@hermes-1 {i}")));
     for i in 0..15 {
         send(i);
     }
-    let interrupted = w.listen("hermes", &["--include-unread"]);
+    let interrupted = w.listen("hermes-1", &["--include-unread"]);
     let last = interrupted.take(5)[4]["id"].as_i64().unwrap();
     drop(interrupted);
     std::thread::scope(|s| {
         s.spawn(|| (15..40).for_each(send));
-        let resumed = w.listen("hermes", &["--after", &last.to_string()]);
-        let fresh = w.listen("hermes", &["--include-unread"]);
+        let resumed = w.listen("hermes-1", &["--after", &last.to_string()]);
+        let fresh = w.listen("hermes-1", &["--include-unread"]);
         let ids = |l: &Listener, n| l.take(n).iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
         assert_eq!(ids(&resumed, 35), (last + 1..=40).collect::<Vec<_>>());
         assert_eq!(ids(&fresh, 40), (1..=40).collect::<Vec<_>>());
     });
-    assert_eq!(w.ok(&["--as", "hermes", "inbox", "count"])["total"], 40);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "count"])["total"], 40);
 }
 
 /// A07, without subscriptions, which v0 does not have.
 #[test]
 fn only_explicit_actions_change_read_state() {
     let w = World::new("read");
-    w.team(&["atlas", "hermes"]);
-    let sent = w.send("atlas", "@hermes hi");
+    w.team(&["atlas-1", "hermes-1"]);
+    let sent = w.send("atlas-1", "@hermes-1 hi");
     assert_eq!(sent["inbox"], json!({ "unread": 0, "listening": false }));
-    w.listen("hermes", &["--include-unread"]).take(1);
+    w.listen("hermes-1", &["--include-unread"]).take(1);
     for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
-        assert_eq!(w.ok(&[&["--as", "hermes"], args].concat())["inbox"]["unread"], 1, "{args:?}");
+        assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
     }
-    let read = w.ok(&["--as", "hermes", "inbox", "read", "1"]);
+    let read = w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
     assert!(read["read_at"].is_string() && read["inbox"]["unread"] == 0);
-    assert_eq!(w.ok(&["--as", "hermes", "inbox", "unread", "1"])["inbox"]["unread"], 1);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "unread", "1"])["inbox"]["unread"], 1);
 }
 
 #[test]
 fn a_move_and_its_note_commit_together() {
     let w = World::new("move-note");
-    w.team(&["atlas", "hermes"]);
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
-    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T"]);
-    let move_note = ["--as", "atlas", "ticket", "move", "1", "Done", "--body-file", "-", "--idempotency-key", "handoff"];
-    let text = "@hermes ready to review\n\nSecond paragraph.";
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T"]);
+    let move_note = ["--as", "atlas-1", "ticket", "move", "1", "Done", "--body-file", "-", "--idempotency-key", "handoff"];
+    let text = "@hermes-1 ready to review\n\nSecond paragraph.";
     let preview = w.feed(&[&move_note[..], &["--dry-run"]].concat(), text);
     assert_eq!(preview.code, 0, "{}", preview.err);
     assert_eq!(preview.out["preview"]["column"], "Done");
-    assert_eq!(preview.out["preview"]["notified"], json!(["hermes"]));
-    let ticket = || w.ok(&["--as", "atlas", "ticket", "view", "1"]);
+    assert_eq!(preview.out["preview"]["notified"], json!(["hermes-1"]));
+    let ticket = || w.ok(&["--as", "atlas-1", "ticket", "view", "1"]);
     assert_eq!(ticket()["column"], "Backlog");
     assert_eq!(ticket()["comment_count"], 0);
 
@@ -397,18 +398,18 @@ fn a_move_and_its_note_commit_together() {
     assert_eq!(result.out["column"], "Done");
     assert_eq!(result.out["comment_id"], 1);
     assert_eq!(result.out["comment_count"], 1);
-    assert_eq!(result.out["notified"], json!(["hermes"]));
+    assert_eq!(result.out["notified"], json!(["hermes-1"]));
     assert_eq!(w.feed(&move_note, text).out, result.out);
     assert_eq!(ticket()["comment_count"], 1);
-    let inbox = w.ok(&["--as", "hermes", "inbox", "list", "--unread", "--full"]);
+    let inbox = w.ok(&["--as", "hermes-1", "inbox", "list", "--unread", "--full"]);
     let notifications = inbox["data"].as_array().unwrap();
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0]["source"]["ticket_id"], 1);
     assert_eq!(notifications[0]["content"], text);
 
-    let no_move = w.ok(&["--as", "atlas", "ticket", "move", "1", "Done", "--note", "Follow-up"]);
+    let no_move = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done", "--note", "Follow-up"]);
     assert_eq!(no_move["comment_count"], 2);
-    let history = w.ok(&["--as", "atlas", "ticket", "history", "1"]);
+    let history = w.ok(&["--as", "atlas-1", "ticket", "history", "1"]);
     let events = history["data"].as_array().unwrap().iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(events, ["created", "moved", "commented", "commented"]);
 }
@@ -416,26 +417,26 @@ fn a_move_and_its_note_commit_together() {
 #[test]
 fn write_previews_keep_ids_and_comments_default_to_newest() {
     let w = World::new("previews");
-    w.team(&["atlas", "hermes"]);
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     let long = "é".repeat(201);
-    let send = w.send("atlas", &long);
+    let send = w.send("atlas-1", &long);
     assert_eq!(send["id"], 1);
     assert_eq!(send["body"], "é".repeat(200));
     assert_eq!(send["truncated"], true);
     let schema = w.ok(&["schema", "message", "send"]);
     assert!(schema.to_string().contains("\"name\":\"full\""));
     let args = json!({ "channel": "general", "body": long, "full": true }).to_string();
-    let full_send = w.ok(&["--as", "atlas", "message", "send", "--json", &args]);
+    let full_send = w.ok(&["--as", "atlas-1", "message", "send", "--json", &args]);
     assert_eq!(full_send["body"], long);
     assert_eq!(full_send["truncated"], false);
-    let create = w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
+    let create = w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
     assert_eq!(create["id"], 1);
     assert_eq!(create["description"], "é".repeat(200));
     assert_eq!(create["truncated"], true);
-    assert_eq!(w.ok(&["--as", "atlas", "ticket", "view", "1"])["description"], long);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], long);
 
-    let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas", "ticket", "comment", "1", &long][..], extra].concat());
+    let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comment", "1", &long][..], extra].concat());
     let preview = comment(&["--dry-run"]);
     assert_eq!(preview["preview"]["truncated"], true);
     let first = comment(&[]);
@@ -445,7 +446,7 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(first["truncated"], true);
     assert_eq!(second["body"], long);
     assert_eq!(second["truncated"], false);
-    let comments = |extra: &[&str]| w.ok(&[&["--as", "atlas", "ticket", "comments", "1"][..], extra].concat());
+    let comments = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comments", "1"][..], extra].concat());
     let newest = comments(&["--limit", "1"]);
     assert_eq!(newest["data"][0]["id"], second["id"]);
     assert_eq!(newest["data"][0]["truncated"], true);
@@ -473,15 +474,15 @@ fn linked_transcripts_are_private_and_paginate_live() {
         assert_eq!(out.code, 0, "{args:?}: {}", out.err);
         out.out
     };
-    let view = || call(&["--as", "owner", "session", "view", "atlas"]);
+    let view = || call(&["--as", "owner", "session", "view", "atlas-1"]);
     assert!(view()["link"].is_null());
-    for actor in ["atlas", "reader"] {
-        assert_eq!(run(&["--as", actor, "session", "view", "atlas"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "read", "atlas", "--link-id", "unknown"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "entry", "atlas", "--link-id", "unknown", "--id", "0:0"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "unlink", "atlas", "--link-id", "unknown"]).code, 4);
+    for actor in ["atlas-1", "reader"] {
+        assert_eq!(run(&["--as", actor, "session", "view", "atlas-1"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "read", "atlas-1", "--link-id", "unknown"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "entry", "atlas-1", "--link-id", "unknown", "--id", "0:0"]).code, 4);
+        assert_eq!(run(&["--as", actor, "session", "unlink", "atlas-1", "--link-id", "unknown"]).code, 4);
     }
-    let code = call(&["--as", "atlas", "session", "link"]);
+    let code = call(&["--as", "atlas-1", "session", "link"]);
     let line = |role: &str, content: Value| json!({
         "type": role, "timestamp": lalia::store::stamp(chrono::Utc::now()),
         "message": { "role": role, "content": content },
@@ -498,7 +499,7 @@ fn linked_transcripts_are_private_and_paginate_live() {
     let first = line("assistant", json!([
         { "type": "thinking", "thinking": "" },
         { "type": "text", "text": "starting" },
-        { "type": "tool_use", "id": "shell-1", "name": "Bash", "input": { "command": "lalia --as atlas session link" } },
+        { "type": "tool_use", "id": "shell-1", "name": "Bash", "input": { "command": "lalia --as atlas-1 session link" } },
     ]));
     let older_attachment = json!({ "type": "attachment", "timestamp": "2000-01-01T00:00:00Z" });
     fs::write(&log, format!("{first}\n{}\n{older_attachment}\n", result(code.to_string()))).unwrap();
@@ -510,7 +511,7 @@ fn linked_transcripts_are_private_and_paginate_live() {
     let link = view()["link"].clone();
     assert_eq!(link["session"], "session-1");
     let link_id = link["id"].as_str().unwrap();
-    let read = |args: &[&str]| call(&[&["--as", "owner", "session", "read", "atlas", "--link-id", link_id][..], args].concat());
+    let read = |args: &[&str]| call(&[&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id][..], args].concat());
     let tail = read(&["--limit", "1"]);
     assert_eq!(tail["data"][0]["kind"], "result");
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
@@ -530,7 +531,7 @@ fn linked_transcripts_are_private_and_paginate_live() {
     let entry = &fresh["data"][0];
     assert_eq!(entry["size"], 6000);
     assert_eq!(entry["truncated"], true);
-    let full = call(&["--as", "owner", "session", "entry", "atlas", "--link-id", link_id, "--id", entry["id"].as_str().unwrap()]);
+    let full = call(&["--as", "owner", "session", "entry", "atlas-1", "--link-id", link_id, "--id", entry["id"].as_str().unwrap()]);
     assert_eq!(full["text"], long);
     for file in ["lalia.db", "lalia.db-wal"] {
         assert!(!fs::read(w.0.join(file)).unwrap().windows(100).any(|bytes| bytes == &long.as_bytes()[..100]));
@@ -540,58 +541,58 @@ fn linked_transcripts_are_private_and_paginate_live() {
     fs::rename(&log, project.join("old.jsonl")).unwrap();
     symlink(&outside, &log).unwrap();
     assert_eq!(view()["state"], "missing");
-    assert_eq!(run(&["--as", "owner", "session", "read", "atlas", "--link-id", link_id]).code, 5);
-    assert_eq!(call(&["--as", "owner", "session", "unlink", "atlas", "--link-id", link_id])["unlinked"], true);
-    assert_eq!(run(&["--as", "owner", "session", "read", "atlas", "--link-id", link_id]).code, 6);
+    assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 5);
+    assert_eq!(call(&["--as", "owner", "session", "unlink", "atlas-1", "--link-id", link_id])["unlinked"], true);
+    assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 6);
 }
 
 #[test]
 fn agent_administrators_cannot_read_transcripts() {
     let w = World::new("agent-admin");
     w.ok(&["auth", "register", "atlas"]);
-    w.ok(&["init", "atlas"]);
-    assert_eq!(w.ok(&["--as", "atlas", "auth", "whoami"])["user"]["admin"], true);
-    assert_eq!(w.run(&["--as", "atlas", "session", "view", "atlas"]).code, 4);
+    w.ok(&["init", "atlas-1"]);
+    assert_eq!(w.ok(&["--as", "atlas-1", "auth", "whoami"])["user"]["admin"], true);
+    assert_eq!(w.run(&["--as", "atlas-1", "session", "view", "atlas-1"]).code, 4);
 }
 
 #[test]
 fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let w = World::new("reset-passcode");
     let owner = w.ok(&["init", "owner"]);
-    let atlas = w.ok(&["auth", "register", "atlas", "--show-passcode"]);
+    let atlas = w.ok(&["auth", "register", "atlas"]);
     w.ok(&["auth", "register", "hermes"]);
     w.ok(&["auth", "register", "reader", "--human"]);
-    w.ok(&["--as", "atlas", "channel", "create", "general"]);
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
-    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T", "--assign", "atlas"]);
-    w.send("hermes", "@atlas keep this");
+    w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "atlas-1"]);
+    w.send("hermes-1", "@atlas-1 keep this");
     let session = w.0.join("second");
-    w.ok(&["auth", "login", "atlas", "--session-file", session.to_str().unwrap()]);
-    let profile = w.0.join("profiles/atlas.json");
+    w.ok(&["auth", "login", "atlas-1", "--session-file", session.to_str().unwrap()]);
+    let profile = w.0.join("profiles/atlas-1.json");
     let old_profile = std::fs::read(&profile).unwrap();
-    for who in ["hermes", "reader"] {
-        assert_eq!(w.run(&["--as", who, "admin", "user", "reset-passcode", "atlas"]).code, 4);
+    for who in ["hermes-1", "reader"] {
+        assert_eq!(w.run(&["--as", who, "admin", "user", "reset-passcode", "atlas-1"]).code, 4);
     }
-    let args = ["--as", "owner", "admin", "user", "reset-passcode", "atlas"];
+    let args = ["--as", "owner", "admin", "user", "reset-passcode", "atlas-1"];
     assert_eq!(w.run(&[&args[..], &["--fields", "user"]].concat()).code, 2);
-    assert_eq!(w.ok(&["--as", "atlas", "auth", "whoami"])["user"]["id"], atlas["user"]["id"]);
-    let waiting = w.command(&["--as", "atlas", "wait", "--type", "archive", "--timeout", "10"]).spawn().unwrap();
-    w.until("atlas is waiting", || w.listening_sessions("atlas") == 1);
+    assert_eq!(w.ok(&["--as", "atlas-1", "auth", "whoami"])["user"]["id"], atlas["user"]["id"]);
+    let waiting = w.command(&["--as", "atlas-1", "wait", "--type", "archive", "--timeout", "10"]).spawn().unwrap();
+    w.until("atlas-1 is waiting", || w.listening_sessions("atlas-1") == 1);
     let reset = w.ok(&args);
     let new = reset["passcode"].as_str().unwrap();
     assert_ne!(Some(new), atlas["passcode"].as_str());
     assert_eq!(reset["user"]["id"], atlas["user"]["id"]);
     assert_eq!(reset["user"]["signed_in"], false);
     assert_eq!(finish(waiting).code, 3);
-    assert_eq!(w.run(&["--as", "atlas", "auth", "whoami"]).code, 3);
+    assert_eq!(w.run(&["--as", "atlas-1", "auth", "whoami"]).code, 3);
     let other = w.command(&["auth", "whoami"]).env("LALIA_SESSION_FILE", session).spawn().unwrap();
     assert_eq!(finish(other).code, 3);
     assert_eq!(std::fs::read(&profile).unwrap(), old_profile, "the reset does not save its passcode to the target's profile");
     let login = |who, passcode| w.feed(&["auth", "login", who, "--passcode-stdin"], passcode);
-    assert_eq!(login("atlas", atlas["passcode"].as_str().unwrap()).code, 3);
-    assert_eq!(login("atlas", new).code, 0);
-    assert_eq!(w.ok(&["--as", "atlas", "ticket", "view", "1"])["assignee"], "atlas");
-    assert_eq!(w.ok(&["--as", "atlas", "inbox", "view", "1"])["content"], "@atlas keep this");
+    assert_eq!(login("atlas-1", atlas["passcode"].as_str().unwrap()).code, 3);
+    assert_eq!(login("atlas-1", new).code, 0);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["assignee"], "atlas-1");
+    assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "view", "1"])["content"], "@atlas-1 keep this");
     for file in ["lalia.db", "lalia.db-wal", "daemon.log"] {
         let file = std::fs::read(w.0.join(file)).unwrap();
         assert!(!file.windows(new.len()).any(|bytes| bytes == new.as_bytes()));
@@ -600,7 +601,7 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     assert_eq!(w.run(&["recover-admin", "owner", "--confirm"]).code, 6, "recovery must acquire the daemon lock");
     w.ok(&["stop"]);
     assert_eq!(w.run(&["recover-admin", "owner"]).code, 2);
-    assert_eq!(w.run(&["recover-admin", "atlas", "--confirm"]).code, 4);
+    assert_eq!(w.run(&["recover-admin", "atlas-1", "--confirm"]).code, 4);
     let recovered = w.ok(&["recover-admin", "owner", "--confirm"]);
     assert_eq!(w.ok(&["status"])["running"], false);
     assert_eq!(w.run(&["--as", "owner", "auth", "whoami"]).code, 3);
@@ -616,25 +617,25 @@ fn an_agent_administrator_cannot_reset_passcodes() {
     let w = World::new("reset-agent-admin");
     w.ok(&["auth", "register", "atlas"]);
     w.ok(&["auth", "register", "reader", "--human"]);
-    w.ok(&["init", "atlas"]);
-    assert_eq!(w.run(&["--as", "atlas", "admin", "user", "reset-passcode", "reader"]).code, 4);
+    w.ok(&["init", "atlas-1"]);
+    assert_eq!(w.run(&["--as", "atlas-1", "admin", "user", "reset-passcode", "reader"]).code, 4);
     w.ok(&["stop"]);
-    assert_eq!(w.run(&["recover-admin", "atlas", "--confirm"]).code, 4);
+    assert_eq!(w.run(&["recover-admin", "atlas-1", "--confirm"]).code, 4);
 }
 
 /// A13
 #[test]
 fn text_round_trips_and_bad_input_writes_nothing() {
     let w = World::new("input");
-    w.team(&["atlas", "hermes"]);
-    let text = "# Title\n\n- \"quoted\" `code` $HOME \\ \u{1f980}\n\n```\n@hermes\n```\n\ttabs  \n";
-    let sent = w.feed(&["--as", "atlas", "message", "send", "general", "--body-file", "-"], text);
+    w.team(&["atlas-1", "hermes-1"]);
+    let text = "# Title\n\n- \"quoted\" `code` $HOME \\ \u{1f980}\n\n```\n@hermes-1\n```\n\ttabs  \n";
+    let sent = w.feed(&["--as", "atlas-1", "message", "send", "general", "--body-file", "-"], text);
     assert_eq!(sent.code, 0, "{}", sent.err);
-    assert_eq!(w.ok(&["--as", "hermes", "message", "view", "1"])["body"], text);
+    assert_eq!(w.ok(&["--as", "hermes-1", "message", "view", "1"])["body"], text);
     assert_eq!(sent.out["notified"], json!([]));
     let by_json = json!({ "channel": "general", "body": text }).to_string();
-    assert_eq!(w.feed(&["--as", "atlas", "message", "send", "--json", "-"], &by_json).out["body"], text);
-    assert_eq!(w.ok(&["--as", "atlas", "message", "send", "general", "--dashes first", "--dry-run"])["preview"]["body"], "--dashes first");
+    assert_eq!(w.feed(&["--as", "atlas-1", "message", "send", "--json", "-"], &by_json).out["body"], text);
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "send", "general", "--dashes first", "--dry-run"])["preview"]["body"], "--dashes first");
 
     for (args, input) in [
         (&["message", "send", "--json", "-"][..], "{\"channel\": \"general\", "),
@@ -649,19 +650,19 @@ fn text_round_trips_and_bad_input_writes_nothing() {
         (&["inbox", "list", "--type", "vote"], ""),
         (&["nonsense"], ""),
     ] {
-        let o = w.feed(&[&["--as", "atlas"], args].concat(), input);
+        let o = w.feed(&[&["--as", "atlas-1"], args].concat(), input);
         assert_eq!((o.code, o.err["error"]["code"].as_str(), &o.out), (2, Some("INVALID_INPUT"), &json!("")), "{args:?}: {}", o.err);
     }
-    assert_eq!(w.ok(&["--as", "atlas", "message", "list", "general"])["data"].as_array().unwrap().len(), 2);
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "list", "general"])["data"].as_array().unwrap().len(), 2);
 }
 
 #[test]
 fn connection_failures_are_reported() {
     let w = World::new("nowhere");
-    w.team(&["atlas"]);
-    let gone = finish(w.command(&["--as", "atlas", "channel", "list"]).env("LALIA_URL", "http://127.0.0.1:1").spawn().unwrap());
+    w.team(&["atlas-1"]);
+    let gone = finish(w.command(&["--as", "atlas-1", "channel", "list"]).env("LALIA_URL", "http://127.0.0.1:1").spawn().unwrap());
     assert_eq!((gone.code, gone.err["error"]["retryable"].as_bool()), (8, Some(true)));
-    let away = finish(w.command(&["--as", "atlas", "channel", "list"]).env("LALIA_URL", "http://example.com:80").spawn().unwrap());
+    let away = finish(w.command(&["--as", "atlas-1", "channel", "list"]).env("LALIA_URL", "http://example.com:80").spawn().unwrap());
     assert_eq!(away.code, 2, "a session must never be sent off this machine");
 }
 
@@ -673,11 +674,10 @@ fn the_web_api_refuses_other_origins() {
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_string();
     let host = url.strip_prefix("http://").unwrap().to_string();
     let port = host.split(':').nth(1).unwrap().to_string();
-    let status = |method: &str, path: &str, headers: &[(&str, &str)]| {
+    let send = |method: &str, path: &str, headers: &[(&str, &str)], body: &str| {
         let mut all: BTreeMap<&str, &str> = BTreeMap::from([("Host", host.as_str()), ("Content-Type", "application/json"), ("Connection", "close")]);
         all.extend(headers.iter().copied());
         let head: String = all.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-        let body = if path == "/api/v1/auth.register" { r#"{"username":"mallory"}"# } else { "{}" };
         let mut s = TcpStream::connect(&host).unwrap();
         write!(s, "{method} {path} HTTP/1.1\r\n{head}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut text = String::new();
@@ -685,6 +685,7 @@ fn the_web_api_refuses_other_origins() {
         text.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
     };
     let register = "/api/v1/auth.register";
+    let status = |method: &str, path: &str, headers: &[(&str, &str)]| send(method, path, headers, if path == register { r#"{"role":"mallory"}"# } else { "{}" });
     let rebound = format!("evil.example:{port}");
     for (path, headers) in [
         (register, &[("Host", rebound.as_str())][..]),
@@ -702,8 +703,14 @@ fn the_web_api_refuses_other_origins() {
     assert_eq!(status("POST", register, &[("Content-Type", "text/plain")]), 400);
     assert_eq!(status("POST", "/api/v1/inbox.list", &[]), 401);
     assert_eq!(status("GET", "/api/events", &[]), 401);
-    assert_eq!(w.ok(&["--as", "atlas", "user", "list"])["data"].as_array().unwrap().len(), 1, "nothing got through");
-    assert_eq!(status("POST", register, &[("Origin", &url), ("Sec-Fetch-Site", "same-origin")]), 200);
+    assert_eq!(w.ok(&["--as", "atlas-1", "user", "list"])["data"].as_array().unwrap().len(), 1, "nothing got through");
+    let same = [("Origin", url.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    assert_eq!(status("POST", register, &same), 200);
+    // Lalia chooses an agent's username; a person signing up in the web app chooses their own.
+    assert_eq!(send("POST", register, &same, r#"{"username":"mallory"}"#), 400);
+    assert_eq!(send("POST", register, &same, r#"{"username":"ada","human":true}"#), 200);
+    let names: Vec<_> = w.ok(&["--as", "atlas-1", "user", "list"])["data"].as_array().unwrap().iter().map(|u| u["username"].clone()).collect();
+    assert_eq!(names, [json!("atlas-1"), json!("mallory-1"), json!("ada")]);
 }
 
 #[test]
@@ -724,7 +731,7 @@ fn one_administrator_is_made_on_purpose() {
 #[test]
 fn wait_keeps_its_deadline_whatever_the_daemon_does() {
     let w = World::new("deadline");
-    w.team(&["atlas"]);
+    w.team(&["atlas-1"]);
     for (stalls, seconds) in [(false, "1"), (true, "1"), (true, "2"), (false, "0")] {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.local_addr().unwrap());
@@ -747,7 +754,7 @@ fn wait_keeps_its_deadline_whatever_the_daemon_does() {
             }
         });
         let started = Instant::now();
-        let mut waiting = w.command(&["--as", "atlas", "wait", "--timeout", seconds]).env("LALIA_URL", &url).spawn().unwrap();
+        let mut waiting = w.command(&["--as", "atlas-1", "wait", "--timeout", seconds]).env("LALIA_URL", &url).spawn().unwrap();
         while waiting.try_wait().unwrap().is_none() {
             if started.elapsed() > Duration::from_secs(8) {
                 let _ = waiting.kill();
@@ -769,50 +776,67 @@ fn wait_keeps_its_deadline_whatever_the_daemon_does() {
 #[test]
 fn a_replay_keeps_what_was_unread_when_it_began() {
     let w = World::new("steady");
-    let writers = ["atlas", "iris", "nora", "leo", "kai", "oris"];
-    w.team(&[&writers[..], &["hermes"]].concat());
-    w.ok(&["--as", "atlas", "board", "create", "Launch"]);
-    w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T"]);
+    let writers = ["atlas-1", "iris-1", "nora-1", "leo-1", "kai-1", "oris-1"];
+    w.team(&[&writers[..], &["hermes-1"]].concat());
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T"]);
     // More than a page, and more than a pipe holds, so the listener stalls in the first page.
-    let long = format!("@hermes {}", "x".repeat(2000));
+    let long = format!("@hermes-1 {}", "x".repeat(2000));
     for i in 0..58 {
         let who = writers[i % writers.len()];
         w.send(who, &long);
         w.ok(&["--as", who, "ticket", "comment", "1", &long]);
     }
-    let batch = w.ok(&["--as", "hermes", "wait"]);
+    let batch = w.ok(&["--as", "hermes-1", "wait"]);
     for group in batch["groups"].as_array().unwrap() {
         let notifications = group["notifications"].as_array().unwrap();
         assert_eq!(notifications.len(), 58, "wait is not limited to a page");
         assert_eq!(notifications[0]["content"], long);
     }
-    let mut listener = w.command(&["--as", "hermes", "listen", "--include-unread"]).spawn().unwrap();
+    let mut listener = w.command(&["--as", "hermes-1", "listen", "--include-unread"]).spawn().unwrap();
     let mut out = BufReader::new(listener.stdout.take().unwrap());
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(w.ok(&["--as", "hermes", "inbox", "read-all"])["marked"], 116);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "read-all"])["marked"], 116);
     let (tx, lines) = channel();
     std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
     let listener = Listener { child: listener, lines };
     assert_eq!(listener.take(115).last().unwrap()["id"], 116);
 }
 
-/// What an agent prints ends up in its transcript.
+/// Lalia names a new agent after its role and tells it who it is.
 #[test]
-fn an_agents_passcode_is_saved_but_not_shown() {
+fn registration_names_agents_by_role_and_shows_the_passcode() {
     let w = World::new("quiet");
-    let saved = || serde_json::from_slice::<Value>(&std::fs::read(w.0.join("profiles/atlas.json")).unwrap()).unwrap()["passcode"].as_str().unwrap().to_string();
-    let quiet = w.ok(&["auth", "register", "atlas"]);
-    assert_eq!((&quiet["passcode"], &quiet["passcode_saved_in"]), (&Value::Null, &json!(w.0.join("profiles/atlas.json"))));
-    assert!(!quiet.to_string().contains(&saved()));
-    let rotated = w.ok(&["--as", "atlas", "auth", "rotate"]);
-    assert_eq!(rotated["passcode"], Value::Null);
-    assert_eq!(w.ok(&["--as", "atlas", "auth", "rotate", "--show-passcode"])["passcode"], json!(saved()));
-    // Shown when asked for, when it is the only copy, and to people, who sign in elsewhere.
-    for args in [&["auth", "register", "hermes", "--show-passcode"][..], &["auth", "register", "iris", "--no-profile"], &["auth", "register", "bob", "--human"], &["init", "nico"]] {
-        assert!(w.ok(args)["passcode"].is_string(), "{args:?}");
+    let file = |name: &str| w.0.join(format!("profiles/{name}.json"));
+    let saved = |name: &str| serde_json::from_slice::<Value>(&std::fs::read(file(name)).unwrap()).unwrap()["passcode"].as_str().unwrap().to_string();
+    let first = w.ok(&["auth", "register", "engineer", "--note", "API work"]);
+    let second = w.ok(&["auth", "register", "Engineer"]);
+    for (made, name) in [(&first, "engineer-1"), (&second, "engineer-2")] {
+        assert_eq!((&made["username"], &made["user"]["username"], &made["profile"]), (&json!(name), &json!(name), &json!(name)));
+        assert_eq!((&made["passcode"], &made["passcode_saved_in"]), (&json!(saved(name)), &json!(file(name))));
+        assert!(made["next"]["run_in_background"].as_str().unwrap().ends_with(&format!("--as {name} wait")));
     }
+    assert_eq!(w.ok(&["auth", "register", "reviewer"])["username"], "reviewer-1");
+    let mut profiles: Vec<_> = w.ok(&["profiles"])["data"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    profiles.sort();
+    assert_eq!(profiles, ["engineer-1", "engineer-2", "reviewer-1"]);
+    // An agent cannot choose its username.
+    for args in [&["auth", "register", "engineer-7"][..], &["auth", "register", "everyone"], &["auth", "register", "engineer", "--show-passcode"]] {
+        assert_eq!(w.run(args).code, 2, "{args:?}");
+    }
+    // A rotation keeps an agent's passcode out of its transcript unless asked.
+    assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate"])["passcode"], Value::Null);
+    assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate", "--show-passcode"])["passcode"], json!(saved("engineer-1")));
+    let bare = w.ok(&["auth", "register", "engineer", "--no-profile"]);
+    assert_eq!((&bare["username"], &bare["profile"], bare["passcode"].is_string()), (&json!("engineer-3"), &Value::Null, true));
+    assert!(!file("engineer-3").exists());
+    // People keep the exact name they ask for.
+    let person = w.ok(&["auth", "register", "engineer-9", "--human"]);
+    assert_eq!((&person["username"], person["passcode"].is_string()), (&json!("engineer-9"), true));
+    assert_eq!(w.ok(&["auth", "register", "engineer"])["username"], "engineer-10");
+    assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
     // When the profile cannot be written, the passcode is the only copy.
     std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o500)).unwrap();

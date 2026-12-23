@@ -219,7 +219,9 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
     let result = blocking(move || {
         let text = |name: &str| input[name].as_str().ok_or_else(|| invalid(format!("`{name}` is required.")));
         Ok(match op.as_str() {
-            "auth.register" => credentials(store.register(text("username")?, input["human"] == true)?),
+            "auth.register" if input["human"] == true => credentials(store.register(text("username")?, true)?),
+            "auth.register" if !input["username"].is_null() => return Err(invalid("An agent gives its `role`, and Lalia chooses the username.")),
+            "auth.register" => credentials(store.register_role(text("role")?)?),
             "auth.login" => credentials(store.login(text("username")?, text("passcode")?)?),
             "auth.logout" => store.logout(&store.authenticate(token.as_deref())?)?,
             "auth.rotate" => credentials(store.rotate(&store.authenticate(token.as_deref())?)?),
