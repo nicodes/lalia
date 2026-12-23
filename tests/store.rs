@@ -92,6 +92,7 @@ const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
+const DOWNGRADE_PRS: &str = "DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
@@ -183,6 +184,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
+    w.sql(DOWNGRADE_PRS);
     w.sql("PRAGMA user_version = 9; DROP TRIGGER message_text_immutable");
     assert!(w.store.db().execute("DELETE FROM notifications", []).is_err(), "even raw SQL cannot delete an inbox entry");
 
@@ -385,6 +387,7 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_MEMBERS);
+    w.sql(DOWNGRADE_PRS);
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);
@@ -429,6 +432,7 @@ fn upgrade_uses_the_current_channel_name_to_find_general() {
     let atlas = w.agent("atlas");
     let old = atlas.ok("channel.view", json!({ "channel": "general" }));
     let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
+    w.sql(DOWNGRADE_PRS);
     w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
            WHERE name = 'general'; DROP TABLE subscriptions; DROP TABLE subscription_batches; PRAGMA user_version = 14;");
     let token = atlas.1.clone();
@@ -665,7 +669,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
         ] {
             let denied = person.err(op, args);
             assert_eq!(denied.code, "FORBIDDEN", "{op}");
-            assert!(denied.message.contains("main agent"));
+            assert!(denied.message.contains("Human accounts have no inbox"));
         }
         assert!(person.ok("board.list", json!({})).get("inbox").is_none());
     }
@@ -674,7 +678,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     assert_eq!(sent["notified"], json!(["hermes"]));
     assert_eq!(sent["unresolved_mentions"], json!(["missing"]));
     assert_eq!(sent["undeliverable_mentions"], json!(["owner", "reader"]));
-    assert!(sent["delivery_hint"].as_str().unwrap().contains("main agent"));
+    assert_eq!(sent["delivery_hint"], "People have no inbox.");
     assert_eq!(w.count("notifications"), 1);
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
     assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 1);
@@ -690,8 +694,8 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
 
     let activity = reader.ok("user.activity", json!({}));
     assert!(activity["data"].as_array().unwrap().iter().any(|item| item["message_id"] == sent["id"] && item["actor"] == "atlas"));
-    assert!(atlas.err("ticket.assign", json!({ "id":1, "username":"reader" })).message.contains("main agent"));
-    assert!(atlas.err("ticket.create", json!({ "board":"Launch", "title":"Another", "assign":"owner" })).message.contains("main agent"));
+    assert!(atlas.err("ticket.assign", json!({ "id":1, "username":"reader" })).message.contains("cannot be assigned tickets"));
+    assert!(atlas.err("ticket.create", json!({ "board":"Launch", "title":"Another", "assign":"owner" })).message.contains("cannot be assigned tickets"));
     let handoff = atlas.ok("ticket.move", json!({ "id": 1, "column": "Done", "note": "@owner finished" }));
     assert_eq!(handoff["undeliverable_mentions"], json!(["owner"]));
     assert_eq!(w.count("notifications"), 1);
@@ -715,6 +719,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
+    w.sql(DOWNGRADE_PRS);
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 7;");
     let w = w.reopen();
     let (legacy, atlas) = (User(&w, legacy_token), User(&w, atlas_token));
@@ -778,7 +783,7 @@ fn ticket_work_reads_the_common_git_dir_and_never_replays_a_commit() {
     ] {
         assert_eq!(atlas.err("ticket.work.set", invalid).code, "INVALID_INPUT");
     }
-    let set = json!({ "id": 1, "repo": worktree, "branch": "feature/topic", "pr": "https://example.org/pull/1", "idempotency_key": "work" });
+    let set = json!({ "id": 1, "repo": worktree, "branch": "feature/topic", "idempotency_key": "work" });
     assert_eq!(owner.err("ticket.work.set", set.clone()).code, "FORBIDDEN");
     let saved = atlas.ok("ticket.work.set", set.clone());
     assert!(saved.get("commit").is_none());
@@ -807,20 +812,86 @@ fn ticket_work_reads_the_common_git_dir_and_never_replays_a_commit() {
     atlas.ok("ticket.archive", ticket.clone());
     assert_eq!(atlas.err("ticket.work.clear", ticket.clone()).code, "CONFLICT");
     atlas.ok("ticket.restore", ticket.clone());
-    let pr = atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/2" }));
-    assert_eq!(view()["pr"], pr["pr"]);
-    assert!(view()["state"].is_null());
+    let pr = "https://example.org/pull/2";
+    atlas.ok("ticket.pr", json!({ "id": 1, "add": pr }));
+    assert_eq!(view()["branch"], "feature/topic");
     atlas.ok("ticket.work.clear", ticket.clone());
-    assert!(view()["pr"].is_null());
-    atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/3" }));
+    assert!(view()["branch"].is_null());
+    assert_eq!(atlas.ok("ticket.view", ticket.clone())["prs"], json!([pr]));
     owner.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
-    assert!(view()["pr"].is_null());
+    assert_eq!(atlas.ok("ticket.view", ticket.clone())["prs"], json!([]));
     let replayed = atlas.ok("ticket.work.set", set);
-    assert!(replayed["repo"].is_null() && replayed["branch"].is_null() && replayed["pr"].is_null());
+    assert!(replayed["repo"].is_null() && replayed["branch"].is_null());
     let history = atlas.ok("ticket.history", ticket);
     for event in history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "work_set") {
         assert_eq!(event["data"], json!({ "branch": null, "pr": null }));
     }
+}
+
+#[test]
+fn pull_request_lists_are_independent_of_branch_data_and_report_changes() {
+    let w = World::new("ticket-prs");
+    let (atlas, reader, owner) = (w.agent("atlas"), w.agent("reader"), w.admin("owner"));
+    let one = "https://example.org/pull/1";
+    let two = "http://example.net/review/two?path=a,b#diff";
+    let three = "https://example.org/pull/3";
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let first = atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pine work", "pr": [one, two, one] }));
+    assert_eq!(first["prs"], json!([one, two]));
+    let second = atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Other work" }));
+    assert_eq!(second["prs"], json!([]));
+    let scope = json!({ "id": 1 });
+    reader.ok("ticket.subscribe", scope.clone());
+    let changed = atlas.ok("ticket.pr", json!({ "id": 1, "add": [three, three], "remove": one }));
+    assert_eq!(changed["prs"], json!([two, three]));
+    assert!(reader.inbox().is_empty(), "the pull request change is only batched for subscribers");
+    assert_eq!(atlas.ok("ticket.pr", json!({ "id": 1, "add": three, "remove": one }))["prs"], changed["prs"]);
+    for address in ["ftp://example.org/pull/2", "https://user:secret@example.org/pull/2", "https:///pull/2"] {
+        assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": [one, address] })).code, "INVALID_INPUT");
+    }
+    assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": two, "remove": two })).code, "INVALID_INPUT");
+    let found = atlas.ok("ticket.list", json!({ "pr": two }));
+    assert_eq!(found["data"].as_array().unwrap().len(), 1);
+    assert_eq!(found["data"][0]["prs"], changed["prs"]);
+    let found = atlas.ok("ticket.search", json!({ "pr": two, "query": "Pine" }));
+    assert_eq!(found["data"][0]["id"], 1);
+    let history = atlas.ok("ticket.history", scope.clone());
+    let events: Vec<_> = history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "prs_changed").collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["data"], json!({ "added": [three], "removed": [one] }));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "The related work is ready" }));
+    let notice = reader.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(notice["data"][0]["reasons"], json!(["subscription"]));
+    assert_eq!(notice["data"][0]["changes"][0]["type"], "prs_changed");
+    atlas.ok("ticket.archive", scope.clone());
+    assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": one })).code, "CONFLICT");
+    owner.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
+    assert_eq!(atlas.ok("ticket.view", scope.clone())["prs"], json!([]));
+    assert!(!atlas.ok("ticket.history", scope).to_string().contains("example."));
+}
+
+#[test]
+fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
+    let w = World::new("ticket-prs-upgrade");
+    let atlas = w.agent("atlas");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Branch and pull request" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pull request only" }));
+    w.sql("DROP TABLE ticket_work; DROP TABLE ticket_prs;");
+    w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
+    w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
+           INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://example.org/pull/2');
+           PRAGMA user_version = 16;");
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["prs"], json!(["https://example.org/pull/1"]));
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 2 }))["prs"], json!(["https://example.org/pull/2"]));
+    let branch = atlas.ok("ticket.work.view", json!({ "id": 1 }));
+    assert_eq!(branch["branch"], "feature");
+    assert_eq!(branch["repo"], "/fixture");
+    assert!(branch.get("pr").is_none());
+    assert!(atlas.ok("ticket.work.view", json!({ "id": 2 }))["branch"].is_null());
 }
 
 /// A08
@@ -1083,6 +1154,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
         db.execute_batch(DROP_TICKET_PEOPLE).unwrap();
         db.execute_batch(DROP_AGENT_FIELDS).unwrap();
+        db.execute_batch(DOWNGRADE_PRS).unwrap();
         db.execute_batch(DROP_LATER_TABLES).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
@@ -1095,7 +1167,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 19);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1619,6 +1691,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     w.sql(DROP_ARCHIVE_FIELDS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
+    w.sql(DOWNGRADE_PRS);
     w.sql(DROP_LATER_TABLES);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
         UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';

@@ -32,6 +32,9 @@ pub fn main() -> i32 {
             if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
                 error = error.with("try", "lalia ticket view <id>");
             }
+            if text.contains("unexpected argument '--pr'") && text.contains("Usage: lalia ticket work set ") {
+                error = error.with("try", "lalia ticket pr <id> --add <address>");
+            }
             return fail(&error);
         }
     };
@@ -91,7 +94,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
     let mut notes = Vec::new();
     if c.agent_only() {
-        notes.push("For agents. People read Lalia and work through their main agent.".to_owned());
+        notes.push("For agent accounts.".to_owned());
     }
     if let Some(order) = c.list_order() {
         let size = match c.cli_limit() {
