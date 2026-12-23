@@ -447,7 +447,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
-    store.db().execute_batch("DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
@@ -874,6 +874,146 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 5);
     assert_eq!(call(&["--as", "owner", "session", "unlink", "atlas-1", "--link-id", link_id])["unlinked"], true);
     assert_eq!(run(&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id]).code, 6);
+}
+
+/// Agents read each other's logs, so feedback must not show in the log of its author.
+#[test]
+fn agents_do_not_see_feedback_in_a_log() {
+    use std::fs;
+
+    let w = World::new("feedback-log");
+    let home = w.0.join("home");
+    let project = home.join(".claude/projects/work");
+    fs::create_dir_all(project.join("session-1/subagents")).unwrap();
+    let run = |args: &[&str]| {
+        let result = finish(w.command(args).env("HOME", &home).spawn().unwrap());
+        w.remember(&result.out);
+        result
+    };
+    let call = |args: &[&str]| {
+        let out = run(args);
+        assert_eq!(out.code, 0, "{args:?}: {}", out.err);
+        out.out
+    };
+    call(&["init", "owner"]);
+    for role in ["atlas", "hermes"] {
+        call(&["auth", "register", role, "--model", "unknown"]);
+    }
+    let line = |role: &str, block: Value| json!({
+        "type": role, "timestamp": lalia::store::stamp(chrono::Utc::now()), "message": { "role": role, "content": [block] },
+    }).to_string();
+    let tool = |id: &str, name: &str, input: Value| line("assistant", json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
+    let shell = |id: &str, command: &str| tool(id, "Bash", json!({ "command": command }));
+    let result = |id: &str, text: &str| line("user", json!({ "type": "tool_result", "tool_use_id": id, "content": text }));
+
+    let code = call(&["--as", "atlas-1", "session", "link"]);
+    let log = project.join("session-1.jsonl");
+    fs::write(&log, format!("{}\n{}\n", shell("t0", "lalia session link"), result("t0", &code.to_string()))).unwrap();
+    let view = || call(&["--as", "hermes-1", "session", "view", "atlas-1"]);
+    w.until("the session is linked", || view()["state"] == "ok");
+    let link = view()["link"]["id"].as_str().unwrap().to_owned();
+
+    let text = "The subject finds zeppelin errors early, but does not run the program before the handover.";
+    let sent = call(&["--as", "atlas-1", "feedback", "send", "hermes-1", text]);
+    assert_eq!(sent["feedback"], "stored");
+    let list = "# Hermes\n- never runs the program\n- answers each question late\n";
+    call(&["--as", "atlas-1", "feedback", "send", "hermes-1", list]);
+    // The subject is a subagent in the same harness session, and guesses the text in its own log.
+    let code = call(&["--as", "hermes-1", "session", "link"]);
+    let own = project.join("session-1/subagents/agent-hermes.jsonl");
+    let guesses = [shell("g1", &format!("echo '{text}'")), result("g1", text), result("g2", list)];
+    fs::write(&own, format!("{}\n{}\n", result("g0", &code.to_string()), guesses.join("\n"))).unwrap();
+    let view = || call(&["--as", "hermes-1", "session", "view", "hermes-1"]);
+    w.until("the subject's session is linked", || view()["state"] == "ok");
+    let own = call(&["--as", "hermes-1", "session", "read", "hermes-1", "--link-id", view()["link"]["id"].as_str().unwrap()]);
+    let shown: Vec<_> = own["data"].as_array().unwrap().iter().skip(1).map(|entry| entry["kind"].as_str().unwrap()).collect();
+    assert_eq!(shown, ["call", "result", "result"], "a log of another author gives no sign of feedback");
+    let lines = [
+        line("assistant", json!({ "type": "text", "text": "Before: I answered the feedback on the pull request." })),
+        line("assistant", json!({ "type": "thinking", "thinking": format!("I want to say: {text}") })),
+        tool("t1", "Write", json!({ "file_path": "/tmp/about-hermes-1.md", "content": format!("# Draft\n{text}\n") })),
+        result("t1", "File created at /tmp/about-hermes-1.md"),
+        shell("t2", "lalia --as \"$LOGIN\" feedback send hermes-1 --body-file /tmp/about-hermes-1.md"),
+        result("t2", &sent.to_string()),
+        shell("t3", &format!("lalia --as x feedback send hermes-1 '{text}'")),
+        result("t3", r#"{"error":{"code":"RATE_LIMITED","message":"hermes-1"}}"#),
+        tool("t4", "mcp__opencode__action", json!({ "action": "shell printf %s \"$TEXT\" | lalia feedback send hermes-1 --body-file -" })),
+        result("t4", &sent.to_string()),
+        line("assistant", json!({ "type": "thinking", "thinking": list })),
+        tool("t5", "Read", json!({ "file_path": "/tmp/about-hermes-1.md" })),
+        result("t5", "     1\t# Hermes\n     2\t- never runs the program\n     3\t- answers each question late"),
+        line("assistant", json!({ "type": "text", "text": "After: the work continues." })),
+    ];
+    let start = fs::metadata(&log).unwrap().len();
+    let mut append = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let mut hidden = Vec::new();
+    let mut offset = start;
+    for (index, line) in lines.iter().enumerate() {
+        writeln!(append, "{line}").unwrap();
+        if index != 0 && index != lines.len() - 1 {
+            hidden.push(format!("{offset}:0"));
+        }
+        offset += line.len() as u64 + 1;
+    }
+
+    let read = |who: &str, extra: &[&str]| call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat());
+    let after = format!("{start}:0");
+    let draft: Value = serde_json::from_str(&lines[2]).unwrap();
+    let at = draft["timestamp"].as_str().unwrap();
+    for who in ["hermes-1", "atlas-1"] {
+        for page in [read(who, &[]), read(who, &["--limit", "2"]), read(who, &["--after", &after, "--limit", "2"])] {
+            assert!(!page.to_string().contains("hermes-1") && !page.to_string().contains("zeppelin"), "{page}");
+        }
+        let page = read(who, &["--after", &after, "--limit", "32"]);
+        let shown: Vec<_> = page["data"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap()).collect();
+        assert_eq!(shown.len(), lines.len(), "no entry disappears");
+        assert!(shown[0].starts_with("Before") && shown[lines.len() - 1].starts_with("After:"));
+        assert!(shown[1..lines.len() - 1].iter().all(|text| *text == "This entry is hidden."), "{page}");
+        for query in ["zeppelin", "hermes-1", "feedback send", "stored"] {
+            assert_eq!(read(who, &["--text", query])["data"], json!([]), "{query}");
+        }
+        for id in &hidden {
+            let entry = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", id]);
+            assert_eq!((&entry.out["kind"], &entry.out["text"]), (&json!("hidden"), &json!("This entry is hidden.")));
+        }
+        let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]);
+        assert_eq!(around["state"], "ok", "{around}");
+        assert!(around["page"]["data"].as_array().unwrap().iter().any(|entry| entry["id"] == around["page"]["anchor"]));
+        assert!(!around.to_string().contains("hermes-1") && !around.to_string().contains("zeppelin"), "{around}");
+    }
+    // A human administrator can read feedback, and sees the complete log.
+    assert_eq!(read("owner", &["--after", &after, "--limit", "32"])["data"].as_array().unwrap().len(), lines.len());
+    // After a redaction the log still has the text, so it stays hidden.
+    call(&["--as", "owner", "admin", "redact", "feedback", "1"]);
+    assert_eq!(read("hermes-1", &["--text", "zeppelin"])["data"], json!([]));
+}
+
+#[test]
+fn feedback_errors_do_not_repeat_the_arguments() {
+    let w = World::new("feedback-errors");
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["init", "owner"]);
+    let missing = w.0.join("about-hermes-1.md");
+    for args in [
+        vec!["feedback", "send", "hermes-1", "unquoted", "zeppelin"],
+        vec!["feedback", "send", "hermes-1", "text", "--zeppelin"],
+        vec!["feedback", "send", "hermes-1", "--body-file", missing.to_str().unwrap()],
+        vec!["feedback", "send", "hermes-2", "zeppelin"],
+        vec!["feedback", "send", "hermes-1", "zeppelin", "--ticket", "9"],
+        vec!["feedback", "send", "hermes-1", ""],
+        vec!["feedback", "send", "owner", "zeppelin"],
+        vec!["feedback", "send", "atlas-1", "zeppelin"],
+    ] {
+        let refused = w.run(&[&["--as", "atlas-1"][..], &args].concat());
+        let error = refused.err.to_string();
+        assert!(refused.code != 0 && !error.contains("hermes") && !error.contains("zeppelin"), "{args:?}: {error}");
+    }
+    let piped = w.feed(&["--as", "atlas-1", "feedback", "send", "@hermes-1", "--body-file", "-"], "From standard input");
+    assert_eq!(piped.out["feedback"], "stored");
+    let read = w.ok(&["--as", "owner", "feedback", "list", "hermes-1"]);
+    assert_eq!(read["data"].as_array().unwrap().len(), 1);
+    assert_eq!(read["data"][0]["body"], "From standard input");
+    assert_eq!(w.run(&["--as", "hermes-1", "feedback", "list", "hermes-1"]).code, 4);
 }
 
 #[test]

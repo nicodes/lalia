@@ -1,0 +1,159 @@
+//! Keep feedback out of the logs that agents read.
+use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::Entry;
+
+/// A command, a script or an HTTP path that sends feedback, also with options in between.
+static SEND: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?:\\*"[^"]*"|'[^']*'|[^ \t\r\n"'])+"#;
+    Regex::new(&format!(r#"(?-u:\b)feedback["'\\,. \t\r\n]+(?:-{value}[ \t\r\n]+(?:{value}[ \t\r\n]+)?){{0,4}}["']?send(?-u:\b)"#)).unwrap()
+});
+static STORED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""feedback\\*"[ \t\r\n]*:[ \t\r\n]*\\*"stored"#).unwrap());
+static ESCAPED_CHAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+u([0-9a-fA-F]{4})").unwrap());
+static ESCAPED_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+n").unwrap());
+static ESCAPED_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+[rt]").unwrap());
+
+const RUN: usize = 8;
+/// Fewer words say nothing on their own, and hiding them would hide ordinary work.
+const SHORTEST_TEXT: usize = 3;
+const SHORTEST_LINE: usize = 4;
+
+/// FNV-1a. The database keeps these hashes, so they must not change between versions.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100_0000_01b3)
+}
+
+/// The hash of each word, by line. A path or a link is one word. Numbers and marks at the
+/// start of a line do not count: a tool can add them, and a list or a heading has them.
+fn lines(text: &str) -> Vec<Vec<u64>> {
+    let text = ESCAPED_CHAR.replace_all(text, |code: &regex::Captures<'_>| {
+        u32::from_str_radix(&code[1], 16).ok().and_then(char::from_u32).unwrap_or(' ').to_string()
+    });
+    let text = ESCAPED_LINE.replace_all(&text, "\n");
+    let text = ESCAPED_SPACE.replace_all(&text, " ").replace("%20", " ").replace("://", "/");
+    text.lines().map(|line| {
+        line.trim_start_matches(|c: char| !c.is_alphabetic())
+            .split(|c: char| !c.is_alphanumeric() && !"/._-@~%#".contains(c))
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric())).filter(|word| !word.is_empty())
+            .map(|word| word.chars().flat_map(char::to_lowercase).fold(SEED, |hash, c| mix(hash, c.into()))).collect()
+    }).collect()
+}
+
+fn runs(words: &[u64], run: usize) -> impl Iterator<Item = u64> + '_ {
+    words.windows(run).map(|words| words.iter().fold(SEED, |hash, word| mix(hash.rotate_left(23), *word)))
+}
+
+/// Hashes of the word runs in feedback, by the number of words in a run.
+#[derive(Clone, Default)]
+pub(crate) struct Repeats(BTreeMap<usize, HashSet<u64>>);
+
+impl Repeats {
+    /// For each run its length and its hash: runs of eight words, shorter lines, and a shorter text.
+    pub fn fingerprint(text: &str) -> Vec<u8> {
+        let lines = lines(text);
+        let words = lines.concat();
+        let mut found: Vec<(usize, u64)> = runs(&words, RUN).map(|hash| (RUN, hash)).collect();
+        let short = lines.iter().filter(|line| line.len() >= SHORTEST_LINE).chain((words.len() >= SHORTEST_TEXT).then_some(&words));
+        found.extend(short.filter(|words| words.len() < RUN).flat_map(|words| runs(words, words.len()).map(|hash| (words.len(), hash))));
+        found.into_iter().flat_map(|(run, hash)| std::iter::once(run as u8).chain(hash.to_le_bytes())).collect()
+    }
+
+    pub fn add(&mut self, fingerprint: &[u8]) {
+        for [run, hash @ ..] in fingerprint.as_chunks::<9>().0 {
+            self.0.entry(usize::from(*run)).or_default().insert(u64::from_le_bytes(*hash));
+        }
+    }
+
+    /// Whether an entry, before any secret is replaced, sends feedback or repeats it.
+    pub(super) fn hides(&self, entry: &Entry) -> bool {
+        match entry.kind {
+            "call" if SEND.is_match(&entry.text) => return true,
+            "result" if STORED.is_match(&entry.text) => return true,
+            _ if self.0.is_empty() => return false,
+            _ => {}
+        }
+        let words = lines(&entry.text).concat();
+        self.0.iter().any(|(run, known)| runs(&words, *run).any(|hash| known.contains(&hash)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: &'static str, text: &str) -> Entry {
+        Entry { at: None, kind, text: text.into(), tool: None, tool_id: None, error: false, source_clipped: false }
+    }
+
+    #[test]
+    fn hides_commands_results_and_repeated_text_but_not_talk_about_feedback() {
+        let mut repeats = Repeats::default();
+        let text = "Hermes checks each claim, but it doesn't run the program\nbefore it reports that the work is done.";
+        repeats.add(&Repeats::fingerprint(text));
+        repeats.add(&Repeats::fingerprint("Careful and quick"));
+        repeats.add(&Repeats::fingerprint("Good"));
+        for call in [
+            r#"lalia --as "$LOGIN" feedback send hermes-1 "Good""#,
+            "cat note | lalia feedback --login-stdin send hermes-1 --body-file -",
+            "lalia feedback \\\n  send hermes-1 Good",
+            r#"["lalia", "feedback", "send", "hermes-1"]"#,
+            "curl http://127.0.0.1:1/api/v1/feedback.send -d @note",
+            r#"lalia feedback --timeout=5 --idempotency-key "my key" send hermes-1 ok"#,
+            r#"{"script":"lalia feedback --idempotency-key \"my key\" send hermes-1 ok"}"#,
+            "lalia feedback --idempotency-key='my key' send hermes-1 ok",
+        ] {
+            assert!(repeats.hides(&entry("call", call)), "{call}");
+        }
+        for result in [r#"{"feedback":"stored"}"#, "{\n  \"feedback\": \"stored\"\n}", r#"{\"feedback\":\"stored\"}"#] {
+            assert!(repeats.hides(&entry("result", result)), "{result}");
+        }
+        for (kind, copy) in [
+            ("call", serde_json::json!({ "file_path": "/tmp/note", "content": text }).to_string()),
+            ("result", format!("     1\t{}", text.replace('\n', "\n     2\t"))),
+            ("thinking", "I will say that HERMES checks each claim but it doesn't run the program.".into()),
+            ("text", "I called it careful, and quick.".replace(", and", " and")),
+        ] {
+            assert!(repeats.hides(&entry(kind, &copy)), "{copy}");
+        }
+        for (kind, other) in [
+            ("text", "Hermes-1 sent feedback on the pull request. Good."),
+            ("call", "gh pr comment 4 --body 'I answered the feedback and send it back'"),
+            ("result", "It checks each claim and runs the program before it reports"),
+        ] {
+            assert!(!repeats.hides(&entry(kind, other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn finds_a_copy_of_short_lines_and_counts_a_path_as_one_word() {
+        let mut repeats = Repeats::default();
+        repeats.add(&Repeats::fingerprint("# Hermes\n- never runs the program\n- finds zeppelin errors early\n1. good\n"));
+        for copy in [
+            "     1\t# Hermes\n     2\t- never runs the program\n     3\t- finds zeppelin errors early",
+            "1→# Hermes\n2→- never runs the program",
+            "note.md:3:- finds zeppelin errors early",
+            "* Finds zeppelin errors early",
+            r##"{"content":"# Hermes\n- never runs the program\n"}"##,
+        ] {
+            assert!(repeats.hides(&entry("result", copy)), "{copy}");
+        }
+        assert!(!repeats.hides(&entry("result", "# Hermes\n- good")));
+
+        repeats.add(&Repeats::fingerprint("Hermes doesn’t answer – and he won’t say why"));
+        for copy in [r"Hermes doesn\u2019t answer \u2013 and he won\u2019t say why", "?text=never%20runs%20the%20program"] {
+            assert!(repeats.hides(&entry("result", copy)), "{copy}");
+        }
+
+        let path = "/srv/work/demo/worktrees/lalia-engineer-7/src/store/mod.rs";
+        let link = "https://example.org/demo/lalia/pull/50/files/src/store/mod.rs";
+        repeats.add(&Repeats::fingerprint(&format!("Sloppy change in `{path}`, see {link}.")));
+        for work in [format!("grep -n fn {path}"), format!("{path}:12: fn open()"), format!("I read {link} now.")] {
+            assert!(!repeats.hides(&entry("call", &work)), "{work}");
+        }
+        assert!(repeats.hides(&entry("text", &format!("sloppy change in {path} see {link}"))));
+    }
+}

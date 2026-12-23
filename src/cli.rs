@@ -24,6 +24,7 @@ pub fn main() -> i32 {
             let _ = e.print();
             return 0;
         }
+        Err(_) if sends_feedback() => return fail(&feedback_usage()),
         Err(e) => {
             let text = e.render().to_string();
             let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
@@ -45,6 +46,17 @@ pub fn main() -> i32 {
         Ok(()) => 0,
         Err(e) => fail(&e),
     }
+}
+
+/// Other agents can read a harness log, so an error must not repeat a part of the feedback.
+fn sends_feedback() -> bool {
+    let words: Vec<_> = std::env::args_os().skip(1).collect();
+    words.iter().position(|word| word == "feedback").is_some_and(|at| words[at..].iter().any(|word| word == "send"))
+}
+
+fn feedback_usage() -> Error {
+    invalid("The arguments are wrong. Nothing was sent. Usage: lalia feedback send <username> <text> [--ticket <id>]. \
+             Put the text in quotation marks, or use --body-file.")
 }
 
 fn fail(e: &Error) -> i32 {
@@ -324,7 +336,9 @@ impl Call<'_> {
             }
         }
         if let (Some(path), Some(p)) = (self.has("body-file"), self.command.text_param()) {
-            let text = if path == "-" { stdin()? } else { std::fs::read_to_string(path).map_err(|e| invalid(format!("Cannot read {path}: {e}")))? };
+            let text = if path == "-" { stdin()? } else { std::fs::read_to_string(path).map_err(|e| {
+                if sends_feedback() { feedback_usage() } else { invalid(format!("Cannot read {path}: {e}")) }
+            })? };
             add(p.name, text.into())?;
         }
         if let Some(key) = self.has("idempotency-key") {

@@ -2,9 +2,13 @@
 
 mod secrets;
 mod context;
+mod feedback;
 
 pub(crate) use context::{Anchor, locate};
+pub(crate) use feedback::Repeats;
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -403,13 +407,67 @@ pub(crate) struct Outline<'a> {
     pub args: &'a Args,
     pub username: &'a str,
     pub link_id: &'a str,
+    /// What to hide from an agent. A human administrator sees the whole log.
+    pub hidden: Option<Hidden>,
+}
+
+/// Finds the entries that send or repeat feedback. A call and its result are hidden together,
+/// because one of them can name the subject of the other, for example in the path of a draft.
+pub(crate) struct Hidden {
+    feedback: Repeats,
+    tools: OnceCell<HashSet<String>>,
+}
+
+impl Hidden {
+    pub fn new(feedback: Repeats) -> Self {
+        Self { feedback, tools: OnceCell::new() }
+    }
+
+    fn hides(&self, file: &mut File, at: Position, entry: &Entry) -> Res<bool> {
+        if self.feedback.hides(entry) {
+            return Ok(true);
+        }
+        let Some(id) = &entry.tool_id else { return Ok(false) };
+        if self.tools.get().is_none() {
+            let _ = self.tools.set(self.scan(file, at.offset).map_err(read_failed)?);
+        }
+        Ok(self.tools.get().is_some_and(|tools| tools.contains(id)))
+    }
+
+    /// The tool IDs of hidden entries in all that one page can reach, and a little more.
+    fn scan(&self, file: &mut File, from: u64) -> io::Result<HashSet<String>> {
+        let reach = PAGE_SCAN_BYTES + PAGE_SCAN_BYTES / 8;
+        let end = complete_end(file)?;
+        let mut offset = previous_line(file, from.saturating_sub(reach) + 1)?;
+        let mut tools = HashSet::new();
+        while offset < end.min(from + reach) {
+            let (next, line) = line_at(file, offset, end)?;
+            tools.extend(entries(&line).into_iter().filter(|(_, entry)| self.feedback.hides(entry)).filter_map(|(_, entry)| entry.tool_id));
+            offset = next;
+        }
+        Ok(tools)
+    }
 }
 
 impl Outline<'_> {
-    fn preview(&self, at: Position, entry: Entry) -> Option<Value> {
+    fn preview(&self, file: &mut File, at: Position, entry: Entry) -> Res<Option<Value>> {
+        let entry = self.visible(file, at, entry)?;
         if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) {
-            return None;
+            return Ok(None);
         }
+        Ok(self.show(at, entry))
+    }
+
+    fn visible(&self, file: &mut File, at: Position, entry: Entry) -> Res<Entry> {
+        match &self.hidden {
+            Some(hidden) if hidden.hides(file, at, &entry)? => Ok(Entry {
+                at: entry.at, kind: "hidden", text: "This entry is hidden.".into(), tool: None, tool_id: None, error: false, source_clipped: false,
+            }),
+            _ => Ok(entry),
+        }
+    }
+
+    fn show(&self, at: Position, entry: Entry) -> Option<Value> {
         let entry = entry.scrub();
         if self.args.opt("text").is_some_and(|query| !entry.text.contains(query)) {
             return None;
@@ -428,6 +486,20 @@ impl Outline<'_> {
         let clipped = (end < size).then_some(end);
         let command = clipped.map(|_| self.command(at, None));
         Some(entry.json(at, &entry.text[..end], size, clipped, command))
+    }
+
+    /// Add the entries of one line, last first, until there are `limit`.
+    fn collect(&self, file: &mut File, offset: u64, line: Vec<(usize, Entry)>, limit: usize, data: &mut Vec<(Position, Value)>) -> Res<()> {
+        for (block, entry) in line.into_iter().rev() {
+            if data.len() == limit {
+                break;
+            }
+            let at = Position { offset, block };
+            if let Some(value) = self.preview(file, at, entry)? {
+                data.push((at, value));
+            }
+        }
+        Ok(())
     }
 
     fn command(&self, at: Position, offset: Option<usize>) -> String {
@@ -465,7 +537,7 @@ fn page(file: &mut File, end: u64, before: Option<Position>, after: Option<Posit
             let (next, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
             for (block, entry) in entries(&line).into_iter().filter(|(block, _)| *block >= pos.block) {
                 let at = Position { offset: pos.offset, block };
-                if let Some(value) = outline.preview(at, entry) {
+                if let Some(value) = outline.preview(file, at, entry)? {
                     data.push((at, value));
                 }
                 if data.len() == limit {
@@ -486,19 +558,12 @@ fn page(file: &mut File, end: u64, before: Option<Position>, after: Option<Posit
         check_position(file, pos, end)?;
         if pos.offset < end && pos.block > 0 && limit > 0 {
             let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().filter(|(block, _)| *block < pos.block)
-                .filter_map(|(block, entry)| {
-                    let at = Position { offset: pos.offset, block };
-                    outline.preview(at, entry).map(|value| (at, value))
-                }).take(limit));
+            outline.collect(file, pos.offset, entries(&line).into_iter().filter(|(block, _)| *block < pos.block).collect(), limit, &mut data)?;
         }
         while pos.offset > 0 && data.len() < limit {
             let start = previous_line(file, pos.offset).map_err(read_failed)?;
             let (_, line) = line_at(file, start, pos.offset).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().filter_map(|(block, entry)| {
-                let at = Position { offset: start, block };
-                outline.preview(at, entry).map(|value| (at, value))
-            }).take(limit - data.len()));
+            outline.collect(file, start, entries(&line), limit, &mut data)?;
             pos.offset = start;
             if newer.offset - pos.offset >= PAGE_SCAN_BYTES {
                 break;
@@ -549,7 +614,7 @@ pub(crate) fn entry(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
     let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
     let (_, entry) = entries(&line).into_iter().find(|(block, _)| *block == pos.block)
         .ok_or_else(|| not_found("Transcript entry"))?;
-    let entry = entry.scrub();
+    let entry = outline.visible(file, pos, entry)?.scrub();
     let size = entry.text.len();
     let start = outline.args.opt_int("offset").unwrap_or(0) as usize;
     if start > size || !entry.text.is_char_boundary(start) {
@@ -586,7 +651,7 @@ mod tests {
         ] } });
         fs::write(&path, format!("{line}\n")).unwrap();
         let mut file = File::open(&path).unwrap();
-        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link" };
+        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link", hidden: None };
         let defaults = Args::default();
         let answer = read(&mut file, &outline(&defaults)).unwrap();
         assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);
@@ -601,6 +666,45 @@ mod tests {
         assert!(!entry(&mut file, &outline(&detail_args)).unwrap().to_string().contains("KeyForTesting"));
         let filter = Args([("text".into(), json!(partial))].into());
         assert_eq!(read(&mut file, &outline(&filter)).unwrap()["data"], json!([]));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_call_and_its_result_are_hidden_together_in_each_order_and_in_a_large_log() {
+        let path = std::env::temp_dir().join(format!("lalia-hidden-{}", secret()));
+        let mut repeats = Repeats::default();
+        repeats.add(&Repeats::fingerprint("Finds zeppelin errors early"));
+        let record = |role: &str, block: Value| json!({ "type": role, "timestamp": stamp(Utc::now()), "message": { "content": [block] } }).to_string() + "\n";
+        let call = |id: &str, command: &str| record("assistant", json!({ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } }));
+        let result = |id: &str, text: &str| record("user", json!({ "type": "tool_result", "tool_use_id": id, "content": text }));
+        let mut log = [
+            call("t1", "cat /tmp/about-hermes-1.md"), result("t1", "Finds zeppelin errors early"),
+            result("t2", "Wrote file /tmp/about-hermes-1.md"), call("t2", "lalia feedback send hermes-1 --body-file /tmp/about-hermes-1.md"),
+            call("t3", "ls"), result("t3", "README.md"),
+        ].concat();
+        let start = log.len();
+        for index in 0.. {
+            if log.len() - start > 8_200_000 { break; }
+            log.push_str(&result(&format!("lost-{index}"), &"some words of ordinary output ".repeat(70)));
+        }
+        fs::write(&path, &log).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link", hidden: Some(Hidden::new(repeats.clone())) };
+        let first = Args([("after".into(), json!("0:0")), ("limit".into(), json!(6))].into());
+        let page = read(&mut file, &outline(&first)).unwrap();
+        let shown: Vec<_> = page["data"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap()).collect();
+        assert_eq!(shown, [&["This entry is hidden."; 4][..], &["ls", "README.md"]].concat());
+        for entry in &page["data"].as_array().unwrap()[..4] {
+            let expected = json!({ "id": entry["id"], "at": entry["at"], "kind": "hidden", "text": "This entry is hidden.", "size": 21,
+                "truncated": false, "next_offset": null, "command": null, "source_clipped": false, "tool": null, "tool_id": null, "error": false });
+            assert_eq!(entry, &expected);
+        }
+        let search = Args([("text".into(), json!("nothing-matches"))].into());
+        let started = std::time::Instant::now();
+        assert_eq!(read(&mut file, &outline(&search)).unwrap()["data"], json!([]));
+        let took = started.elapsed();
+        println!("searched {} bytes in {took:?}", log.len());
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
         fs::remove_file(path).unwrap();
     }
 

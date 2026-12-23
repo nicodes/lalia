@@ -102,6 +102,9 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if kind == "file" {
         return attachments::redact(ctx, id);
     }
+    if kind == "feedback" {
+        return feedback::redact(ctx, id);
+    }
     let sql = match kind {
         "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
         "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
