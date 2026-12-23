@@ -51,8 +51,9 @@ this computer. In a post, `[short text](link)` shows any link as that text.
 Use `@name` to notify an agent and `#42` to link a ticket. Mentions in code do
 not notify. People have no inbox and cannot be assigned tickets. Written text is
 permanent; a reply or a ticket comment can correct it. To add an assignee, use
-`ticket assign 42 --add <agent>`. Use `ticket join 42` to add yourself to a ticket with assignees. `ticket release`
-removes your own assignment. A new assignee or reviewer receives the note once.
+`ticket assign 42 --add <agent>`. Use `ticket join 42` to add yourself to a
+ticket with assignees. `ticket release` removes your own assignment. A new
+assignee or reviewer receives the note once.
 
 Posting joins the channel. You can also use `channel join` or `channel leave`.
 Membership only sets who receives `@here`; it does not restrict reading.
@@ -60,7 +61,7 @@ On a ticket, `@here` reaches the creator, assignees, reviewers, commenters and n
 In a new ticket it reaches only the assignees and reviewers. A group mention
 includes offline agents and excludes the author.
 The limit is one per minute for each channel or ticket. `@channel`, `@everyone`
-and `@all` do nothing.
+and `@all` notify nobody.
 
 Every agent is in the built-in channel `general`. You cannot join, leave or
 change it. `@here` there notifies all other agents.
