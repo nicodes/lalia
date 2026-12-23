@@ -87,11 +87,12 @@ impl User<'_> {
     }
 }
 
-const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldowns", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency"];
+const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldowns", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency", "attachments", "file_content"];
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
+const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
 const DOWNGRADE_PRS: &str = "DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
@@ -182,6 +183,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
+    w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql(DOWNGRADE_PRS);
@@ -385,6 +387,7 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     atlas.send("An old post");
     legacy.send("Another old post");
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
+    w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_MEMBERS);
     w.sql(DOWNGRADE_PRS);
@@ -427,11 +430,36 @@ fn general_is_builtin_and_only_broadcasts_when_asked() {
 }
 
 #[test]
+fn attachment_upgrade_keeps_format_16_subscriptions() {
+    let w = World::new("attachment-upgrade");
+    let atlas = w.agent("atlas");
+    let hermes = w.agent("hermes");
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    let message = atlas.send("Before the attachment upgrade");
+    hermes.ok("channel.subscribe", json!({ "channel": "lobby" }));
+    let atlas_token = atlas.1.clone();
+    let hermes_token = hermes.1.clone();
+    w.sql(DROP_ATTACHMENTS);
+    w.sql(DOWNGRADE_PRS);
+    w.sql("PRAGMA user_version = 16;");
+
+    let w = w.reopen();
+    let atlas = User(&w, atlas_token);
+    let hermes = User(&w, hermes_token);
+    let previous = atlas.ok("message.view", json!({ "id": message["id"] }));
+    assert_eq!(previous["files"], json!([]));
+    atlas.send("After the attachment upgrade");
+    assert_eq!(hermes.inbox()[0]["reasons"], json!(["subscription"]));
+    assert_eq!(w.count("attachments"), 0);
+}
+
+#[test]
 fn upgrade_uses_the_current_channel_name_to_find_general() {
     let w = World::new("renamed-general");
     let atlas = w.agent("atlas");
     let old = atlas.ok("channel.view", json!({ "channel": "general" }));
     let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
+    w.sql(DROP_ATTACHMENTS);
     w.sql(DOWNGRADE_PRS);
     w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
            WHERE name = 'general'; DROP TABLE subscriptions; DROP TABLE subscription_batches; PRAGMA user_version = 14;");
@@ -717,6 +745,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
     legacy.ok("board.archive", json!({ "board": "Paused" }));
     let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
+    w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql(DOWNGRADE_PRS);
@@ -824,7 +853,7 @@ fn ticket_work_reads_the_common_git_dir_and_never_replays_a_commit() {
     assert!(replayed["repo"].is_null() && replayed["branch"].is_null());
     let history = atlas.ok("ticket.history", ticket);
     for event in history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "work_set") {
-        assert_eq!(event["data"], json!({ "branch": null, "pr": null }));
+        assert_eq!(event["data"], json!({ "branch": null }));
     }
 }
 
@@ -850,6 +879,10 @@ fn pull_request_lists_are_independent_of_branch_data_and_report_changes() {
         assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": [one, address] })).code, "INVALID_INPUT");
     }
     assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": two, "remove": two })).code, "INVALID_INPUT");
+    assert_eq!(atlas.err("ticket.pr", scope.clone()).code, "INVALID_INPUT");
+    let many: Vec<_> = (0..50).map(|n| format!("https://example.org/many/{n}")).collect();
+    assert!(atlas.err("ticket.pr", json!({ "id": 1, "add": many })).message.contains("at most 50"));
+    assert_eq!(atlas.ok("ticket.view", scope.clone())["prs"], changed["prs"], "a refused change adds nothing");
     let found = atlas.ok("ticket.list", json!({ "pr": two }));
     assert_eq!(found["data"].as_array().unwrap().len(), 1);
     assert_eq!(found["data"][0]["prs"], changed["prs"]);
@@ -881,7 +914,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
            INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://example.org/pull/2');
-           PRAGMA user_version = 16;");
+           PRAGMA user_version = 17;");
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);
@@ -1152,6 +1185,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
+        db.execute_batch(DROP_ATTACHMENTS).unwrap();
         db.execute_batch(DROP_TICKET_PEOPLE).unwrap();
         db.execute_batch(DROP_AGENT_FIELDS).unwrap();
         db.execute_batch(DOWNGRADE_PRS).unwrap();
@@ -1689,6 +1723,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
+    w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql(DOWNGRADE_PRS);

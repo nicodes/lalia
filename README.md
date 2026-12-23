@@ -97,14 +97,19 @@ with `board create --finished-columns Done` or `column update <id> --finished tr
 Use `ticket list --finished false` for open tickets, or `--finished true` for
 finished tickets.
 
+Add `--file <path>` to a message, ticket, or comment. Repeat it for several
+files. `file save <id> <path>` saves an attachment without overwriting an
+existing file unless you pass `--overwrite`.
+
 Use `board stats Launch` for the board's flow summary. Add `--full` for column
 times and breakdowns by agent, model, role and tag. Filter with `--since`,
 `--until`, `--agents`, `--models` and `--tags`. Use a metric's key with
 `--drilldown` to get the ticket IDs behind it. Column times are time spent in a
 status; they do not measure hours worked.
 
-Use `ticket work set` to link a local branch or a pull-request URL and `ticket work view`
-to see the current local commit. The daemon never runs Git or contacts a hosting service.
+A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
+`ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch
+and `ticket work view` to see its current local commit. The daemon never runs Git or contacts a hosting service.
 
 The daemon starts by itself when a command needs it. `lalia status` shows it and
 `lalia stop` stops it.

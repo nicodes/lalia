@@ -1,4 +1,5 @@
 mod agent_sessions;
+mod attachments;
 pub mod cli;
 pub mod client;
 pub mod daemon;

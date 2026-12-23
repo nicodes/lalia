@@ -49,15 +49,18 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     }
     filter.range(args, "d.item_id", "d.created_at");
     let full = args.flag("full");
-    ctx.page(args, HIT, "d.id", filter, true, |_, r| {
+    ctx.page(args, HIT, "d.id", filter, true, |ctx, r| {
+        let kind: String = r.get(1)?;
+        let id: i64 = r.get(2)?;
         let content: String = r.get(4)?;
         let (text, truncated) = if full { (content, false) } else {
             excerpt(&r.get::<_, String>(9)?, &content)
         };
         Ok(json!({
-            "kind": r.get::<_, String>(1)?, "id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
+            "kind": kind, "id": id, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
             "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
             "archived": r.get::<_, bool>(8)?,
+            "files": attachments::list(ctx, &kind, id)?,
         }))
     })
 }
@@ -90,12 +93,15 @@ pub fn in_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     search(ctx, args, &["ticket", "comment"])
 }
 
-const ERASED: &str = "[redacted by an administrator]";
+pub(super) const ERASED: &str = "[redacted by an administrator]";
 
 /// Erase an item's text everywhere it was copied: the item, the search indexes, every
 /// inbox and the stored retry results. The one exception to permanent snapshots.
 pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let (kind, id) = (args.str("kind"), args.id());
+    if kind == "file" {
+        return attachments::redact(ctx, id);
+    }
     let sql = match kind {
         "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
         "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
@@ -104,6 +110,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
         return Err(not_found(format!("The {kind} {id}")));
     }
+    let files_redacted = attachments::redact_post(ctx, kind, id)?;
     if kind == "ticket" {
         ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
         ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [id])?;
@@ -135,7 +142,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     ctx.emit(json!({ "type": "redacted" }));
     ctx.scrub = true;
     // The caller fills in `erased_from_disk` once this is committed.
-    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "erased_from_disk": false }))
+    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "files_redacted": files_redacted, "erased_from_disk": false }))
 }
 
 /// Erase an item's text from the results kept for retries and from ticket history, as far
@@ -163,7 +170,7 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
             params![id, until],
         )?;
         tx.execute(
-            "UPDATE ticket_events SET data = '{\"branch\":null,\"pr\":null}'
+            "UPDATE ticket_events SET data = '{\"branch\":null}'
              WHERE ticket_id = ?1 AND type = 'work_set' AND created_at <= ?2",
             params![id, until],
         )?;
