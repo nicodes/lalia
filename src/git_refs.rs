@@ -114,7 +114,7 @@ pub(crate) fn repository(path: &Path) -> io::Result<Repository> {
 pub(crate) fn valid_branch(branch: &str) -> bool {
     !branch.is_empty() && branch != "@" && !branch.starts_with('-') && !branch.ends_with('.') &&
         !branch.contains("..") && !branch.contains("@{") &&
-        !branch.bytes().any(|b| b <= b' ' || b == 127 || b"~^:?*[\\\\".contains(&b)) &&
+        !branch.bytes().any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b)) &&
         branch.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 

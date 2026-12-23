@@ -243,6 +243,85 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     assert!(all.iter().any(|row| row["body"].is_null() && row["comment_id"] == 1));
 }
 
+#[test]
+fn ticket_work_reads_the_common_git_dir_and_never_replays_a_commit() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let w = World::new("ticket-work");
+    let atlas = w.agent("atlas");
+    let owner = w.admin("owner");
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    let checkout = w.dir.join("check out");
+    let common = checkout.join(".git");
+    let gitdir = common.join("worktrees/next");
+    let worktree = w.dir.join("next");
+    let loose = common.join("refs/heads/feature/topic");
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    let first = "a".repeat(40);
+    let second = "b".repeat(40);
+    fs::write(&loose, format!("{first}\n")).unwrap();
+    let ticket = json!({ "id": 1 });
+    let view = || atlas.ok("ticket.work.view", ticket.clone());
+    assert!(view()["state"].is_null());
+    for invalid in [
+        json!({ "id": 1, "pr": "file:///etc/hosts" }),
+        json!({ "id": 1, "pr": "https://user:password@example.org/pull/1" }),
+        json!({ "id": 1, "repo": worktree, "branch": "../feature" }),
+    ] {
+        assert_eq!(atlas.err("ticket.work.set", invalid).code, "INVALID_INPUT");
+    }
+    let set = json!({ "id": 1, "repo": worktree, "branch": "feature/topic", "pr": "https://example.org/pull/1", "idempotency_key": "work" });
+    assert_eq!(owner.err("ticket.work.set", set.clone()).code, "FORBIDDEN");
+    let saved = atlas.ok("ticket.work.set", set.clone());
+    assert!(saved.get("commit").is_none());
+    assert_eq!(saved["repo"], json!(checkout));
+    assert_eq!(view()["commit"], first);
+
+    fs::remove_file(worktree.join(".git")).unwrap();
+    fs::remove_file(&loose).unwrap();
+    fs::write(common.join("packed-refs"), format!("# pack-refs\n{second} refs/heads/feature/topic\n")).unwrap();
+    assert_eq!(view()["commit"], second, "a removed worktree does not remove its common ref");
+    fs::write(&loose, "invalid\n").unwrap();
+    assert_eq!(view()["state"], "unresolved", "do not fall back to an older packed value");
+    assert!(view()["commit"].is_null());
+    fs::remove_file(&loose).unwrap();
+    fs::remove_file(common.join("packed-refs")).unwrap();
+    let outside = w.dir.join("outside");
+    fs::write(&outside, first).unwrap();
+    symlink(&outside, &loose).unwrap();
+    assert_eq!(view()["state"], "unresolved");
+    fs::remove_file(&loose).unwrap();
+    assert_eq!(view()["state"], "branch_missing");
+    fs::rename(&checkout, w.dir.join("moved")).unwrap();
+    assert_eq!(view()["state"], "repo_missing");
+    assert!(view()["commit"].is_null());
+
+    atlas.ok("ticket.archive", ticket.clone());
+    assert_eq!(atlas.err("ticket.work.clear", ticket.clone()).code, "CONFLICT");
+    atlas.ok("ticket.restore", ticket.clone());
+    let pr = atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/2" }));
+    assert_eq!(view()["pr"], pr["pr"]);
+    assert!(view()["state"].is_null());
+    atlas.ok("ticket.work.clear", ticket.clone());
+    assert!(view()["pr"].is_null());
+    atlas.ok("ticket.work.set", json!({ "id": 1, "pr": "https://example.org/pull/3" }));
+    owner.ok("admin.redact", json!({ "kind": "ticket", "id": 1 }));
+    assert!(view()["pr"].is_null());
+    let replayed = atlas.ok("ticket.work.set", set);
+    assert!(replayed["repo"].is_null() && replayed["branch"].is_null() && replayed["pr"].is_null());
+    let history = atlas.ok("ticket.history", ticket);
+    for event in history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "work_set") {
+        assert_eq!(event["data"], json!({ "branch": null, "pr": null }));
+    }
+}
+
 /// A08
 #[test]
 fn one_competing_claim_wins() {
