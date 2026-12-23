@@ -563,7 +563,10 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .spread i { position: absolute; left: 0; }
 .spread .reach { top: 4px; height: 2px; background: var(--chart); }
 .spread .median { top: 0; height: 10px; border-radius: 0 3px 3px 0; background: var(--chart); }
-.share { display: block; height: 10px; border-radius: 0 3px 3px 0; background: var(--chart); }
+.shares { display: flex; gap: 2px; height: 10px; }
+.shares i { background: var(--chart); }
+.shares i:last-child { border-radius: 0 3px 3px 0; }
+:is(.shares i, .key).light { opacity: 0.4; }
 .analytics .tokens .drawn { width: 22%; }
 .analytics .tokens tbody th { max-width: min(22rem, 45vw); overflow: hidden; text-overflow: ellipsis; }
 .slowest { padding: 0.05rem 0.45rem; border-radius: 4px; background: var(--warn-wash); font-size: 0.78rem; font-weight: 500; }

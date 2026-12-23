@@ -68,9 +68,11 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
   const blind = () => unread() > 0 && unread() === missing()!.length;
   const uncovered = () => (blind() ? undefined : missing()?.reduce((sum, u) => sum + (u.tokens?.total ?? 0), 0));
 
+  /** An agent that reported little and has much left is as important as one that reported it. */
+  const whose = (r: Row) => (r.tokens?.total ?? 0) + (r.missing?.tokens?.total ?? 0);
   const rows = createMemo((): Row[] => {
     const t = props.tokens;
-    const most = (all: Row[]) => all.sort((a, b) => (b.tokens?.total ?? -Infinity) - (a.tokens?.total ?? -Infinity));
+    const most = (all: Row[]) => all.sort((a, b) => whose(b) - whose(a) || Number(!a.tokens) - Number(!b.tokens));
     switch (by()) {
       case "tickets": return most([
         ...t.tickets.map((x) => ({ name: <A href={`/t/${x.id}`} title={x.title}><span class="number">#{x.id}</span> {x.title}</A>, tokens: x.tokens })),
@@ -87,7 +89,8 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
       case "tags": return most(t.tags.map((x) => ({ name: x.name, tokens: x.tokens })));
     }
   });
-  const scale = createMemo(() => Math.max(1, ...rows().map((r) => r.tokens?.total ?? 0)));
+  const scale = createMemo(() => Math.max(1, ...rows().map(whose)));
+  const part = (n: number | undefined) => `${Math.max(0, ((n ?? 0) / scale()) * 100)}%`;
   const about = () => ({
     tickets: props.tokens.tickets.length >= MOST ? `The ${MOST} tickets with the most tokens.` : "",
     agents: "", tags: "A ticket with two tags is in both rows.",
@@ -124,14 +127,14 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
       <Show when={about()}>{(text) => <p class="fine">{text()}</p>}</Show>
       <Show when={!empty() || rows().length}><div class="wide"><table>
         <thead><tr>
-          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col">Tokens</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
+          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col"><Show when={by() === "agents" && !props.tagged}><i class="key" /></Show>Tokens</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
           <Show when={by() === "models" && props.stats.has_finished_columns}><th scope="col">Finished tickets</th><th scope="col">Median for each</th></Show>
-          <th scope="col">Divided</th><th scope="col">Self-reported</th><Show when={by() === "agents" && !props.tagged}><th scope="col">Not reported</th></Show>
+          <th scope="col">Divided</th><th scope="col">Self-reported</th><Show when={by() === "agents" && !props.tagged}><th scope="col"><i class="key light" />Not reported</th></Show>
         </tr></thead>
         <tbody><For each={rows().slice(0, whole() ? undefined : ROWS)} fallback={<tr><td colSpan={10} class="fine">Nothing is reported.</td></tr>}>{(r) => (
           <tr>
             <th scope="row">{r.name}<Show when={r.note}><small>{r.note}</small></Show></th>
-            <td class="drawn"><i class="share" style={{ width: `${Math.max(0, ((r.tokens?.total ?? 0) / scale()) * 100)}%` }} /></td>
+            <td class="drawn"><span class="shares"><Show when={(r.tokens?.total ?? 0) > 0}><i style={{ width: part(r.tokens?.total) }} /></Show><Show when={r.missing?.tokens?.total}>{(n) => <i class="light" style={{ width: part(n()) }} />}</Show></span></td>
             <td><Amount n={r.tokens?.total} /></td><td><Amount n={r.tokens?.input} /></td><td><Amount n={r.tokens?.output} /></td><td><Amount n={r.tokens?.cached} /></td>
             <Show when={by() === "models" && props.stats.has_finished_columns}><td>{r.finished}</td><td><Amount n={r.median} /></td></Show>
             <td><Amount n={r.tokens?.divided} /></td><td><Amount n={r.tokens?.self_reported} /></td><Show when={by() === "agents" && !props.tagged}><td>{missed(r.missing)}</td></Show>
