@@ -1,6 +1,6 @@
 /** Pieces used on every page. */
 import { A } from "@solidjs/router";
-import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
+import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { ApiError, call, type AgentState, type User } from "./api";
 import { render } from "./markdown";
 
@@ -196,3 +196,23 @@ export function point(id: string) {
 }
 
 export const REDACT_WARNING = "Erase this text for good? It also disappears from every inbox and from search. The record stays and shows that it was redacted.";
+
+const FEW = 5;
+/** The first links of a list, and a button for the others. */
+export function Few(props: { all: string[]; children: (one: string) => JSX.Element }) {
+  const [open, setOpen] = createSignal(false);
+  // To hide only one would save no room.
+  const shown = () => (open() || props.all.length <= FEW + 1 ? props.all : props.all.slice(0, FEW));
+  /** The button goes away, so the first link that it opened gets the focus. */
+  const unfold = (e: MouseEvent & { currentTarget: HTMLElement }) => {
+    const list = e.currentTarget.parentElement!;
+    setOpen(true);
+    list.querySelectorAll("a")[FEW]?.focus();
+  };
+  return (
+    <>
+      <For each={shown()}>{props.children}</For>
+      <Show when={shown().length < props.all.length}><button class="link" onClick={unfold}>and {props.all.length - shown().length} more</button></Show>
+    </>
+  );
+}

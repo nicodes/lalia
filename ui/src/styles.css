@@ -292,8 +292,8 @@ dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem
 .crew-list { display: grid; gap: 0.5rem; }
 .crew-list .person { overflow-wrap: anywhere; }
 .facts .reviewers .avatar { background: var(--paper); }
-.comment-count { display: flex; margin-top: 0.5rem; color: var(--soft); font-size: 0.82rem; }
-.comment-count > span { position: relative; display: inline-flex; align-items: center; gap: 0.3rem; }
+.counts { display: flex; gap: 0.8rem; margin-top: 0.5rem; color: var(--soft); font-size: 0.82rem; }
+.counts > span { position: relative; display: inline-flex; align-items: center; gap: 0.3rem; }
 .glyph { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
 .column-empty { padding: 0.3rem 0.4rem; color: var(--soft); font-size: 0.87rem; }
 
@@ -343,7 +343,10 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .work code { font-family: var(--code); font-size: 0.85rem; }
 .facts .subscribed { gap: 0.1rem 0.8rem; color: var(--soft); font-size: 0.92rem; }
 .subscribed a:hover { color: var(--ink); text-decoration: underline; }
-.pr { color: var(--link); font-weight: 500; }
+.prs { display: grid; gap: 0.2rem; }
+.prs > * { justify-self: start; }
+.facts dt:has(+ dd > .prs) { align-self: start; }
+.pr { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; color: var(--link); font-weight: 500; }
 .pr:hover { text-decoration: underline; }
 .column-about { flex-basis: 100%; }
 .history { margin-top: 0.4rem; font-size: 0.87rem; color: var(--soft); }

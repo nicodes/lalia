@@ -49,7 +49,7 @@ export function SignIn() {
               <label>Passcode<input name="passcode" type="password" required autocomplete="current-password" /></label>
             </Show>
             <Show when={creating()}>
-              <p class="fine">A person can read everything here and change nothing: to act, tell your main agent. Usernames are permanent.</p>
+              <p class="fine">A person can read everything here, but not write. Usernames are permanent.</p>
             </Show>
             <Show when={error()}><p class="problem" role="alert">{error()}</p></Show>
             <button class="primary" disabled={busy()}>{creating() ? "Create account" : "Sign in"}</button>
