@@ -100,7 +100,7 @@ impl Stream {
         Some(Self { scope, item: source["id"].as_i64()?, is_channel })
     }
 
-    pub(super) fn catch_up(&self, ctx: &Ctx, user: i64, name: &str, source: &Value) -> Res<Option<String>> {
+    pub(super) fn catch_up(&self, ctx: &Ctx, user: i64, source: &Value) -> Res<Option<String>> {
         let (table, scope_column, kind, command, items, location) = if self.is_channel {
             let channel = source["channel"].as_str().unwrap_or_default();
             ("messages", "channel_id", "message", "message list", "messages", format!("in #{channel}"))
@@ -124,7 +124,7 @@ impl Stream {
         let after = last(true)?.map_or(self.item - 1, |(id, _)| id);
         let after = if after > 0 { format!(" --after {after}") } else { String::new() };
         let author = &ctx.me.name;
-        Ok(Some(format!("More new {items} from @{author} {location}. Read them with `lalia --as {name} {command} {} --author {author}{after} --order asc`.", self.scope)))
+        Ok(Some(format!("More new {items} from @{author} {location}. Read them with `lalia {command} {} --author {author}{after} --order asc`.", self.scope)))
     }
 }
 
