@@ -1,11 +1,12 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { short } from "./address";
 import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
 import { People } from "./crew";
 import { toComment } from "./links";
 import { Files } from "./files";
 import { live } from "./live";
-import { WorkFacts } from "./work";
+import { Branch, PullRequests } from "./work";
 import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 const FEW = 5;
@@ -18,7 +19,7 @@ function Subscribers(props: { names: string[] }) {
   return (
     <>
       <For each={shown()}>{(name) => <A href={`/a/${name}`}>{name}</A>}</For>
-      <Show when={shown().length < props.names.length}><button class="link" onClick={() => setAll(true)}>and {props.names.length - shown().length} more</button></Show>
+      <Show when={shown().length < props.names.length}><button class="link" onClick={(e) => { const list = e.currentTarget.parentElement!; setAll(true); list.querySelectorAll("a")[FEW]?.focus(); }}>and {props.names.length - shown().length} more</button></Show>
     </>
   );
 }
@@ -122,9 +123,8 @@ export function TicketPage() {
                 <dt>Subscribed</dt>
                 <dd class="subscribed"><Subscribers names={t().subscribers!} /></dd>
               </Show>
-              <Show when={!t().redacted_at}>
-                <WorkFacts ticket={t().id} />
-              </Show>
+              <PullRequests all={t().prs} />
+              <Show when={!t().redacted_at}><Branch ticket={t().id} /></Show>
               <dt>Created by</dt>
               <dd><A class="person" href={`/a/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
             </dl>
@@ -165,7 +165,8 @@ export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string
       return said.join(" and ") || "changed the tags";
     }
     case "work_set": return `linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`;
-    case "work_cleared": return "removed the branch and PR";
+    case "work_cleared": return "removed the branch";
+    case "prs_changed": return [d.added?.length && `added ${names(d.added.map(short))}`, d.removed?.length && `removed ${names(d.removed.map(short))}`].filter(Boolean).join(" and ") || "changed the pull requests";
     case "assignees_changed":
       // Its actor is the one who was removed.
       if (d.automatic) return "is no longer an assignee, since people only read";

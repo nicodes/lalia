@@ -5,7 +5,9 @@ import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { Crews } from "./crew";
 import { ArchivedNote, Failure, Menu } from "./shared";
+import { short } from "./address";
 
+const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${prs.map(short).join(", ")}`;
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
 const Check = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" /></svg>;
 const said = (comments: number) => `${comments} ${comments === 1 ? "comment" : "comments"}`;
@@ -64,8 +66,11 @@ export function BoardPage() {
                           <p class="tags"><For each={ticket.tags}>{(tag) => <button class="tag" aria-pressed={filter.chosen().includes(tag)} title={filter.chosen().includes(tag) ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter.toggle(tag)}>{tag}</button>}</For></p>
                         </Show>
                         <Crews ticket={ticket} />
-                        <Show when={ticket.comment_count}>
-                          <p class="comment-count"><span role="img" aria-label={said(ticket.comment_count)} title={said(ticket.comment_count)}><Bubble />{ticket.comment_count}</span></p>
+                        <Show when={ticket.comment_count || ticket.prs.length}>
+                          <p class="counts">
+                            <Show when={ticket.prs.length}><span role="img" aria-label={linked(ticket.prs)} title={linked(ticket.prs)}>{ticket.prs.length} {ticket.prs.length === 1 ? "PR" : "PRs"}</span></Show>
+                            <Show when={ticket.comment_count}><span role="img" aria-label={said(ticket.comment_count)} title={said(ticket.comment_count)}><Bubble />{ticket.comment_count}</span></Show>
+                          </p>
                         </Show>
                       </li>
                     )}
