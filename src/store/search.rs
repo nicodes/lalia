@@ -19,7 +19,7 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     if let Some(author) = args.opt("author") {
         filter.and("d.author_id = ?", ctx.user_id(author)?);
     }
-    let ticket_scope = ["board", "ticket", "column", "assignee", "tags", "finished"].iter().any(|name| args.0.contains_key(*name));
+    let ticket_scope = ["board", "ticket", "column", "assignee", "reviewer", "tags", "finished"].iter().any(|name| args.0.contains_key(*name));
     let channel = args.opt("channel").map(|name| ctx.container("channels", name)).transpose()?;
     if let Some(channel) = channel {
         if !ticket_scope { filter.raw("d.kind = 'message'"); }
@@ -37,9 +37,7 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     if let Some(ticket) = args.opt_int("ticket") {
         filter.and("(d.kind = 'message' OR t.id = ?)", ticket);
     }
-    if let Some(assignee) = args.opt("assignee") {
-        filter.and("(d.kind = 'message' OR t.assignee_id = ?)", ctx.user_id(assignee)?);
-    }
+    ticket_people::filter(ctx, args, &mut filter, true)?;
     if let Some(finished) = args.opt_bool("finished") {
         filter.and("(d.kind = 'message' OR tc.finished = ?)", finished);
     }
@@ -150,7 +148,7 @@ fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
     if kind == "ticket" {
         tx.execute(
             "UPDATE ticket_events SET data = json_set(data, '$.reason', ?1)
-             WHERE ticket_id = ?2 AND type = 'force_released' AND json_extract(data, '$.reason') IS NOT NULL AND created_at <= ?3",
+             WHERE ticket_id = ?2 AND type IN ('force_released', 'assignees_changed') AND json_extract(data, '$.reason') IS NOT NULL AND created_at <= ?3",
             params![ERASED, id, until],
         )?;
         tx.execute(

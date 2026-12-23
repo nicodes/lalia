@@ -651,7 +651,7 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let login = |who, passcode| w.feed(&["auth", "login", who, "--passcode-stdin"], passcode);
     assert_eq!(login("atlas-1", atlas["passcode"].as_str().unwrap()).code, 3);
     assert_eq!(login("atlas-1", new).code, 0);
-    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["assignee"], "atlas-1");
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["assignees"], json!(["atlas-1"]));
     assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "view", "1"])["content"], "@atlas-1 keep this");
     for file in ["lalia.db", "lalia.db-wal", "daemon.log"] {
         let file = std::fs::read(w.0.join(file)).unwrap();
@@ -911,7 +911,7 @@ fn assignment_with_a_note_delivers_once() {
     w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Fixture"]);
     let handoff = w.ok(&["--as", "atlas-1", "ticket", "assign", "1", "hermes-1", "--note", "@hermes-1 Follow up"]);
     assert_eq!(handoff["comment_id"], 1);
-    assert_eq!(handoff["assignee"], "hermes-1");
+    assert_eq!(handoff["assignees"], json!(["hermes-1"]));
     let list = w.ok(&["--as", "hermes-1", "inbox", "list"]);
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
     assert_eq!(list["data"][0]["content"], "@hermes-1 Follow up");

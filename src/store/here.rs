@@ -4,7 +4,7 @@ use super::*;
 pub(super) enum Scope {
     Channel(i64),
     Ticket(i64),
-    NewTicket { id: i64, assignee: Option<i64> },
+    NewTicket(i64),
 }
 
 impl Ctx<'_> {
@@ -20,9 +20,12 @@ impl Ctx<'_> {
                 ("channel", id, audience)
             }
             Scope::Ticket(id) => ("ticket", id, self.ticket_participants(id)?),
-            Scope::NewTicket { id, assignee } => {
-                mentions.here_hint = Some("In a new ticket, @here only reaches the assignee.");
-                ("ticket", id, assignee.filter(|&user| user != self.me.id).into_iter().collect())
+            Scope::NewTicket(id) => {
+                mentions.here_hint = Some("In a new ticket, @here only reaches assignees and reviewers.");
+                let mut query = self.tx.prepare_cached("SELECT DISTINCT user_id FROM ticket_people
+                    WHERE ticket_id = ?1 AND user_id <> ?2 ORDER BY user_id")?;
+                let audience = query.query_map(params![id, self.me.id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+                ("ticket", id, audience)
             }
         };
         if !audience.is_empty() {
@@ -46,7 +49,7 @@ impl Ctx<'_> {
         let mut query = self.tx.prepare_cached(
             "WITH participants (id) AS (
                 SELECT author_id FROM tickets WHERE id = ?1
-                UNION SELECT assignee_id FROM tickets WHERE id = ?1
+                 UNION SELECT user_id FROM ticket_people WHERE ticket_id = ?1
                 UNION SELECT author_id FROM comments WHERE ticket_id = ?1
                 UNION SELECT user_id FROM mentions WHERE kind = 'ticket' AND item_id = ?1
                 UNION SELECT m.user_id FROM mentions m JOIN comments c ON c.id = m.item_id
