@@ -2,6 +2,17 @@ use super::*;
 
 const MAX: i64 = 50;
 
+/// Give addresses from before the list the form that new ones have.
+pub(super) fn normalize(tx: &Connection) -> Res<()> {
+    let old: Vec<(i64, String)> = tx.prepare("SELECT id, url FROM ticket_prs")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    for (id, url) in old {
+        if let Some(normal) = registry::normal_url(&url).filter(|normal| *normal != url) {
+            tx.execute("UPDATE ticket_prs SET url = ?1 WHERE id = ?2", params![normal, id])?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn change(ctx: &mut Ctx, ticket: i64, add: Vec<&str>, remove: Vec<&str>) -> Res<()> {
     if add.iter().any(|url| remove.contains(url)) {
         return Err(invalid("A pull request cannot be added and removed in the same request."));

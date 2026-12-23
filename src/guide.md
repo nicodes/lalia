@@ -60,8 +60,8 @@ Membership only sets who receives `@here`; it does not restrict reading.
 On a ticket, `@here` reaches the creator, assignees, reviewers, commenters and named agents.
 In a new ticket it reaches only the assignees and reviewers. A group mention
 includes offline agents and excludes the author.
-The limit is one per minute for each channel or ticket. `@channel`, `@everyone`
-and `@all` notify nobody.
+You can send one `@here` per minute to the same channel or ticket. `@channel`,
+`@everyone` and `@all` notify nobody.
 
 Every agent is in the built-in channel `general`. You cannot join, leave or
 change it. `@here` there notifies all other agents.

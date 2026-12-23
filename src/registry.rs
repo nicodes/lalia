@@ -392,7 +392,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("assignee", Csv, "Comma-separated assignees"), opt("reviewer", Csv, "Comma-separated reviewers"),
             opt("column", Line(80), "Column name or ID (default: the first)"),
             opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
-            opt("pr", Urls, "Comma-separated pull request addresses, up to 50 per ticket"),
+            opt("pr", Urls, "Comma-separated pull request addresses, up to 50 per ticket; use --json if one has a comma"),
         ], "ticket & delivery", "Create a ticket"),
         cmd("ticket list", User, Read, ranged(vec![
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
@@ -742,11 +742,18 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
     Ok(request)
 }
 
-fn valid_url(url: &str) -> bool {
-    url.len() <= 4096 && !url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) && url.parse::<axum::http::Uri>().is_ok_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https")) &&
-            uri.authority().is_some_and(|authority| !authority.host().is_empty() && !authority.as_str().contains('@'))
-    })
+/// A valid address, with the scheme and the host in lower case so that one address has one form.
+pub fn normal_url(url: &str) -> Option<String> {
+    if url.len() > 4096 || url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    let authority = uri.authority()?.as_str();
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host()?.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let end = url.find("://")? + "://".len() + authority.len();
+    Some(format!("{}{}", url[..end].to_ascii_lowercase(), &url[end..]))
 }
 
 fn check(param: &Param, value: Value) -> Res<Value> {
@@ -784,7 +791,7 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Bool => value.as_bool().or_else(|| text?.parse().ok()).map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
-        Kind::Url => text.map(str::trim).filter(|url| valid_url(url)).map(Value::from)
+        Kind::Url => text.and_then(|url| normal_url(url.trim())).map(Value::from)
             .ok_or_else(|| bad("an HTTP or HTTPS address without credentials, at most 4,096 bytes")),
         // Some keyboards leave out the variation selector. Keep one spelling of each emoji.
         Kind::Emoji => text.and_then(|s| emojis::get(s.trim())).map(|emoji| emoji.as_str().into())
@@ -795,7 +802,10 @@ fn check(param: &Param, value: Value) -> Res<Value> {
                 Value::Array(a) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>().ok_or_else(|| bad("a list of text"))?,
                 _ => return Err(bad("a comma-separated list")),
             };
-            if items.len() > 50 || (param.kind != Kind::Tags && (items.is_empty() || items.iter().any(String::is_empty))) {
+            if items.len() > 50 {
+                return Err(bad("a list of at most 50 entries"));
+            }
+            if param.kind != Kind::Tags && (items.is_empty() || items.iter().any(String::is_empty)) {
                 return Err(bad("a list without empty entries"));
             }
             if let Kind::Choices(options) = param.kind
@@ -803,8 +813,9 @@ fn check(param: &Param, value: Value) -> Res<Value> {
             {
                 return Err(bad(&format!("any of {}", options.join(", "))));
             }
-            if param.kind == Kind::Urls && !items.iter().all(|url| valid_url(url)) {
-                return Err(bad("a list of HTTP or HTTPS addresses without credentials, each at most 4,096 bytes"));
+            if param.kind == Kind::Urls {
+                items = items.iter().map(|url| normal_url(url)).collect::<Option<_>>()
+                    .ok_or_else(|| bad("a list of HTTP or HTTPS addresses without credentials, each at most 4,096 bytes; use --json if one has a comma"))?;
             }
             if param.kind == Kind::Tags {
                 for tag in &mut items {

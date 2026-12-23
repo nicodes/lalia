@@ -297,6 +297,7 @@ impl Store {
         }
         if version < 19 {
             tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
+            ticket_prs::normalize(&tx)?;
         }
         if version < 20 {
             tx.execute_batch(include_str!("migrations/0020_reactions.sql"))?;
