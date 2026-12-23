@@ -39,4 +39,7 @@ test("an offline parent stays while somebody below it is there", () => {
 
 test("nobody gets lost when a parent is unknown or the links make a circle", () => {
   expect(outline([agent("a", "idle", "nobody"), agent("b", "idle", "c"), agent("c", "idle", "b"), agent("d", "idle", "d")]).toSorted()).toEqual(["a", "b", "c", "d"]);
+  // Somebody below a circle, and a circle that is offline.
+  expect(outline([agent("b", "idle", "c"), agent("c", "idle", "b"), agent("e", "working", "b")]).toSorted()).toEqual(["b", "c", "e"]);
+  expect(outline([agent("b", "offline", "c"), agent("c", "offline", "b")], "")).toEqual(["2 offline", "b", "c"]);
 });
