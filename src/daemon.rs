@@ -223,6 +223,11 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
             "auth.login" => credentials(store.login(text("username")?, text("passcode")?)?),
             "auth.logout" => store.logout(&store.authenticate(token.as_deref())?)?,
             "auth.rotate" => credentials(store.rotate(&store.authenticate(token.as_deref())?)?),
+            "admin.user.reset-passcode" => {
+                let command = crate::registry::find(&op).expect("reset-passcode is registered");
+                let args = crate::registry::validate(command, input)?.args;
+                store.reset_passcode(token.as_deref(), args.str("username"))?
+            }
             "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
             _ => store.call(&op, token.as_deref(), input)?,
         })

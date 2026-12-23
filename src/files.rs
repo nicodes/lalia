@@ -2,12 +2,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::error::{Res, internal};
+use crate::error::{Error, Res, internal, not_found};
 
 pub struct Home(pub PathBuf);
 
@@ -42,6 +42,35 @@ impl Home {
     /// Proves to the daemon that the caller can read LALIA_HOME.
     pub fn control(&self) -> PathBuf {
         self.0.join("control.token")
+    }
+
+    /// Recovery runs locally, with private files and the daemon's exclusive lock.
+    pub fn recovery_lock(&self) -> Res<File> {
+        // SAFETY: geteuid has no arguments and returns this process's effective UID.
+        let uid = unsafe { libc::geteuid() };
+        let owned = |m: &fs::Metadata| m.uid() == uid && m.mode() & 0o077 == 0;
+        let metadata = |path: &Path| fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => not_found("Local Lalia database"),
+            _ => e.into(),
+        });
+        let directory = metadata(&self.0)?;
+        if !directory.is_dir() || !owned(&directory) {
+            return Err(Error::new("FORBIDDEN", "Recovery requires a private LALIA_HOME owned by this OS user."));
+        }
+        let db = metadata(&self.database())?;
+        if !db.is_file() || !owned(&db) {
+            return Err(Error::new("FORBIDDEN", "Recovery requires a private database owned by this OS user."));
+        }
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.lock())?;
+        let meta = lock.metadata()?;
+        if !meta.is_file() || !owned(&meta) {
+            return Err(Error::new("FORBIDDEN", "Recovery requires a private lock file owned by this OS user."));
+        }
+        if lock.try_lock().is_err() {
+            return Err(Error::new("CONFLICT", "Stop the local daemon and finish any other recovery before recovering the administrator."));
+        }
+        Ok(lock)
     }
     pub fn profile(&self, name: &str) -> PathBuf {
         self.0.join("profiles").join(format!("{}.json", name.trim_start_matches('@').to_ascii_lowercase()))

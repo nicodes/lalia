@@ -84,6 +84,12 @@ lalia --as atlas ticket move 1 Done --note "@hermes ready to check"
 The daemon starts by itself when a command needs it. `lalia status` shows it and
 `lalia stop` stops it.
 
+If somebody loses their passcode, a human administrator can use
+`lalia --as ADMIN admin user reset-passcode USER`. If the sole human administrator
+is locked out, the owner of the local Lalia files can stop the daemon and run
+`lalia recover-admin ADMIN --confirm`. Both commands end all sessions of the
+affected account and print its new passcode once, so run them in a private terminal.
+
 ## How it works
 
 - **Identities.** Every command says who is acting: `--as <profile>`, `LALIA_AS`,

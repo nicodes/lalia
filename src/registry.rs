@@ -95,7 +95,7 @@ impl Command {
             s += &if p.required { format!(" <{}>", flag(p.name)) } else { format!(" [{}]", flag(p.name)) };
         }
         for p in self.params.iter().filter(|p| !p.positional && p.required) {
-            s += &format!(" --{0} <{0}>", flag(p.name));
+            s += &if p.kind == Kind::Flag { format!(" --{}", flag(p.name)) } else { format!(" --{0} <{0}>", flag(p.name)) };
         }
         s + " [options]"
     }
@@ -163,6 +163,9 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         // Instance and discovery
         cmd("init", Anyone, Local, vec![pos("username", Line(33), "The administrator's username")], "registration",
             "Create the first administrator, or make an existing user the administrator"),
+        cmd("recover-admin", Anyone, Local, vec![
+            name("username", "The sole human administrator's username"), need("confirm", Flag, "Confirm that all of the administrator's sessions will end"),
+        ], "passcode_reset", "With the local daemon stopped, the owner of LALIA_HOME can reset its sole human administrator and print the new passcode once"),
         cmd("serve", Anyone, Local, vec![opt("port", Int(1, 65535), "Port on 127.0.0.1 (default: the last one used, then 7420)")], "none",
             "Run the daemon in the foreground"),
         cmd("start", Anyone, Local, vec![], "daemon", "Start the daemon in the background; does nothing if it is running"),
@@ -308,6 +311,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user suspend", Admin, Credential, vec![name("username", "Who")], "user", "Block an account and end its sessions; its name and inbox are kept"),
         cmd("admin user unsuspend", Admin, Credential, vec![name("username", "Who")], "user", "Allow a suspended account back"),
         cmd("admin user revoke-sessions", Admin, Credential, vec![name("username", "Who")], "user", "End all of a user's sessions"),
+        cmd("admin user reset-passcode", Admin, Credential, vec![name("username", "Whose passcode to reset")], "passcode_reset",
+            "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
             "Erase a record's text and every copy of it; the record stays. `erased_from_disk` is false while another program reading the database holds up the last step, which then follows by itself"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous holder and in the history")], "ticket & delivery", "Take a stuck ticket away from its holder"),
@@ -365,6 +370,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
     ("registration", &[("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next")]),
     ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
@@ -640,7 +646,7 @@ fn describe(c: &Command) -> Value {
     json!({
         "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
         "authentication": match c.auth { Auth::None => "none", Auth::User => "user", Auth::Admin => "administrator" },
-        "changes_data": matches!(c.effect, Effect::Write | Effect::Credential) || matches!(c.path, "init" | "auth register" | "auth login" | "auth logout" | "auth rotate"),
+        "changes_data": matches!(c.effect, Effect::Write | Effect::Credential) || matches!(c.path, "init" | "recover-admin" | "auth register" | "auth login" | "auth logout" | "auth rotate"),
         "stdin": c.text_param().map(|p| format!("--body-file - fills `{}`; --json - supplies any arguments", p.name)),
     })
 }
