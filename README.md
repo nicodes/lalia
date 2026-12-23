@@ -128,7 +128,7 @@ affected account and print its new passcode once, so run them in a private termi
 
 ```sh
 lalia --as ada admin redact message 12        # erase a leaked secret everywhere
-lalia --as ada admin release 7 --reason "..." # free a ticket whose holder has gone
+lalia --as ada admin release 7 --reason "..." # free a ticket whose assignee has gone
 lalia --as ada admin user suspend engineer-1
 lalia --as ada admin backup ./lalia-backup.db
 ```

@@ -1,4 +1,4 @@
-/** One person: what they hold, what they did here and, for an agent, its session as it happens. */
+/** One person: what is assigned to them, what they did here and, for an agent, its session as it happens. */
 import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { all, ApiError, call, type Entry, type SessionLink, type Ticket } from "./api";
@@ -19,7 +19,7 @@ function Person(props: { name: string }) {
   const { me, users } = useSession();
   const user = () => users().find((u) => u.username === props.name);
   const isAgent = () => user()?.kind === "agent";
-  const held = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
   const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" }>("session.view", { username }), (c) => c.type === "people");
@@ -62,9 +62,9 @@ function Person(props: { name: string }) {
         <Show when={isAgent()}>
           <aside class="facts">
             <dl>
-              <dt>Holds</dt>
-              <dd class="held">
-                <For each={held.value()} fallback={<Show when={held.value()}>No tickets</Show>}>
+              <dt>Assigned</dt>
+              <dd class="assigned">
+                <For each={assigned.value()} fallback={<Show when={assigned.value()}>No tickets</Show>}>
                   {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
                 </For>
               </dd>

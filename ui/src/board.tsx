@@ -60,7 +60,7 @@ export function BoardPage() {
                         <footer>
                           <span class="number">#{ticket.id}</span>
                           <Show when={ticket.comment_count}><span>{ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}</span></Show>
-                          <Show when={ticket.assignee}>{(name) => <span class="holder" title={`Held by ${name()}`}><Avatar name={name()} /></span>}</Show>
+                          <Show when={ticket.assignee}>{(name) => <span class="assignee" title={`Assigned to ${name()}`}><Avatar name={name()} /></span>}</Show>
                         </footer>
                       </li>
                     )}

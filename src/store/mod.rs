@@ -670,7 +670,7 @@ impl Ctx<'_> {
         let user = self.user_id(name)?;
         let human: bool = self.tx.query_row("SELECT kind = 'human' FROM users WHERE id = ?1", [user], |r| r.get(0))?;
         if human {
-            return Err(invalid(format!("@{} is a person and cannot hold tickets. Tell the person through your main agent.", name.trim_start_matches('@'))));
+            return Err(invalid(format!("@{} is a person and cannot be assigned tickets. Tell the person through your main agent.", name.trim_start_matches('@'))));
         }
         Ok(user)
     }

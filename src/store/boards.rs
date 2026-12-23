@@ -552,14 +552,14 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
     if !archived {
         release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
     }
-    if let Some(holder) = ticket.assignee.filter(|holder| archived && *holder != ctx.me.id) {
+    if let Some(assignee) = ticket.assignee.filter(|assignee| archived && *assignee != ctx.me.id) {
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
-        ctx.deliver(json!({}), ticket.source(), &content, vec![(holder, "archive")], MentionFailures::default())?;
+        ctx.deliver(json!({}), ticket.source(), &content, vec![(assignee, "archive")], MentionFailures::default())?;
     }
     Ok(load(ctx, ticket.id)?.json)
 }
 
-/// Old archived tickets keep their historical holder until they become active again.
+/// Old archived tickets keep their historical assignee until they become active again.
 pub(super) fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>, ticket: Option<i64>) -> Res<()> {
     let mut statement = tx.prepare(
         "SELECT t.id, u.id, u.name FROM tickets t
@@ -567,14 +567,14 @@ pub(super) fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>
          WHERE u.kind = 'human' AND t.archived_at IS NULL AND b.archived_at IS NULL
            AND (?1 IS NULL OR b.id = ?1) AND (?2 IS NULL OR t.id = ?2) ORDER BY t.id",
     )?;
-    let held = statement.query_map(params![board, ticket], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+    let assigned = statement.query_map(params![board, ticket], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    for (id, holder, name) in held {
+    for (id, assignee, name) in assigned {
         let data = json!({ "from": name, "automatic": true });
         tx.execute("UPDATE tickets SET assignee_id = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
         tx.execute(
             "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, 'released', ?3, ?4)",
-            params![id, holder, data.to_string(), now],
+            params![id, assignee, data.to_string(), now],
         )?;
     }
     Ok(())
@@ -588,9 +588,9 @@ pub fn restore_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     set_ticket_archived(ctx, args, false)
 }
 
-fn held(ticket: &Ticket) -> Error {
-    let holder = ticket.text("assignee");
-    Error::new("TICKET_ALREADY_CLAIMED", format!("Ticket {} is assigned to @{holder}.", ticket.id)).with("ticket_id", ticket.id).with("assignee", holder)
+fn assigned(ticket: &Ticket) -> Error {
+    let assignee = ticket.text("assignee");
+    Error::new("TICKET_ALREADY_CLAIMED", format!("Ticket {} is assigned to @{assignee}.", ticket.id)).with("ticket_id", ticket.id).with("assignee", assignee)
 }
 
 fn set_assignee(ctx: &Ctx, ticket: i64, user: Option<i64>) -> Res<()> {
@@ -603,7 +603,7 @@ pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     ticket.require_active()?;
     match ticket.assignee {
         Some(user) if user == ctx.me.id => return Ok(ticket.json),
-        Some(_) => return Err(held(&ticket)),
+        Some(_) => return Err(assigned(&ticket)),
         None => {}
     }
     set_assignee(ctx, ticket.id, Some(ctx.me.id))?;
@@ -618,8 +618,8 @@ pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         None => return Ok(ticket.json),
         Some(user) if user == ctx.me.id => {}
         Some(_) => {
-            let holder = ticket.text("assignee");
-            return Err(Error::new("FORBIDDEN", format!("Only @{holder} can release ticket {}. An administrator can force it.", ticket.id)).with("assignee", holder));
+            let assignee = ticket.text("assignee");
+            return Err(Error::new("FORBIDDEN", format!("Only @{assignee} can release ticket {}. An administrator can force it.", ticket.id)).with("assignee", assignee));
         }
     }
     set_assignee(ctx, ticket.id, None)?;
@@ -635,8 +635,8 @@ pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         let source = ticket.source();
         return ctx.deliver(ticket.json, source, "", vec![], MentionFailures::default());
     }
-    if ticket.assignee.is_some_and(|holder| holder != ctx.me.id) {
-        return Err(held(&ticket));
+    if ticket.assignee.is_some_and(|assignee| assignee != ctx.me.id) {
+        return Err(assigned(&ticket));
     }
     set_assignee(ctx, ticket.id, Some(user))?;
     let after = load(ctx, ticket.id)?;
@@ -648,8 +648,8 @@ pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    let Some(holder) = ticket.assignee else {
-        return Err(Error::new("CONFLICT", format!("Nobody holds ticket {}.", ticket.id)));
+    let Some(assignee) = ticket.assignee else {
+        return Err(Error::new("CONFLICT", format!("Ticket {} has no assignee.", ticket.id)));
     };
     set_assignee(ctx, ticket.id, None)?;
     record(ctx, ticket.id, "force_released", json!({ "from": ticket.json["assignee"], "reason": args.opt("reason") }))?;
@@ -658,7 +658,7 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         text += &format!(" Reason: {reason}");
     }
     let source = ticket.source();
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(holder, "assignment")], MentionFailures::default())
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(assignee, "assignment")], MentionFailures::default())
 }
 
 // Comments and history

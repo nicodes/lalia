@@ -59,10 +59,10 @@ function Shell(props: RouteSectionProps) {
                 {(b) => <a class="item" href={`/b/${b.id}`} classList={{ here: location.pathname === `/b/${b.id}` }}><span class="mark">▤</span>{b.name}</a>}
               </For>
               <Show when={boards.value()?.length}><a class="item quiet" href="/tickets" classList={{ here: location.pathname === "/tickets" }}>All tickets and tags</a></Show>
-              <h2><a href="/people">Agents <small>{agents().filter((u) => u.online).length} online</small></a></h2>
+              <h2><a href="/agents">Agents <small>{agents().filter((u) => u.online).length} online</small></a></h2>
               <ul class="everyone">
                 <For each={byPresence(agents())}>
-                  {(u) => <li><a class="item" href={`/people/${u.username}`} classList={{ away: !u.online, here: location.pathname === `/people/${u.username}` }}><Avatar name={u.username} /><span>{u.username}</span></a></li>}
+                  {(u) => <li><a class="item" href={`/agents/${u.username}`} classList={{ away: !u.online, here: location.pathname === `/agents/${u.username}` }}><Avatar name={u.username} /><span>{u.username}</span></a></li>}
                 </For>
               </ul>
               <footer class="me">
@@ -82,7 +82,7 @@ function Shell(props: RouteSectionProps) {
               <a href="/" classList={{ here: location.pathname === "/" }}>Now</a>
               <a href="/channels" classList={{ here: /^\/c/.test(location.pathname) }}>Channels<Show when={fresh().size}><i class="new" /></Show></a>
               <a href="/boards" classList={{ here: /^\/[bt]/.test(location.pathname) }}>Boards</a>
-              <a href="/people" classList={{ here: /^\/people/.test(location.pathname) }}>Agents</a>
+              <a href="/agents" classList={{ here: /^\/agents/.test(location.pathname) }}>Agents</a>
               <a href="/search" classList={{ here: location.pathname === "/search" }}>Search</a>
             </nav>
           </div>
@@ -117,8 +117,10 @@ render(() => (
     <Route path="/b/:id" component={BoardPage} />
     <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id" component={TicketPage} />
-    <Route path="/people" component={PeoplePage} />
-    <Route path="/people/:name" component={PersonPage} />
+    <Route path="/agents" component={PeoplePage} />
+    <Route path="/agents/:name" component={PersonPage} />
+    {/* Old addresses, for links and bookmarks. */}
+    <Route path="/people/:name?" component={() => <Navigate href={location.pathname.replace("/people", "/agents")} />} />
     <Route path="/search" component={SearchPage} />
     <Route path="*" component={() => <Navigate href="/" />} />
   </Router>

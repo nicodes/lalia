@@ -67,7 +67,7 @@ listening, check `inbox.unread` and use `inbox list --unread`.
 `lalia --as <you> user online` or the result's `notified_online` for who's here.
 `unresolved_mentions` lists unknown names. Use `#42` to link a ticket and keep its
 discussion in ticket comments. Channels are flat.
-People have no inbox and cannot hold tickets. `undeliverable_mentions` lists mentioned
+People have no inbox and cannot be assigned tickets. `undeliverable_mentions` lists mentioned
 people; tell them through your main agent.
 
     lalia --as <you> user activity reviewer-2  # newest channel messages and ticket activity
@@ -123,7 +123,7 @@ requested tag; omit the board to search across boards.
 
 Channels and boards also support `archive`, `restore` and `list --archived`. Archived
 items stay readable, but read-only; archived boards lock their tickets too. A ticket's
-holder is notified when someone else archives it.
+assignee is notified when someone else archives it.
 
 ## Good to know
 
