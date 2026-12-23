@@ -96,6 +96,19 @@ fn endpoint<'a>(data: &'a Value, name: &str, id: &str) -> Option<Endpoint<'a>> {
     Some(Endpoint { name: data[name].as_str()?, id: data[id].as_i64() })
 }
 
+fn column_move(event: &Event) -> Option<Endpoint<'_>> {
+    if event.kind != "moved" {
+        return None;
+    }
+    let from = endpoint(&event.data, "from", "from_column_id")?;
+    let to = endpoint(&event.data, "to", "to_column_id")?;
+    let changed = match (from.id, to.id) {
+        (Some(from), Some(to)) => from != to,
+        _ => !from.name.eq_ignore_ascii_case(to.name),
+    };
+    changed.then_some(to)
+}
+
 #[derive(Default)]
 struct NameEvidence<'a> {
     neighbors: Vec<&'a str>,
@@ -350,6 +363,7 @@ struct Replay<'a> {
     visit: Visit,
     active: bool,
     participating: bool,
+    selected_by_person: bool,
     work_start: Option<Time>,
     assignments: BTreeMap<String, Time>,
     last_assignment: BTreeMap<String, Time>,
@@ -358,11 +372,20 @@ struct Replay<'a> {
 }
 
 pub(super) fn replay(ticket: Ticket, options: &Options, columns: &Columns, people: &People) -> Option<Facts> {
-    let initial = ticket.events.iter().find_map(|event| match event.kind.as_str() {
-        "created" => endpoint(&event.data, "column", "column_id"),
-        "moved" => endpoint(&event.data, "from", "from_column_id"),
-        _ => None,
-    }).map_or(columns.ids[&ticket.column], |endpoint| columns.resolve(endpoint));
+    // Even when a legacy name is ambiguous across tickets, the last real visit
+    // of this ticket is to its current column ID. Reorders do not begin visits.
+    // Use the whole history to find that visit, including moves after the window.
+    let current_column = columns.ids[&ticket.column];
+    let last_move = ticket.events.iter().rposition(|event| column_move(event).is_some());
+    let initial = if last_move.is_some() {
+        ticket.events.iter().find_map(|event| match event.kind.as_str() {
+            "created" => endpoint(&event.data, "column", "column_id"),
+            "moved" => endpoint(&event.data, "from", "from_column_id"),
+            _ => None,
+        }).map_or(current_column, |endpoint| columns.resolve(endpoint))
+    } else {
+        current_column
+    };
     let active = !ticket.archived || ticket.events.iter().any(|event| event.kind == "archived");
     let tags = if ticket.events.iter().any(|event| event.kind == "tagged") { Vec::new() } else { ticket.tags };
     let mut replay = Replay {
@@ -374,6 +397,7 @@ pub(super) fn replay(ticket: Ticket, options: &Options, columns: &Columns, peopl
         visit: Visit::new(initial, ticket.created, active),
         active,
         participating: options.period.contains(ticket.created),
+        selected_by_person: false,
         work_start: None,
         assignments: BTreeMap::new(),
         last_assignment: BTreeMap::new(),
@@ -383,14 +407,22 @@ pub(super) fn replay(ticket: Ticket, options: &Options, columns: &Columns, peopl
     if !ticket.events.iter().any(|event| event.kind == "created") {
         replay.enter(ticket.created);
     }
-    for event in ticket.events.into_iter().take_while(|event| event.at < options.period.until) {
-        replay.event(event);
+    for (index, event) in ticket.events.into_iter().take_while(|event| event.at < options.period.until).enumerate() {
+        let terminal_column = (Some(index) == last_move).then_some(current_column);
+        replay.event(event, terminal_column);
     }
     replay.finish()
 }
 
 impl Replay<'_> {
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event, terminal_column: Option<ColumnIndex>) {
+        if event.kind == "moved" {
+            if let Some(to) = column_move(&event) {
+                let to = terminal_column.unwrap_or_else(|| self.columns.resolve(to));
+                self.move_to(to, event.at);
+            }
+            return;
+        }
         let Event { at, kind, data, comment_author } = event;
         match kind.as_str() {
             "created" => {
@@ -401,14 +433,6 @@ impl Replay<'_> {
                     self.reviewers.insert(reviewer.into(), (at, false));
                 }
                 self.enter(at);
-            }
-            "moved" => {
-                if let Some(to) = endpoint(&data, "to", "to_column_id") {
-                    let to = self.columns.resolve(to);
-                    if to != self.visit.column {
-                        self.move_to(to, at);
-                    }
-                }
             }
             "archived" => {
                 self.pause_visit(at);
@@ -517,7 +541,7 @@ impl Replay<'_> {
     }
 
     fn credit(&mut self, at: Time, mut metric: impl FnMut(&mut Self, &str, i64) -> Option<Metric>) {
-        if !self.options.detailed && !self.options.filter.by_person() {
+        if !self.options.detailed {
             return;
         }
         let assignments = if self.assignments.is_empty() { &self.last_assignment } else { &self.assignments };
@@ -544,9 +568,12 @@ impl Replay<'_> {
     }
 
     fn participation(&mut self, name: &str, start: Time, end: Time) {
-        if (self.options.detailed || self.options.filter.by_person()) && self.options.period.overlaps(start, end)
-            && self.people.get(name).is_some_and(|person| person.matches_during(name, start.max(self.options.period.since), end, &self.options.filter))
+        let period = &self.options.period;
+        if (self.options.detailed || self.options.filter.by_person())
+            && (period.overlaps(start, end) || (start == end && period.contains(start)))
+            && self.people.get(name).is_some_and(|person| person.matches_during(name, start.max(period.since), end, &self.options.filter))
         {
+            self.selected_by_person = true;
             self.facts.participants.insert(name.into());
         }
     }
@@ -558,6 +585,7 @@ impl Replay<'_> {
             first.then(|| (at - *requested).num_milliseconds())
         });
         if self.options.period.contains(at) && self.matches(name, at) {
+            self.selected_by_person = true;
             self.observe(name, at, Metric::Comments);
             if let Some(ms) = response {
                 self.observe(name, at, Metric::ReviewResponse(ms));
@@ -578,7 +606,7 @@ impl Replay<'_> {
         for (name, (start, _)) in std::mem::take(&mut self.reviewers) {
             self.participation(&name, start, end);
         }
-        if !self.participating || (self.options.filter.by_person() && self.facts.participants.is_empty())
+        if !self.participating || (self.options.filter.by_person() && !self.selected_by_person)
             || (!self.options.filter.tags.is_empty() && !self.facts.tags.iter().any(|tag| self.options.filter.tags.contains(&tag.as_str())))
         {
             return None;

@@ -80,7 +80,8 @@ readable. Use `column update <id> --finished true` to mark a column. Use
 
 The summary covers the board's history by default. `--full` adds flow charts,
 column times, open tickets, and agent, model, role and tag breakdowns. Dates use
-UTC; `--since` includes the start and `--until` excludes the end. Use `--agents`,
+UTC; `--since` includes the start and `--until` excludes the end. Time bounds
+accept up to millisecond precision. Use `--agents`,
 `--models` and `--tags` to select tickets. Use `--work-column` and `--review-column`
 to choose which columns count as starting work and entering review.
 

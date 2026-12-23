@@ -28,6 +28,7 @@ pub enum Kind {
     Choices(&'static [&'static str]),
     Choice(&'static [&'static str]),
     Time,
+    MillisecondTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -348,7 +349,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board stats", User, Read, vec![board(),
-            opt("since", Time, "Start of the period, inclusive"), opt("until", Time, "End of the period, exclusive"),
+            opt("since", MillisecondTime, "Start of the period, inclusive"), opt("until", MillisecondTime, "End of the period, exclusive"),
             opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
             opt("tags", Tags, "Any of these tags at the end of the period"),
             opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
@@ -764,12 +765,16 @@ fn check(param: &Param, value: Value) -> Res<Value> {
             }
             Ok(items.into())
         }
-        Kind::Time => {
+        Kind::Time | Kind::MillisecondTime => {
             let s = text.ok_or_else(|| bad("an RFC 3339 time"))?;
             let time = chrono::DateTime::parse_from_rfc3339(s).map(|t| t.to_utc()).ok().or_else(|| {
                 chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|t| t.and_utc())
             });
-            time.map(|t| crate::store::stamp(t).into()).ok_or_else(|| bad("a time such as 2026-01-31T09:00:00Z or 2026-01-31"))
+            let time = time.ok_or_else(|| bad("a time such as 2026-01-31T09:00:00Z or 2026-01-31"))?;
+            if param.kind == Kind::MillisecondTime && time.timestamp_subsec_nanos() % 1_000_000 != 0 {
+                return Err(bad("a time with millisecond precision or less"));
+            }
+            Ok(crate::store::stamp(time).into())
         }
     }
 }
@@ -860,6 +865,7 @@ fn describe(c: &Command) -> Value {
             Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),
             Kind::Choice(o) => ("string", json!({ "values": o })),
             Kind::Time => ("time", json!({})),
+            Kind::MillisecondTime => ("time", json!({ "precision": "milliseconds" })),
         };
         let mut v = json!({ "name": p.name, "cli": if p.positional { format!("<{}>", flag(p.name)) } else { format!("--{}", flag(p.name)) },
             "type": ty, "required": p.required, "about": p.help });

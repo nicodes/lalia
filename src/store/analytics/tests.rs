@@ -241,9 +241,22 @@ fn people_model_history_tags_and_period_filters() {
     let cross_match = board.stats(json!({ "agents": [BIRCH], "models": ["new-model"] }));
     assert_eq!(cross_match["ticket_count"], 0);
 
-    let fallback = board.stats(json!({ "since": "2025-01-06", "until": "2025-01-07", "full": true, "agents": [AMBER], "tags": ["first"] }));
+    let fallback = board.stats(json!({ "since": at(6), "until": at(7), "full": true, "tags": ["first"] }));
     count(&fallback["agents"][0]["metrics"]["finished"], 1, 1);
     duration(&fallback["agents"][0]["metrics"]["assignment_to_finished"], 1, 1, 1.5, 1.5, 1.5);
+    count(&fallback["agents"][0]["metrics"]["rework_tickets"], 0, 0);
+    for filter in [json!({ "agents": [AMBER] }), json!({ "models": ["new-model"] })] {
+        let mut args = filter;
+        args["since"] = json!(at(6));
+        args["until"] = json!(at(7));
+        args["tags"] = json!(["first"]);
+        let short = board.stats(args.clone());
+        args["full"] = json!(true);
+        let full = board.stats(args);
+        assert_eq!(short["ticket_count"], 0); // Credit alone does not select the ticket.
+        assert_eq!(full["summary"], short["summary"]);
+        assert_eq!(full["agents"], json!([]));
+    }
     let late = board.stats(json!({ "since": at(3), "full": true, "agents": [BIRCH] }));
     duration(&late["agents"][0]["metrics"]["review_request_to_response"], 1, 1, 0.5, 0.5, 0.5);
 }
@@ -269,21 +282,55 @@ fn no_finished_column_and_empty_board() {
 #[test]
 fn ambiguous_old_names_stay_separate_and_new_ids_survive_name_reuse() {
     let board = Board::new(true);
-    let [queue, work, review, _] = board.columns[..] else { unreachable!() };
+    let [queue, _, review, shipped] = board.columns[..] else { unreachable!() };
     let db = board.store.db();
-    for (id, column) in [(1, work), (2, review), (3, review)] {
+    for (id, column) in [(1, shipped), (2, review), (3, review), (4, review), (5, shipped)] {
         board.ticket(&db, id, column, 1);
     }
     board.event(&db, 1, &at(1), "created", json!({ "column": "Old" }));
     board.event(&db, 2, &at(1), "created", json!({ "column": "Old" }));
     board.event(&db, 3, &at(1), "created", json!({ "column": "Work", "column_id": queue }));
     board.event(&db, 3, &at(2), "moved", json!({ "from": "Queue", "from_column_id": queue, "to": "Review", "to_column_id": review }));
+    board.event(&db, 4, &at(1), "created", json!({ "column": "Old" }));
+    board.move_ticket(&db, 4, 3, "Old", "Review");
+    board.event(&db, 5, &at(1), "created", json!({ "column": "Queue" }));
+    board.move_ticket(&db, 5, 3, "Queue", "Old");
+    board.move_ticket(&db, 5, 4, "Old", "Old"); // Reorder in the last column.
     drop(db);
     let stats = board.stats(json!({ "full": true }));
     assert_eq!(stats["unmapped_columns"], json!(["Old"]));
-    duration(&stats["columns"][0]["time_in_column"], 1, 1, 1.0, 1.0, 1.0);
+    duration(&stats["columns"][0]["time_in_column"], 2, 2, 1.5, 2.0, 2.0);
     assert_eq!(stats["columns"][0]["aliases"], json!(["Work"]));
-    duration(&stats["columns"][4]["waiting"], 2, 2, 8.0, 8.0, 8.0);
+    count(&stats["summary"]["open"], 3, 3);
+    count(&stats["summary"]["finished"], 2, 2);
+    count(&stats["series"][7]["open"], 3, 3);
+    duration(&stats["columns"][3]["waiting"], 2, 2, 7.0, 8.0, 8.0);
+    duration(&stats["columns"][4]["time_in_column"], 1, 1, 2.0, 2.0, 2.0);
+    assert_eq!(stats["columns"][4]["waiting"]["tickets"], 0);
+    let before_later_move = board.stats(json!({ "full": true, "until": at(2) }));
+    duration(&before_later_move["columns"][4]["waiting"], 1, 1, 1.0, 1.0, 1.0);
+    let open = board.stats(json!({ "drilldown": stats["summary"]["open"]["key"] }));
+    assert_eq!(open["data"], json!([2, 3, 4]));
+}
+
+#[test]
+fn period_bounds_do_not_round_across_events() {
+    let board = Board::new(true);
+    let db = board.store.db();
+    board.ticket(&db, 1, board.columns[0], 1);
+    board.event(&db, 1, &at(1), "created", json!({ "column": "Queue", "assignee": null }));
+    drop(db);
+    let until = board.stats(json!({ "since": "2024-12-31T23:59:59.999Z", "until": at(1) }));
+    count(&until["summary"]["created"], 0, 0);
+    let since = board.stats(json!({ "since": at(1), "until": "2025-01-01T00:00:00.001Z" }));
+    count(&since["summary"]["created"], 1, 1);
+    for name in ["since", "until"] {
+        let mut args = json!({ "board": "Workshop" });
+        args[name] = json!("2025-01-01T00:00:00.000500Z");
+        let error = board.store.call("board.stats", Some(&board.token), args).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert_eq!(error.extra["argument"], name);
+    }
 }
 
 #[test]
