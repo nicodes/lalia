@@ -3,18 +3,20 @@ import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
-import { live, onChange } from "./live";
+import { connected, live, onChange } from "./live";
 import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
-import { type Part, View } from "./view";
+import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
   const params = useParams<{ name: string; message?: string }>();
   const [search] = useSearchParams<{ m?: string }>();
   const navigate = useNavigate();
-  const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: name }), (c) => c.type === "channels");
+  /** The channel of this address, by ID: its name can change while it is open. */
+  let known: { id: number; name: string } | undefined;
+  const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: known?.name === name ? String(known.id) : name }), (c) => c.type === "channels");
   const [part, setPart] = createSignal<Part>();
   const [missing, setMissing] = createSignal<number>();
-  const [failed, setFailed] = createSignal(false);
+  const [failed, setFailed] = createSignal<Failed>();
   let scroller: HTMLDivElement | undefined;
 
   const atEnd = () => !scroller?.isConnected || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
@@ -22,6 +24,12 @@ export function ChannelPage() {
   // A notice above takes room; keep the newest message in sight.
   const room = new ResizeObserver(() => atEnd() && toEnd());
   onCleanup(() => room.disconnect());
+
+  const inSight = (id: string) => {
+    const row = document.getElementById(id);
+    const [a, b] = [row, scroller].map((e) => e?.getBoundingClientRect());
+    return a && b && a.bottom > b.top && a.top < b.bottom ? row : undefined;
+  };
 
   /** Run something that changes the list, and keep the first message in sight where it is. */
   const still = (change: () => void) => {
@@ -36,8 +44,11 @@ export function ChannelPage() {
     atEnd,
     show: (next, to) => {
       if (to === undefined) return still(() => setPart(next));
+      const linked = to === "end" && inSight(`message-${params.message}`);
       setPart(next);
-      if (to === "end") toEnd();
+      // Follow the channel, but do not lose the message that the address is about.
+      if (linked) scroller!.scrollTop += Math.max(0, linked.getBoundingClientRect().top - scroller!.getBoundingClientRect().top);
+      else if (to === "end") toEnd();
       else point(`message-${to}`);
     },
     point: (id) => point(`message-${id}`),
@@ -45,11 +56,22 @@ export function ChannelPage() {
     elsewhere: (name, id) => navigate(toMessage(name, id), { replace: true }),
     failed: setFailed,
   });
+  let renamed = false;
   createEffect(on(() => [params.name, params.message, search.m] as const, ([name, message, old]) => {
     // The form of older links.
     if (!message && old) return navigate(toMessage(name, Number(old)), { replace: true });
+    // The channel has a new name, and nothing else changed.
+    if (renamed) return void (renamed = false);
     setMissing(undefined);
     view.go({ name, message: message ? Number(message) : undefined });
+  }));
+  createEffect(on(() => [channel.value()?.id, channel.value()?.name] as const, ([id, name]) => {
+    if (!id || !name) return;
+    known = { id, name };
+    view.known(id, name);
+    if (name === params.name) return;
+    renamed = true;
+    navigate(params.message ? toMessage(name, Number(params.message)) : `/c/${name}`, { replace: true });
   }));
   onChange((change) => {
     if (change.type === "hello" || change.type === "redacted") view.changed("other");
@@ -57,15 +79,17 @@ export function ChannelPage() {
     else if (change.type === "message" && (!channel.value() || change.channel_id === channel.value()!.id)) view.changed("message");
   });
 
+  const unloaded = (what: Failed) => (what === "earlier" ? "Earlier messages" : what === "changes" ? "The newest changes" : params.message ? `Message ${params.message}` : "The channel");
+
   return (
-    <Show when={!channel.error() || part()} fallback={<Failure error={channel.error()!} what="channel" retry={() => { void channel.refresh(); view.changed("other"); }} />}>
+    <Show when={!channel.error() || (part() && channel.error()!.code === "CONNECTION_FAILED")} fallback={<Failure error={channel.error()!} what="channel" retry={() => { void channel.refresh(); view.changed("other"); }} />}>
       <header class="bar">
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
         <Show when={channel.value()?.members?.length || channel.value()?.subscribers?.length}><Members names={channel.value()!.members ?? []} subscribers={channel.value()!.subscribers ?? []} /></Show>
       </header>
       <Show when={missing()}>{(id) => <p class="notice archived-note">There is no message {id()}.</p>}</Show>
-      <Show when={failed()}><p class="notice archived-note"><span>{params.message ? `Message ${params.message}` : "The channel"} did not load. Lalia tries again when the connection is back.</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
+      <Show when={failed()}><p class="notice archived-note"><span>{unloaded(failed()!)} did not load.{connected() ? "" : " Lalia tries again when the connection is back."}</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
         <Show when={part()?.earlier}><button class="link more" onClick={() => view.earlier()}>Show earlier messages</button></Show>
         <Show when={part()}>

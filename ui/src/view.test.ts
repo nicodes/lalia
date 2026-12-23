@@ -7,11 +7,13 @@ class Daemon {
   all: Message[] = [];
   cut = false;
   calls: string[] = [];
+  /** The names of the channels, by ID. */
+  names = ["", "one", "two"];
   held: { op: string; args: Record<string, number>; release: () => void }[] = [];
   hold: (op: string, args: Record<string, number>) => boolean = () => false;
 
   post(count: number, channel = "one") {
-    for (let i = 0; i < count; i++) this.all.push({ id: this.all.length + 1, channel, body: `text ${this.all.length + 1}` } as Message);
+    for (let i = 0; i < count; i++) this.all.push({ id: this.all.length + 1, channel, channel_id: this.names.indexOf(channel), body: `text ${this.all.length + 1}` } as Message);
   }
   redact(id: number) {
     this.all = this.all.map((m) => (m.id === id ? { ...m, body: "", redacted_at: "now" } : m));
@@ -31,7 +33,9 @@ class Daemon {
   };
   private answer(op: string, a: Record<string, number> & { channel: string; order?: string }) {
     if (op === "message.view") return this.all.find((m) => m.id === a.id);
-    const found = this.all.filter((m) => m.channel === a.channel && m.id < (a.before ?? Infinity) && m.id > (a.after ?? 0));
+    const id = Number(a.channel) || this.names.indexOf(a.channel);
+    if (id < 1) return undefined;
+    const found = this.all.filter((m) => m.channel_id === id && m.id < (a.before ?? Infinity) && m.id > (a.after ?? 0));
     if (a.order !== "asc") found.reverse();
     return { data: found.slice(0, a.limit), next_cursor: found.length > a.limit! ? "more" : null };
   }
@@ -39,21 +43,21 @@ class Daemon {
 
 let daemon: Daemon;
 let view: View;
-let screen: { part?: Part; atEnd: boolean; went: (number | "end" | undefined)[]; pointed: number[]; missing?: number; elsewhere?: string; failed: boolean };
+let screen: { part?: Part; atEnd: boolean; went: (number | "end" | undefined)[]; pointed: number[]; missing?: number; elsewhere?: string; failed?: string };
 const settle = (ms = 25) => new Promise((done) => setTimeout(done, ms));
 const ids = () => screen.part?.messages.map((m) => m.id) ?? [];
 const numbers = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
 beforeEach(() => {
   daemon = new Daemon();
-  screen = { atEnd: true, went: [], pointed: [], failed: false };
+  screen = { atEnd: true, went: [], pointed: [] };
   view = new View(daemon.ask, {
     atEnd: () => screen.atEnd,
     show: (part, to) => { screen.part = part; screen.went.push(to); },
     point: (id) => screen.pointed.push(id),
     missing: (id) => { screen.missing = id; },
     elsewhere: (name) => { screen.elsewhere = name; },
-    failed: (yes) => { screen.failed = yes; },
+    failed: (what) => { screen.failed = what; },
   }, 1);
 });
 
@@ -192,17 +196,80 @@ test("a link waits for the connection, and only the daemon says that a message i
   daemon.cut = true;
   view.go({ name: "one", message: 40 });
   await settle();
-  expect(screen.failed).toBe(true);
+  expect(screen.failed).toBe("target");
   expect(screen.missing).toBeUndefined();
   daemon.cut = false;
   view.changed("other");
   await settle();
-  expect(screen.failed).toBe(false);
+  expect(screen.failed).toBeUndefined();
   expect(screen.went.at(-1)).toBe(40);
   view.go({ name: "one", message: 999 });
   await settle();
   expect(screen.missing).toBe(999);
   expect(ids().at(-1)).toBe(100);
+});
+
+test("a channel with a new name goes on, and a redaction reaches it", async () => {
+  daemon.post(60);
+  view.go({ name: "one" });
+  await settle();
+  view.known(1, "one");
+  daemon.names[1] = "new";
+  daemon.post(2, "new");
+  view.changed("message");
+  await settle();
+  expect(ids().at(-1)).toBe(62);
+  view.known(1, "new");
+  daemon.redact(60);
+  view.changed("other");
+  await settle();
+  expect(screen.part!.messages.find((m) => m.id === 60)!.body).toBe("");
+  view.go({ name: "new", message: 5 });
+  await settle();
+  expect(screen.elsewhere).toBeUndefined();
+  expect(screen.went.at(-1)).toBe(5);
+});
+
+test("one failure is tried again, and a second one is said", async () => {
+  daemon.post(60);
+  view.go({ name: "one" });
+  await settle();
+  const { ask } = daemon;
+  let refuse = 1;
+  (view as never as { ask: unknown }).ask = (op: string, args: object) => (refuse-- > 0 ? Promise.reject({ code: "INTERNAL" }) : ask(op, args));
+  daemon.post(1);
+  view.changed("message");
+  await settle(40);
+  expect(ids().at(-1)).toBe(61);
+  expect(screen.failed).toBeUndefined();
+  refuse = 2;
+  daemon.post(1);
+  view.changed("message");
+  await settle(40);
+  expect(screen.failed).toBe("changes");
+  refuse = 2;
+  view.earlier();
+  await settle(40);
+  expect(screen.failed).toBe("earlier");
+  view.changed("other");
+  await settle(40);
+  expect(screen.failed).toBeUndefined();
+  expect(ids()[0]).toBe(1);
+});
+
+test("at a link, somebody who scrolls up during a request is not pulled back", async () => {
+  daemon.post(100);
+  view.go({ name: "one", message: 100 });
+  await settle();
+  daemon.hold = () => !daemon.held.length;
+  daemon.post(1);
+  view.changed("message");
+  await settle();
+  screen.atEnd = false;
+  daemon.held[0]!.release();
+  await settle();
+  expect(ids().at(-1)).toBe(101);
+  expect(screen.went.at(-1)).toBeUndefined();
 });
 
 test("a message in another channel leads there", async () => {

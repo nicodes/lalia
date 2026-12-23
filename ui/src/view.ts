@@ -10,6 +10,8 @@ export const PAGE = 50;
 /** Messages without a gap between them, and whether the channel has more before or after them. */
 export interface Part { messages: Message[]; earlier: boolean; later: boolean }
 export interface Target { name: string; message?: number }
+/** What did not load: the target, the page before the first message, or changes to what is on screen. */
+export type Failed = "target" | "earlier" | "changes";
 
 export interface Screen {
   /** Whether the reader is at the end of what is shown, and so follows the channel. */
@@ -21,8 +23,8 @@ export interface Screen {
   missing(message: number): void;
   /** The message is in another channel, or its channel has a new name. */
   elsewhere(name: string, message: number): void;
-  /** Whether the target could not be loaded. It is asked for again after the next change. */
-  failed(yes: boolean): void;
+  /** Something did not load, or, without a word, all did. It is asked for again after the next change. */
+  failed(what?: Failed): void;
 }
 
 type Ask = <T>(op: string, args: object) => Promise<T>;
@@ -38,6 +40,8 @@ const keep = (before: Message[], after: Message[]) => {
 export class View {
   part: Part | undefined;
   private target: Target | undefined;
+  /** The channel is asked for by ID as soon as that is known, because its name can change. */
+  private id: number | undefined;
   /** What the next request is for: the target, or what is on screen already. */
   private arrived = false;
   /** The reader asked for the page before the first message. */
@@ -52,13 +56,22 @@ export class View {
 
   /** Go to the end of a channel, or to one of its messages. */
   go(target: Target) {
-    if (this.target?.name !== target.name) this.screen.show(this.part = undefined);
+    if (this.target?.name !== target.name) {
+      this.id = undefined;
+      this.screen.show(this.part = undefined);
+    }
     this.target = target;
     this.back = false;
-    this.screen.failed(false);
+    this.screen.failed();
     this.arrived = !!target.message && !!this.part?.messages.some((m) => m.id === target.message);
     if (this.arrived) this.screen.point(target.message!);
     void this.again();
+  }
+
+  /** The channel of the target has this ID, and this name now. */
+  known(id: number, name: string) {
+    this.id = id;
+    if (this.target) this.target = { ...this.target, name };
   }
 
   earlier() {
@@ -80,15 +93,22 @@ export class View {
     if (this.busy || !this.target) return;
     this.busy = true;
     const turn = this.turn;
+    let failures = 0;
     while (this.old) {
       this.old = false;
       const answer = await this.read(this.target).catch(() => undefined);
       if (turn !== this.turn) return;
       if (!answer) {
-        // It stays old, and the next change asks again. The daemon says "hello" when it is back.
-        if (!this.arrived || this.back) this.screen.failed(true);
-        break;
+        // One more try, and then the next change asks again. The daemon says "hello" when it is back.
+        const what = !this.arrived ? "target" : this.back ? "earlier" : "changes";
+        if (++failures > 1 || what !== "changes") this.screen.failed(what);
+        if (failures > 1) break;
+        await new Promise((done) => setTimeout(done, this.pause * 10));
+        if (turn !== this.turn) return;
+        this.old = true;
+        continue;
       }
+      failures = 0;
       // Somebody who began to read back must not lose what is in front of them.
       if (answer.following && this.arrived && !this.screen.atEnd()) { this.old = true; continue; }
       this.put(answer);
@@ -106,7 +126,7 @@ export class View {
     }
     this.arrived = true;
     this.back = false;
-    this.screen.failed(false);
+    this.screen.failed();
     this.part = { messages: keep(this.part?.messages ?? [], answer.messages), earlier: answer.earlier, later: answer.later };
     this.screen.show(this.part, answer.to);
   }
@@ -115,14 +135,14 @@ export class View {
     const { part, back } = this;
     if (!this.arrived && target.message) return this.around(target.name, target.message);
     if (!this.arrived || !part?.messages.length) return { ...await this.newest(target.name, PAGE), to: "end" };
-    // A linked message stays, also if many new ones come. Without a link, the newest are what counts.
+    // A linked message stays loaded, also if many new ones come. Without a link, the newest are what counts.
     const end = this.screen.atEnd() && !part.later;
     if (end && !back && !target.message) return { ...await this.newest(target.name, part.messages.length), to: "end", following: true };
     const same = await this.same(target.name, part, back);
-    return { ...same, to: end && !back && !same.later ? "end" : undefined };
+    return end && !back && !same.later ? { ...same, to: "end", following: true } : same;
   }
 
-  private list = (channel: string, args: object) => this.ask<Page<Message>>("message.list", { channel, limit: PAGE, full: true, ...args });
+  private list = (channel: string, args: object) => this.ask<Page<Message>>("message.list", { channel: this.id ? String(this.id) : channel, limit: PAGE, full: true, ...args });
 
   private async newest(name: string, count: number): Promise<Part> {
     const messages: Message[] = [];
@@ -139,7 +159,7 @@ export class View {
       throw e;
     });
     if (!found) return { ...await this.newest(name, PAGE), to: "end", missing: id };
-    if (found.channel !== name) return { messages: [], earlier: false, later: false, elsewhere: found.channel };
+    if (this.id ? found.channel_id !== this.id : found.channel !== name) return { messages: [], earlier: false, later: false, elsewhere: found.channel };
     const before = await this.list(name, { before: id + 1 });
     const after = await this.list(name, { after: id, order: "asc" });
     return { messages: [...before.data.reverse(), ...after.data], earlier: !!before.next_cursor, later: !!after.next_cursor, to: id };
