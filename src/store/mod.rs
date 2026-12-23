@@ -721,7 +721,7 @@ impl Ctx<'_> {
             return Ok((value, true));
         }
         let result = self.execute(args, run)?;
-        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, result.to_string(), self.now])?;
+        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, attachments::retry_snapshot(&result), self.now])?;
         Ok((result, false))
     }
 

@@ -1061,7 +1061,42 @@ fn attachments_upload_atomically_and_redact_shared_content() {
     assert!(updated["files"][0]["redacted_at"].is_string());
     assert!(updated["comments"][0]["files"][0]["redacted_at"].is_string());
     fs::write(image, png).unwrap();
-    assert!(w.ok(&post)["files"][0]["redacted_at"].is_string());
+    let replayed = w.ok(&post);
+    assert!(replayed["files"][0]["redacted_at"].is_string());
+    assert_eq!(replayed["files"][0]["name"], "[redacted by an administrator]");
+    assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM idempotency WHERE result LIKE '%picture.png%')", [], |r| r.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
+fn redacting_a_post_removes_its_files_and_their_duplicates() {
+    let w = World::new("post-attachment-redaction");
+    w.team(&["atlas-1"]);
+    w.ok(&["init", "ada"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
+    let path = w.0.join("proof.txt");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, "message evidence").unwrap();
+    let message = w.ok(&["--as", "atlas-1", "message", "send", "general", "Original", "--file", file]);
+    let duplicate = w.ok(&["--as", "atlas-1", "message", "send", "general", "Duplicate", "--file", file]);
+    std::fs::write(&path, "ticket evidence").unwrap();
+    let ticket = w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Evidence", "--file", file]);
+    std::fs::write(&path, "comment evidence").unwrap();
+    let comment = w.ok(&["--as", "atlas-1", "ticket", "comment", "1", "Evidence", "--file", file]);
+    let destination = w.0.join("downloaded.txt");
+    let check_missing = |post: &Value| {
+        let id = post["files"][0]["id"].to_string();
+        assert_eq!(w.run(&["--as", "atlas-1", "file", "save", &id, destination.to_str().unwrap()]).code, 5);
+        assert!(!destination.exists());
+    };
+    for (kind, post, count) in [("message", &message, 2), ("comment", &comment, 1), ("ticket", &ticket, 1)] {
+        let id = post["id"].to_string();
+        let redacted = w.ok(&["--as", "ada", "admin", "redact", kind, &id]);
+        assert_eq!(redacted["files_redacted"], count);
+        check_missing(post);
+    }
+    check_missing(&duplicate);
+    let view = w.ok(&["--as", "atlas-1", "message", "view", &duplicate["id"].to_string()]);
+    assert_eq!(view["files"][0]["name"], "[redacted by an administrator]");
 }
 
 /// Other websites cannot reach the daemon through a browser.

@@ -90,7 +90,7 @@ pub fn in_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     search(ctx, args, &["ticket", "comment"])
 }
 
-const ERASED: &str = "[redacted by an administrator]";
+pub(super) const ERASED: &str = "[redacted by an administrator]";
 
 /// Erase an item's text everywhere it was copied: the item, the search indexes, every
 /// inbox and the stored retry results. The one exception to permanent snapshots.
@@ -107,6 +107,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if ctx.tx.execute(sql, params![ERASED, ctx.now, id])? == 0 {
         return Err(not_found(format!("The {kind} {id}")));
     }
+    let files_redacted = attachments::redact_post(ctx, kind, id)?;
     if kind == "ticket" {
         ctx.tx.execute("DELETE FROM ticket_tags WHERE ticket_id = ?1", [id])?;
         ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [id])?;
@@ -137,7 +138,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     ctx.emit(json!({ "type": "redacted" }));
     ctx.scrub = true;
     // The caller fills in `erased_from_disk` once this is committed.
-    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "erased_from_disk": false }))
+    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "files_redacted": files_redacted, "erased_from_disk": false }))
 }
 
 /// Erase an item's text from the results kept for retries and from ticket history, as far

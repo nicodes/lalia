@@ -1,11 +1,11 @@
 use super::*;
 use crate::attachments::{Upload, media_type};
 
+const METADATA: &str = "json_object('id', id, 'name', name, 'type', type, 'size', size, 'redacted_at', redacted_at)";
+
 pub(super) fn list(ctx: &Ctx, kind: &str, id: i64) -> Res<Value> {
     let records: String = ctx.tx.query_row(
-        "SELECT json_group_array(json_object('id', id, 'name', name, 'type', type, 'size', size,
-                    'redacted_at', redacted_at) ORDER BY id)
-         FROM attachments WHERE kind = ?1 AND item_id = ?2",
+        &format!("SELECT json_group_array({METADATA} ORDER BY id) FROM attachments WHERE kind = ?1 AND item_id = ?2"),
         params![kind, id], |r| r.get(0),
     )?;
     serde_json::from_str(&records).map_err(internal)
@@ -39,10 +39,8 @@ impl Store {
 pub(super) fn redact(ctx: &mut Ctx, id: i64) -> Res<Value> {
     let digest: Option<Vec<u8>> = ctx.tx.query_row("SELECT digest FROM attachments WHERE id = ?1", [id], |r| r.get(0))
         .optional()?.ok_or_else(|| not_found(format!("File {id}")))?;
-    let mut count = 0;
-    if let Some(digest) = digest {
-        count = ctx.tx.execute("UPDATE attachments SET redacted_at = ?1, digest = NULL WHERE digest = ?2", params![ctx.now, digest])?;
-        ctx.tx.execute("DELETE FROM file_content WHERE digest = ?1", [digest])?;
+    let count = redact_content(ctx, digest.into_iter())?;
+    if count > 0 {
         ctx.emit(json!({ "type": "redacted" }));
     }
     // Retry cleanup even if a reader made the first attempt incomplete.
@@ -50,14 +48,46 @@ pub(super) fn redact(ctx: &mut Ctx, id: i64) -> Res<Value> {
     Ok(json!({ "kind": "file", "id": id, "files_redacted": count, "notifications_redacted": 0, "erased_from_disk": false }))
 }
 
+pub(super) fn redact_post(ctx: &Ctx, kind: &str, id: i64) -> Res<usize> {
+    let digests = ctx.tx.prepare("SELECT DISTINCT digest FROM attachments WHERE kind = ?1 AND item_id = ?2 AND digest IS NOT NULL")?
+        .query_map(params![kind, id], |r| r.get(0))?.collect::<Result<Vec<Vec<u8>>, _>>()?;
+    redact_content(ctx, digests.into_iter())
+}
+
+fn redact_content(ctx: &Ctx, digests: impl Iterator<Item = Vec<u8>>) -> Res<usize> {
+    let mut count = 0;
+    for digest in digests {
+        count += ctx.tx.execute("UPDATE attachments SET redacted_at = ?1, name = ?2, digest = NULL WHERE digest = ?3",
+            params![ctx.now, search::ERASED, digest])?;
+        ctx.tx.execute("DELETE FROM file_content WHERE digest = ?1", [digest])?;
+    }
+    Ok(count)
+}
+
+const FILE_FIELDS: [&str; 2] = ["files", "comment_files"];
+
+pub(super) fn retry_snapshot(result: &Value) -> String {
+    if !FILE_FIELDS.iter().any(|field| result[field].as_array().is_some_and(|files| !files.is_empty())) {
+        return result.to_string();
+    }
+    let mut stored = result.clone();
+    for field in FILE_FIELDS {
+        let Some(files) = stored.get_mut(field).and_then(Value::as_array_mut) else { continue };
+        for file in files {
+            *file = json!({ "id": file["id"] });
+        }
+    }
+    stored.to_string()
+}
+
 pub(super) fn replay(ctx: &Ctx, result: &mut Value) -> Res<()> {
-    for field in ["files", "comment_files"] {
+    for field in FILE_FIELDS {
         let Some(files) = result.get_mut(field).and_then(Value::as_array_mut) else { continue };
-        let mut select = ctx.tx.prepare_cached("SELECT redacted_at FROM attachments WHERE id = ?1")?;
+        let mut select = ctx.tx.prepare_cached(&format!("SELECT {METADATA} FROM attachments WHERE id = ?1"))?;
         for file in files {
             if let Some(id) = file["id"].as_i64() {
-                let at = select.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
-                file["redacted_at"] = json!(at);
+                let metadata: String = select.query_row([id], |r| r.get(0))?;
+                *file = serde_json::from_str(&metadata).map_err(internal)?;
             }
         }
     }

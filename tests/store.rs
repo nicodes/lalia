@@ -431,6 +431,7 @@ fn attachment_upgrade_keeps_format_16_subscriptions() {
     let w = World::new("attachment-upgrade");
     let atlas = w.agent("atlas");
     let hermes = w.agent("hermes");
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
     let message = atlas.send("Before the attachment upgrade");
     hermes.ok("channel.subscribe", json!({ "channel": "lobby" }));
     let atlas_token = atlas.1.clone();
