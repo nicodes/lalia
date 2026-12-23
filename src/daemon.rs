@@ -353,6 +353,9 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
         return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
     }
     let store = app.store.clone();
+    if op == "auth.register" && crate::transcripts::contains_agent_passcode(&input) {
+        return Err(invalid("These arguments contain a passcode. Nothing was registered."));
+    }
     let result = blocking(move || {
         let text = |name: &str| input[name].as_str().ok_or_else(|| invalid(format!("`{name}` is required.")));
         Ok(match op.as_str() {

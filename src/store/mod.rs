@@ -599,7 +599,8 @@ fn usable(me: &Actor, suspended: bool, revoked: bool) -> Res<()> {
         return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{} is suspended.", me.name)));
     }
     if revoked {
-        return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. Sign in again.", me.name)));
+        let next = if me.human { "Sign in again." } else { crate::error::MIGRATE };
+        return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. {next}", me.name)));
     }
     Ok(())
 }

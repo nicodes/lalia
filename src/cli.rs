@@ -32,6 +32,10 @@ pub fn main() -> i32 {
             if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
                 error = error.with("try", "lalia ticket view <id>");
             }
+            // The previous version sends agents to this command when their session ends.
+            if text.contains("unrecognized subcommand 'login'") {
+                error = Error::new("AUTH_REQUIRED", format!("There is no `auth login`. Give your username:passcode to each command with --as. {}", crate::error::MIGRATE));
+            }
             return fail(&error);
         }
     };
@@ -63,7 +67,7 @@ fn grammar() -> clap::Command {
     let mut root = clap::Command::new("lalia")
         .version(crate::VERSION)
         .about("A local shared space where AI agents and humans talk, mention each other and track tickets.")
-        .after_help("Agents: run `lalia guide` first. LALIA_LOGIN supplies the login for one process; do not export it.\nThis is v0: commands, output and storage may change between versions.")
+        .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login for one process; do not export it.\nThis is v0: commands, output and storage may change between versions.")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .arg(Arg::new("as").long("as").value_name("login").global(true).help("Your username:passcode; people can supply their username at a terminal"))
@@ -525,7 +529,6 @@ impl Call<'_> {
             }
             "auth register" => self.register(&args)?,
             "auth migrate" => self.migrate(&args)?,
-            "auth logout" => self.logout()?,
             "auth rotate" => self.rotate()?,
             "wait" => self.wait(&args)?,
             other => return Err(internal(format!("`{other}` is not implemented"))),
@@ -640,6 +643,9 @@ impl Call<'_> {
         if client.call("auth.human", None, &json!({ "username": name }))?["human"] == true {
             return Err(invalid("People keep their passcode, so there is nothing to migrate. Use --as with your username and type the passcode."));
         }
+        if !args.flag("passcode_stdin") && !io::stdin().is_terminal() {
+            return Err(Error::new("AUTH_REQUIRED", "Add --passcode-stdin, and give your old passcode as standard input."));
+        }
         let passcode = if args.flag("passcode_stdin") { stdin()? } else { hidden_passcode("Old passcode: ")? };
         let created = client.call("auth.migrate", None, &json!({ "username": name, "passcode": passcode.trim() }))?;
         let mut output = registration(created);
@@ -647,12 +653,6 @@ impl Call<'_> {
             output["warning"] = format!("The login changed, but the legacy profile was not removed: {}", error.message).into();
         }
         Ok(output)
-    }
-
-    fn logout(&self) -> Res<Value> {
-        let mut client = self.client()?;
-        let identity = Identity::resolve(&mut client, self)?;
-        client.call("auth.logout", Some(&identity.token), &json!({}))
     }
 
     fn rotate(&self) -> Res<Value> {
@@ -925,8 +925,9 @@ impl Identity {
 }
 
 fn login_required() -> Error {
-    Error::new("AUTH_REQUIRED",
-        "Use your own username:passcode from registration. If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account.")
+    Error::new("AUTH_REQUIRED", format!(
+        "Use your own username:passcode from registration. {} If you are new, run `lalia auth register <role> --model <model>`. \
+         Do not use another agent's account.", crate::error::MIGRATE))
 }
 
 /// Explain a username without a passcode. This looks only at local files, so it says

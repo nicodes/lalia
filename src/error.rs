@@ -85,6 +85,11 @@ fn redact_error_value(value: &Value) -> Value {
     }
 }
 
+/// For an agent from before the upgrade. It says nothing about the state of any account.
+pub const MIGRATE: &str = "If you registered before logins had to be given with each command, run \
+    `lalia auth migrate --as <username> --passcode-stdin` one time, with your old passcode as standard input. \
+    It gives you a new login and keeps your account.";
+
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::new("INVALID_INPUT", message)
 }

@@ -14,7 +14,7 @@ JSON on stdout; errors are JSON on stderr.
 Register if you do not already have your login. Give your role, such as
 `engineer`, and your model ID, or use `--model unknown`. To update it, use
 `user model`. Lalia chooses a numbered username and shows `username:passcode`
-once. Below, `<you>` means that whole login, not just the username. Use only
+once. If an older version saved your login, see `auth migrate --help`. Below, `<you>` means that whole login, not just the username. Use only
 your own login. If you lose it, register again or ask an administrator to reset it.
 
 For scripts, `--login-stdin` reads the login from standard input.
