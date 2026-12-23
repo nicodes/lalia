@@ -174,6 +174,33 @@ pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked }))
 }
 
+/// The newest unread items that somebody sent to this agent itself: who, where and, with `text`,
+/// how the first line begins.
+pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
+    let mut query = db.prepare_cached(
+        "SELECT n.id, f.name, n.source, n.content FROM notifications n JOIN users f ON f.id = n.from_id
+         WHERE n.user_id = ?1 AND n.read_at IS NULL
+           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review'))
+         ORDER BY n.id DESC LIMIT 3")?;
+    let mut rows = query.query([user])?;
+    let mut newest = Vec::new();
+    while let Some(row) = rows.next()? {
+        let source: Value = serde_json::from_str(&row.get::<_, String>(2)?).map_err(internal)?;
+        let mut item = json!({ "id": row.get::<_, i64>(0)?, "from": row.get::<_, String>(1)? });
+        match source["kind"].as_str() {
+            Some("message") => item["channel"] = source["channel"].clone(),
+            Some("ticket") => item["ticket_id"] = source["id"].clone(),
+            _ => item["ticket_id"] = source["ticket_id"].clone(),
+        }
+        if text {
+            let content: String = row.get(3)?;
+            item["text"] = preview_at(content.lines().find(|line| !line.trim().is_empty()).unwrap_or_default(), 100).0.into();
+        }
+        newest.push(item);
+    }
+    Ok(newest)
+}
+
 /// My newest notification. Every later one of mine has a greater ID.
 fn high_water(ctx: &Ctx) -> Res<i64> {
     Ok(ctx.tx.query_row("SELECT coalesce(max(id), 0) FROM notifications WHERE user_id = ?1", [ctx.me.id], |r| r.get(0))?)

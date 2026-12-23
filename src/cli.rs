@@ -252,7 +252,7 @@ fn run(root: &ArgMatches) -> Res<()> {
         input["byte_limit"] = json!(registry::CLI_PAGE_BYTES);
     }
     let full = input["full"] == true;
-    if command.write_preview().is_some() {
+    if command.short_answer().is_some() {
         // The daemon already returns the full record. Presentation must not change
         // the request or its idempotency key, including when using an older daemon.
         input.as_object_mut().expect("validated arguments are an object").remove("full");
@@ -289,6 +289,7 @@ fn run(root: &ArgMatches) -> Res<()> {
     if result["dry_run"] != true {
         links::add_url(&mut result, kind, origin);
     }
+    call.shorten_answer(&mut result, full);
     call.print(&mut result)
 }
 
@@ -448,6 +449,28 @@ impl Call<'_> {
         }
     }
 
+    /// After a write, leave only what the next step needs.
+    fn shorten_answer(&self, result: &mut Value, full: bool) {
+        let Some(fields) = self.command.short_answer().filter(|_| !full && self.fields().is_none()) else { return };
+        let changed = self.command.changed_fields();
+        let record = if result["dry_run"] == true { &mut result["preview"] } else { &mut *result };
+        let Some(record) = record.as_object_mut() else { return };
+        let keep = |name: &str, value: &Value| match value {
+            Value::Null => changed.contains(&name),
+            Value::Array(items) => !items.is_empty() || name == "notified" || changed.contains(&name),
+            _ => true,
+        };
+        let mut old = std::mem::take(record);
+        for name in fields.into_iter().chain(["inbox"]) {
+            if let Some(value) = old.remove(name).filter(|value| keep(name, value)) {
+                record.insert(name.into(), value);
+            }
+        }
+        for column in record.get_mut("columns").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+            column.retain(|name, _| matches!(name.as_str(), "id" | "name" | "finished"));
+        }
+    }
+
     fn expansion(&self, item: &mut Value, kind: &str) {
         if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
             return;
@@ -578,7 +601,9 @@ impl Call<'_> {
             "wait" => self.wait(&args)?,
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
-        self.print(&mut { done })
+        let mut done = done;
+        self.shorten_answer(&mut done, args.flag("full"));
+        self.print(&mut done)
     }
 
     // Daemon
@@ -792,7 +817,10 @@ impl Call<'_> {
         loop {
             let next_after = if replay { items.last().and_then(|item| item["id"].as_i64()) } else { None };
             let mut answer = json!({ "groups": group_notifications(items.clone()), "remaining": remaining,
-                "next_after": next_after, "inbox": inbox });
+                "next_after": next_after });
+            if !inbox.is_null() {
+                answer["inbox"] = inbox.clone();
+            }
             if let Some(marked) = &marked {
                 answer["marked"] = marked.clone();
             }
@@ -1052,6 +1080,12 @@ fn registration(created: Value) -> Value {
             output[key] = created[key].clone();
         }
     }
+    if output["linked"] == true {
+        // The link is done. A code would only look as if it is not.
+        output.as_object_mut().expect("the answer is an object").remove("link_code");
+    } else if is_agent && output["note"].is_null() && output["link_code"].is_string() {
+        output["note"] = format!("Lalia finds the link code in the log of your session and links it in about 12 seconds. To check, run `session view {name}`.").into();
+    }
     output
 }
 
@@ -1091,7 +1125,7 @@ fn next_step(profile: &str, env: &str) -> Value {
     let wake = programs::wake(crate::agent_sessions::home().as_deref()).map_or(String::new(), |command| format!("; {command}"));
     json!({
         "run_in_background": format!("{home}{env}{} {profile}wait{wake}", quote(&program)),
-        "why": "It exits when somebody needs you, which wakes hosts that watch background commands. Handle the notification, mark it read with `inbox read <id>`, then run it again. `lalia guide` explains.",
+        "why": "It exits when somebody needs you. Handle the notification, then run it again with `--read <id>`. `lalia guide` explains.",
     })
 }
 

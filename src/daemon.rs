@@ -467,7 +467,10 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             // `wait` ends here, so say whether anything is still listening without it.
             live.2 = Duration::ZERO;
             drop(live);
-            batch["inbox"]["listening"] = app.store.is_listening(me.id).into();
+            let listening = app.store.is_listening(me.id);
+            if let Some(notice) = batch["inbox"].as_object_mut() {
+                notice["listening"] = listening.into();
+            }
         }
         if !has_cursor || found || Instant::now() >= deadline {
             return Ok(batch);

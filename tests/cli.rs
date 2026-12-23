@@ -338,7 +338,7 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert!(!w.0.exists(), "discovery needs no instance");
 
     let registered = w.ok(&["auth", "register", "Atlas", "--model", "unknown"]);
-    assert_eq!(registered["user"]["username"], "atlas-1");
+    assert_eq!(registered["username"], "atlas-1");
     let next = registered["next"]["run_in_background"].as_str().unwrap();
     assert!(next.ends_with("--as '<your-login>' wait") && next.contains(w.0.to_str().unwrap()), "{next}");
     w.ok(&["--as", "atlas-1", "channel", "create", "lobby"]);
@@ -406,7 +406,7 @@ fn a_login_file_is_private_and_named_each_time() {
     assert_eq!(second.out["login_file"].as_str(), Some(at("new/logins/atlas-2.login").as_str()), "{}", second.err);
     for name in ["atlas-1", "atlas-2"] {
         let mine = raw(&["--login-file", &at(&format!("new/logins/{name}.login")), "auth", "whoami"]).out;
-        assert_eq!((&mine["user"]["username"], &mine["inbox"]["user"]), (&json!(name), &json!(name)));
+        assert_eq!(mine["user"]["username"], *name);
     }
     std::fs::rename(at("new/logins/atlas-2.login"), at("new/logins/atlas-1.login")).unwrap();
     let replaced = raw(&["--login-file", &at("new/logins/atlas-1.login"), "auth", "whoami"]);
@@ -819,14 +819,14 @@ fn only_explicit_actions_change_read_state() {
     let w = World::new("read");
     w.team(&["atlas-1", "hermes-1"]);
     let sent = w.send("atlas-1", "@hermes-1 hi");
-    assert_eq!(sent["inbox"], json!({ "user": "atlas-1", "unread": 0, "listening": false }));
+    assert!(sent.get("inbox").is_none(), "nothing is unread");
     w.listen("hermes-1", &["--include-unread"]).take(1);
     for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
     }
     let read = w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
     assert_eq!(read["marked"], 1);
-    assert_eq!(read["inbox"]["unread"], 0);
+    assert!(read.get("inbox").is_none());
     assert!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["read_at"].is_string());
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "unread", "1"])["inbox"]["unread"], 1);
 }
@@ -837,7 +837,7 @@ fn a_move_and_its_note_commit_together() {
     w.team(&["atlas-1", "hermes-1"]);
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T"]);
-    let move_note = ["--as", "atlas-1", "ticket", "move", "1", "Done", "--body-file", "-", "--idempotency-key", "handoff"];
+    let move_note = ["--as", "atlas-1", "ticket", "move", "1", "Done", "--body-file", "-", "--idempotency-key", "handoff", "--full"];
     let text = "@hermes-1 ready to review\n\nSecond paragraph.";
     let preview = w.feed(&[&move_note[..], &["--dry-run"]].concat(), text);
     assert_eq!(preview.code, 0, "{}", preview.err);
@@ -867,7 +867,7 @@ fn a_move_and_its_note_commit_together() {
     assert_eq!(notifications[0]["source"]["ticket_id"], 1);
     assert_eq!(notifications[0]["content"], text);
 
-    let no_move = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done", "--note", "Follow-up"]);
+    let no_move = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done", "--note", "Follow-up", "--full"]);
     assert_eq!(no_move["comment_count"], 2);
     let history = w.ok(&["--as", "atlas-1", "ticket", "history", "1"]);
     let events = history["data"].as_array().unwrap().iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>();
@@ -882,8 +882,10 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     let long = "é".repeat(201);
     let send = w.send("atlas-1", &long);
     assert_eq!(send["id"], 1);
-    assert_eq!(send["body"], "é".repeat(200));
-    assert_eq!(send["truncated"], true);
+    let names = |answer: &Value| answer.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&send), ["id", "url", "channel", "author", "created_at", "notified"]);
+    let named = w.ok(&["--as", "atlas-1", "message", "send", "lobby", &long, "--dry-run", "--fields", "body,truncated"]);
+    assert_eq!(named["preview"], json!({ "body": "é".repeat(200), "truncated": true }));
     let schema = w.ok(&["schema", "message", "send"]);
     assert!(schema.to_string().contains("\"name\":\"full\""));
     let args = json!({ "channel": "lobby", "body": long, "full": true }).to_string();
@@ -892,8 +894,11 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(full_send["truncated"], false);
     let create = w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
     assert_eq!(create["id"], 1);
-    assert_eq!(create["description"], "é".repeat(200));
-    assert_eq!(create["truncated"], true);
+    assert_eq!(names(&create), ["id", "url", "board", "column", "assignees", "created_at", "notified"]);
+    let moved = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done"]);
+    assert_eq!(names(&moved), ["id", "url", "column", "position", "updated_at"]);
+    w.ok(&["--as", "atlas-1", "ticket", "claim", "1"]);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "release", "1"])["assignees"], json!([]), "a change to nothing is shown");
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1", "--full"])["description"], long);
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], long);
     let detailed = "é".repeat(4100);
@@ -905,12 +910,11 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
 
     let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comment", "1", &long][..], extra].concat());
     let preview = comment(&["--dry-run"]);
-    assert_eq!(preview["preview"]["truncated"], true);
+    assert_eq!(names(&preview["preview"]), ["id", "ticket_id", "author", "created_at", "notified"]);
     let first = comment(&[]);
     let second = comment(&["--full"]);
     assert_eq!(first["id"], 1);
-    assert_eq!(first["body"], "é".repeat(200));
-    assert_eq!(first["truncated"], true);
+    assert!(first["body"].is_null(), "the agent knows its own text");
     assert_eq!(second["body"], long);
     assert_eq!(second["truncated"], false);
     let comments = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comments", "1"][..], extra].concat());
@@ -986,9 +990,6 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(tail["data"][0]["kind"], "result");
     assert!(!tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let agent_tail = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--link-id", link_id, "--kind", "result"]);
-    for answer in [&code, &agent_tail] {
-        assert_eq!(answer["inbox"]["user"], "atlas-1", "an agent sees which account it uses");
-    }
     assert!(view().get("inbox").is_none(), "a person has no inbox");
     assert!(!agent_tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
@@ -1118,8 +1119,9 @@ fn agents_do_not_see_feedback_in_a_log() {
 
     // `inbox` names the reader, who can have the name that the feedback is about.
     let without_inbox = |who: &str, mut answer: Value| {
-        let inbox = answer.as_object_mut().unwrap().remove("inbox");
-        assert_eq!(inbox.map(|inbox| inbox["user"].clone()), (who != "owner").then(|| json!(who)));
+        if let Some(inbox) = answer.as_object_mut().unwrap().remove("inbox") {
+            assert_eq!(inbox["user"], who);
+        }
         answer
     };
     let read = |who: &str, extra: &[&str]| without_inbox(who, call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat()));
@@ -1141,7 +1143,6 @@ fn agents_do_not_see_feedback_in_a_log() {
         for id in &hidden {
             let entry = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", id]);
             assert_eq!((&entry.out["kind"], &entry.out["text"]), (&json!("hidden"), &json!("This entry is hidden.")));
-            assert_eq!(entry.out["inbox"]["user"], *who);
         }
         let around = without_inbox(who, call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]));
         assert_eq!(around["state"], "ok", "{around}");
@@ -1197,7 +1198,7 @@ fn agent_administrators_cannot_unlink_transcripts() {
 fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let w = World::new("reset-passcode");
     let owner = w.ok(&["init", "owner"]);
-    let atlas = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    let atlas = w.ok(&["auth", "register", "atlas", "--model", "unknown", "--full"]);
     w.ok(&["auth", "register", "hermes", "--model", "unknown"]);
     w.ok(&["auth", "register", "reader", "--human"]);
     w.ok(&["--as", "atlas-1", "channel", "create", "lobby"]);
@@ -1266,8 +1267,8 @@ fn text_round_trips_and_bad_input_writes_nothing() {
     assert_eq!(w.ok(&["--as", "hermes-1", "message", "view", "1"])["body"], text);
     assert_eq!(sent.out["notified"], json!([]));
     let by_json = json!({ "channel": "lobby", "body": text }).to_string();
-    assert_eq!(w.feed(&["--as", "atlas-1", "message", "send", "--json", "-"], &by_json).out["body"], text);
-    assert_eq!(w.ok(&["--as", "atlas-1", "message", "send", "lobby", "--dashes first", "--dry-run"])["preview"]["body"], "--dashes first");
+    assert_eq!(w.feed(&["--as", "atlas-1", "message", "send", "--full", "--json", "-"], &by_json).out["body"], text);
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "send", "lobby", "--dashes first", "--dry-run", "--full"])["preview"]["body"], "--dashes first");
 
     for (args, input) in [
         (&["message", "send", "--json", "-"][..], "{\"channel\": \"lobby\", "),
@@ -1366,6 +1367,36 @@ fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
         let advice = result.err["error"]["retry_advice"].as_str().unwrap();
         assert!(advice.contains(if keyed { "same idempotency key" } else { "lalia user search" }));
     }
+}
+
+#[test]
+fn an_answer_names_the_newest_unread_mentions() {
+    let w = World::new("newest-unread");
+    w.team(&["atlas-1", "hermes-1"]);
+    let mine = |args: &[&str]| w.ok(&[&["--as", "hermes-1"], args].concat());
+    mine(&["channel", "subscribe", "lobby"]);
+    w.send("atlas-1", "Nothing for you");
+    w.send("atlas-1", &format!("\n@hermes-1 stop the review {}\nsecond line", "now ".repeat(40)));
+    w.until("the subscription arrived", || mine(&["inbox", "count"])["unread"] == 2);
+    let read = mine(&["channel", "list"]);
+    assert_eq!(read["inbox"]["newest"].as_array().unwrap().len(), 1, "{read}");
+    let newest = &read["inbox"]["newest"][0];
+    assert_eq!((&newest["from"], &newest["channel"]), (&json!("atlas-1"), &json!("lobby")));
+    let text = newest["text"].as_str().unwrap();
+    assert!(text.starts_with("@hermes-1 stop the review") && text.chars().count() == 100);
+    // Lalia compares the output of a write with the feedback of its author. A guess of another
+    // agent must not get into it.
+    let written = w.send("hermes-1", "Working");
+    assert_eq!(written["inbox"]["newest"][0]["from"], "atlas-1");
+    assert!(!written.to_string().contains("stop the review"), "{written}");
+    let session = w.run(&["--as", "hermes-1", "session", "view", "atlas-1"]).out;
+    assert!(session["inbox"]["newest"][0]["id"].is_i64() && !session.to_string().contains("stop the review"));
+    for command in [&["inbox", "list"][..], &["inbox", "view", "1"], &["wait"]] {
+        assert!(mine(command)["inbox"].get("newest").is_none(), "{command:?} shows the items");
+    }
+    let id = newest["id"].to_string();
+    mine(&["inbox", "read", &id]);
+    assert!(mine(&["channel", "list"])["inbox"].get("newest").is_none());
 }
 
 #[test]
@@ -1848,8 +1879,8 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     assert_eq!(missing.code, 2);
     assert!(missing.err["error"]["message"].as_str().unwrap().contains("--model gpt-6.2-sol"));
     assert!(!w.0.exists(), "invalid registration needs no instance");
-    let first = w.ok(&["auth", "register", "engineer", "--model", "provider/Demo-Model#high"]);
-    let second = w.ok(&["auth", "register", "Engineer", "--model", "unknown"]);
+    let first = w.ok(&["auth", "register", "engineer", "--model", "provider/Demo-Model#high", "--full"]);
+    let second = w.ok(&["auth", "register", "Engineer", "--model", "unknown", "--full"]);
     assert_eq!(first["user"]["model"], "demo-model");
     for (made, name) in [(&first, "engineer-1"), (&second, "engineer-2")] {
         assert_eq!((&made["username"], &made["user"]["username"]), (&json!(name), &json!(name)));
@@ -1867,7 +1898,7 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     let third = w.ok(&["auth", "register", "engineer", "--model", "unknown"]);
     assert_eq!(third["username"], "engineer-3");
     // People keep the exact name they ask for.
-    let person = w.ok(&["auth", "register", "engineer-9", "--human"]);
+    let person = w.ok(&["auth", "register", "engineer-9", "--human", "--full"]);
     assert_eq!((&person["username"], person["passcode"].is_string()), (&json!("engineer-9"), true));
     assert!(person["user"]["model"].is_null());
     assert_eq!(w.ok(&["auth", "register", "engineer", "--model", "unknown"])["username"], "engineer-10");
@@ -1914,9 +1945,9 @@ fn registration_names_the_creator_and_links_its_own_log() {
         w.remember(&result.out);
         result
     };
-    let main = run(&["auth", "register", "main", "--model", "unknown"]);
+    let main = run(&["auth", "register", "main", "--model", "unknown", "--full"]);
     assert!(main.out["user"]["started_by"].is_null());
-    let helper = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "@main-1"]);
+    let helper = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "@main-1", "--full"]);
     assert_eq!(helper.out["user"]["started_by"], "main-1");
     let missing = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "nobody"]);
     assert_eq!((missing.code, &missing.err["error"]["argument"]), (5, &json!("started_by")));
