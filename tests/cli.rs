@@ -124,6 +124,26 @@ impl Drop for World {
 }
 
 #[test]
+fn ticket_pr_commands_store_and_filter_addresses() {
+    let w = World::new("ticket-prs");
+    w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    let call = |args: &[&str]| w.ok(&[&["--as", "atlas-1"], args].concat());
+    let first = "https://example.org/pull/1";
+    let second = "https://example.net/pull/2";
+    let third = "http://example.org/pull/3";
+    call(&["board", "create", "Tasks"]);
+    let created = call(&["ticket", "create", "Tasks", "--title", "First", "--pr", &format!("{first},{second}")]);
+    assert_eq!(created["prs"], json!([first, second]));
+    let link = created["url"].as_str().unwrap();
+    let updated = call(&["ticket", "pr", link, "--add", third, "--remove", first, "--fields", "prs"]);
+    assert_eq!(updated["prs"], json!([second, third]));
+    let listed = call(&["ticket", "list", "--pr", third, "--fields", "id,prs"]);
+    assert_eq!(listed["data"][0], json!({ "id": 1, "prs": [second, third] }));
+    let legacy = w.run(&["--as", "atlas-1", "ticket", "work", "set", "1", "--pr", first]);
+    assert_eq!(legacy.err["error"]["try"], "lalia ticket pr <id> --add <address>");
+}
+
+#[test]
 fn local_links_open_exact_items_and_survive_a_channel_rename() {
     let world = World::new("item-links");
     world.team(&["atlas-1"]);
@@ -423,7 +443,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
-    store.db().execute_batch("DROP TABLE feedback; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));

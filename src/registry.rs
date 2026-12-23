@@ -24,6 +24,8 @@ pub enum Kind {
     Flag,
     Bool,
     Csv,
+    Url,
+    Urls,
     Tags,
     Choices(&'static [&'static str]),
     Choice(&'static [&'static str]),
@@ -245,6 +247,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let ticket_filters = || [
         opt("board", Line(80), "Only tickets and comments on this board (name or ID)"),
         opt("ticket", Id, "Only this ticket and its comments"),
+        opt("pr", Url, "Only tickets with this pull request and their comments"),
         opt("column", Line(80), "Only tickets in this column (name or ID; requires a board)"),
         opt("assignee", Line(33), "Only tickets assigned to this user"),
         opt("reviewer", Line(33), "Only tickets this user reviews"),
@@ -342,7 +345,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("channel archive", User, Write, vec![channel()], "channel", "Make a channel read-only (creator or administrator)"),
         cmd("channel restore", User, Write, vec![channel()], "channel", "Reopen an archived channel (creator or administrator)"),
         cmd("message send", User, Write, vec![channel(), pos("body", Text, "Markdown. @name notifies that user; #42 links to ticket 42")], "message & delivery",
-            "Post in a channel. Use @here in general only if every agent must know it now"),
+            "Post in a channel. @here in general notifies all other agents"),
         cmd("message reply", User, Write, vec![id("The message you are answering"), pos("body", Text, "Markdown")], "message & delivery",
             "Post in the same channel, quoting an earlier message and notifying its author"),
         cmd("message list", User, Read, ranged(vec![channel(), author()]), "page<message>", "Read a channel, newest first"),
@@ -360,7 +363,10 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
             opt("tags", Tags, "Any of these tags at the end of the period"),
             opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
-            opt("full", Flag, "Include charts and breakdowns"), opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
+            opt("full", Flag, "Include charts and breakdowns"),
+            opt("interval", Choice(&["hour", "day", "week", "month"]), "Length of a chart point, up to 200 points (default: chosen by the period, hours up to 3 days)"),
+            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC)"),
+            opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
             opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
         ], "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
@@ -379,23 +385,28 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("assignee", Csv, "Comma-separated assignees"), opt("reviewer", Csv, "Comma-separated reviewers"),
             opt("column", Line(80), "Column name or ID (default: the first)"),
             opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
+            opt("pr", Urls, "Comma-separated pull request addresses, up to 50 per ticket; use --json if one has a comma"),
         ], "ticket & delivery", "Create a ticket"),
         cmd("ticket list", User, Read, ranged(vec![
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
             opt("assignee", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets with no assignee"),
             opt("reviewer", Line(33), "Reviewed by this user"),
             opt("tags", Tags, "Only tickets with all of these tags"),
+            opt("pr", Url, "Only tickets with this pull request address"),
             opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters)"),
         cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket"),
         cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications"),
-        cmd("ticket work view", User, Read, vec![id("Ticket ID")], "ticket_work", "Show the ticket's branch or pull request and resolve the current local commit"),
+        cmd("ticket pr", User, Write, vec![id("Ticket ID"),
+            opt("add", Urls, "Comma-separated addresses to add, up to 50 per ticket; use --json if one has a comma"),
+            opt("remove", Urls, "Comma-separated addresses to remove; use --json if one has a comma")],
+            "ticket", "Add or remove pull request addresses on a ticket"),
+        cmd("ticket work view", User, Read, vec![id("Ticket ID")], "ticket_work", "Show the ticket's branch and resolve the current local commit"),
         cmd("ticket work set", User, Write, vec![
-            id("Ticket ID"), opt("branch", Line(1024), "Local branch name"), opt("repo", Line(4096), "Repository path (CLI default: current directory)"),
-            opt("pr", Line(4096), "HTTP or HTTPS pull-request link without credentials"),
-        ], "ticket_work_reference", "Replace the ticket's linked branch or pull request"),
-        cmd("ticket work clear", User, Write, vec![id("Ticket ID")], "ticket_work_reference", "Remove the ticket's linked branch or pull request"),
+            id("Ticket ID"), need("branch", Line(1024), "Local branch name"), opt("repo", Line(4096), "Repository path (CLI default: current directory)"),
+        ], "ticket_work_reference", "Set the ticket's local branch"),
+        cmd("ticket work clear", User, Write, vec![id("Ticket ID")], "ticket_work_reference", "Remove the ticket's local branch"),
         cmd("ticket move", User, Write, vec![
             id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)"),
             opt("note", Text, "Post this Markdown as a comment with the move"),
@@ -520,7 +531,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("board_id", "integer"), ("board", "string"), ("since", "time"), ("until", "time"), ("has_finished_columns", "boolean"),
         ("min_trend_tickets", "integer"), ("work_start", "first_assignment|column_entry"), ("work_column_id", "integer?"),
         ("review_column_id", "integer?"), ("ticket_count", "integer"), ("unmapped_columns", "[string]"), ("summary", "stats_summary"),
-        ("bucket", "day|week|month|year~"), ("series", "[stats_bucket]~"), ("columns", "[stats_column]~"),
+        ("bucket", "hour|day|week|month|year~"), ("timezone", "string~"), ("series", "[stats_bucket]~"), ("columns", "[stats_column]~"),
         ("bottleneck_column_key", "string?~"), ("oldest_open", "[stats_open_ticket]~"), ("longest_without_move", "[stats_open_ticket]~"),
         ("agents", "[stats_agent]~"), ("models", "[stats_group]~"), ("roles", "[stats_group]~"), ("tags", "[stats_tag]~"),
     ]),
@@ -544,7 +555,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_tag_column", &[("column_key", "string"), ("time_in_column", "stats_duration")]),
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
@@ -552,11 +563,11 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
     ("file", &[("id", "integer"), ("name", "string"), ("type", "string"), ("size", "integer"), ("redacted_at", "time?")]),
     ("file_saved", &[("id", "integer"), ("path", "string"), ("size", "integer")]),
-    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared"),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared|prs_changed"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
-    ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("pr", "string?"), ("commit", "string?"),
+    ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
-    ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?"), ("pr", "string?")]),
+    ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?")]),
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
         ("subscription_overflow", "boolean~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription]"), ("from", "string"), ("source", "source"),
@@ -727,6 +738,20 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
     Ok(request)
 }
 
+/// A valid address, with the scheme and the host in lower case so that one address has one form.
+pub fn normal_url(url: &str) -> Option<String> {
+    if url.len() > 4096 || url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let uri = url.parse::<axum::http::Uri>().ok()?;
+    let authority = uri.authority()?.as_str();
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host()?.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let end = url.find("://")? + "://".len() + authority.len();
+    Some(format!("{}{}", url[..end].to_ascii_lowercase(), &url[end..]))
+}
+
 fn check(param: &Param, value: Value) -> Res<Value> {
     let bad = |want: &str| invalid(format!("`{}` must be {want}.", param.name)).with("argument", param.name);
     let text = value.as_str();
@@ -762,19 +787,28 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Bool => value.as_bool().or_else(|| text?.parse().ok()).map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
-        Kind::Csv | Kind::Choices(_) | Kind::Tags => {
+        Kind::Url => text.and_then(|url| normal_url(url.trim())).map(Value::from)
+            .ok_or_else(|| bad("an HTTP or HTTPS address without credentials, at most 4,096 bytes")),
+        Kind::Csv | Kind::Choices(_) | Kind::Tags | Kind::Urls => {
             let mut items: Vec<String> = match &value {
                 Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
                 Value::Array(a) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect::<Option<_>>().ok_or_else(|| bad("a list of text"))?,
                 _ => return Err(bad("a comma-separated list")),
             };
-            if items.len() > 50 || (param.kind != Kind::Tags && (items.is_empty() || items.iter().any(String::is_empty))) {
+            if items.len() > 50 {
+                return Err(bad("a list of at most 50 entries"));
+            }
+            if param.kind != Kind::Tags && (items.is_empty() || items.iter().any(String::is_empty)) {
                 return Err(bad("a list without empty entries"));
             }
             if let Kind::Choices(options) = param.kind
                 && !items.iter().all(|i| options.contains(&i.as_str()))
             {
                 return Err(bad(&format!("any of {}", options.join(", "))));
+            }
+            if param.kind == Kind::Urls {
+                items = items.iter().map(|url| normal_url(url)).collect::<Option<_>>()
+                    .ok_or_else(|| bad("a list of HTTP or HTTPS addresses without credentials, each at most 4,096 bytes; use --json if one has a comma"))?;
             }
             if param.kind == Kind::Tags {
                 for tag in &mut items {
@@ -817,7 +851,7 @@ pub fn group_about(path: &str) -> &'static str {
         "board" => "Set up boards",
         "column" => "Set up board columns",
         "ticket" => "Track, assign and discuss work",
-        "ticket work" => "Link a ticket to its branch or pull request",
+        "ticket work" => "Link a ticket to its local branch",
         "comment" => "Read a ticket comment",
         "tag" => "Find tags in use",
         "inbox" => "Read and manage notifications",
@@ -860,7 +894,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now.",
-            "agent_state": "`working` means a turn is in progress; `waiting` means only background work remains; `idle` means connected with no work; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
+            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },
@@ -890,6 +924,8 @@ fn describe(c: &Command) -> Value {
             Kind::Flag => ("boolean", json!({ "default": false })),
             Kind::Bool => ("boolean", json!({})),
             Kind::Csv => ("list", json!({ "separator": "," })),
+            Kind::Url => ("string", json!({ "schemes": ["http", "https"], "max_bytes": 4096 })),
+            Kind::Urls => ("list", json!({ "separator": ",", "items": { "type": "string", "schemes": ["http", "https"], "max_bytes": 4096 } })),
             Kind::Tags => ("list", json!({ "separator": ",", "item_pattern": "^[a-z0-9][a-z0-9.:_/-]{0,39}$", "normalization": "trim and lowercase" })),
             Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),
             Kind::Choice(o) => ("string", json!({ "values": o })),

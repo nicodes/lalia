@@ -87,12 +87,56 @@ pub(super) fn owners(home: &Path) -> HashMap<String, Owner> {
     owners
 }
 
+/// What an open tool call does to the turn that made it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Call {
+    Work,
+    /// It only waits for something else to end.
+    Wait,
+    /// A subagent does the work; its caller only waits for it.
+    Agent,
+    /// The command started at this time, and can listen for notifications at some point.
+    Listener(DateTime<Utc>),
+}
+
+/// What an open turn waits for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Blocked {
+    pub agents: usize,
+    /// It waits only while a listener is connected that started after this time.
+    pub listener_after: Option<DateTime<Utc>>,
+}
+
+impl Call {
+    /// The text only says that the command can listen. The connection of the listener
+    /// says when it does, so the form of the command does not matter.
+    pub fn shell(command: &str, at: DateTime<Utc>) -> Self {
+        let listens = command.contains("lalia") && ["wait", "listen"].iter().any(|word| command.contains(word));
+        if listens { Self::Listener(at) } else { Self::Work }
+    }
+
+    /// None if any of the open calls does work, or if there is none.
+    pub fn blocked_on(calls: impl Iterator<Item = Self>) -> Option<Blocked> {
+        let mut blocked = None::<Blocked>;
+        for call in calls {
+            let blocked = blocked.get_or_insert_default();
+            match call {
+                Self::Work => return None,
+                Self::Wait => {}
+                Self::Agent => blocked.agents += 1,
+                Self::Listener(at) => blocked.listener_after = blocked.listener_after.max(Some(at)),
+            }
+        }
+        blocked
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Log {
     offset: u64,
     epoch: Option<(u32, u64, Option<DateTime<Utc>>)>,
     turn: Option<(bool, DateTime<Utc>)>,
-    tools: HashMap<String, bool>, // tool use ID => Lalia listener
+    tools: HashMap<String, (Call, bool)>, // tool use ID => call, and whether it ends as a listener
     /// Projection records can put a result before its tool call.
     results: HashSet<String>,
     commands: HashMap<String, Option<String>>, // task ID => tool use ID, if known
@@ -127,7 +171,11 @@ impl Log {
             return Observation::closed_child(*at, self.commands.len(), self.agent_count);
         }
         match self.turn.filter(|(_, at)| child || owner.born.is_none_or(|born| *at >= born)) {
-            Some((true, at)) => Observation::new(State::Working, at),
+            Some((true, at)) => match Call::blocked_on(self.tools.values().map(|(call, _)| *call)) {
+                Some(blocked) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count + blocked.agents)
+                    .blocks(at, blocked.listener_after),
+                None => Observation::new(State::Working, at),
+            },
             Some((false, at)) if child => Observation::closed_child(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             Some((false, at)) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             None if child => Observation::new(State::Offline, now).guess(),
@@ -183,12 +231,17 @@ impl Log {
                 let mut new_call = false;
                 for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                     let Some(id) = block["id"].as_str() else { continue };
-                    let listener = block["name"] == "Bash" && block["input"]["command"].as_str().is_some_and(lalia_listener);
+                    let command = (block["name"] == "Bash").then(|| block["input"]["command"].as_str()).flatten();
+                    let call = match block["name"].as_str() {
+                        Some("Agent" | "Task") => Call::Agent,
+                        _ => command.map_or(Call::Work, |command| Call::shell(command, at)),
+                    };
+                    let listener = command.is_some_and(lalia_listener);
                     if listener {
                         self.commands.retain(|_, call| call.as_deref() != Some(id));
                     }
                     if !self.results.contains(id) {
-                        self.tools.insert(id.to_owned(), listener);
+                        self.tools.insert(id.to_owned(), (call, listener));
                         new_call = true;
                     }
                 }
@@ -243,7 +296,7 @@ impl Log {
     fn result(&mut self, block: &Value) -> bool {
         let Some(id) = block["tool_use_id"].as_str() else { return false };
         self.results.insert(id.to_owned());
-        self.tools.remove(id).unwrap_or(false)
+        self.tools.remove(id).is_some_and(|(_, listener)| listener)
     }
 
     fn background(&mut self, result: &Value, call: Option<&str>, listener: bool, at: DateTime<Utc>) {
@@ -343,7 +396,19 @@ pub(super) fn parent(meta: &Value) -> Option<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::lalia_listener;
+    use super::{Blocked, Call, lalia_listener};
+    use chrono::Utc;
+
+    #[test]
+    fn a_turn_waits_only_if_no_open_call_does_work() {
+        let at = Utc::now();
+        let blocked = |calls: &[Call]| Call::blocked_on(calls.iter().copied());
+        let listening = Call::shell("cd demo && timeout 60 lalia --as atlas wait | tail -5", at);
+        assert_eq!(blocked(&[]), None, "the model writes");
+        assert_eq!(blocked(&[Call::Agent, Call::Wait, Call::Agent]), Some(Blocked { agents: 2, listener_after: None }));
+        assert_eq!(blocked(&[listening, Call::Agent]), Some(Blocked { agents: 1, listener_after: Some(at) }));
+        assert_eq!(blocked(&[Call::Agent, listening, Call::shell("make build", at)]), None);
+    }
 
     #[test]
     fn counts_only_the_last_simple_command_when_excluding_a_listener() {
