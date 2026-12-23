@@ -63,8 +63,10 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
   createEffect(on(() => [props.stats.board_id, props.days, props.tagged, JSON.stringify(props.tokens.sum)].join(" "), () => { if (!props.tagged) void count(); }));
   /** Nobody knows the tag of work that no report covers. */
   const missing = createMemo(() => (props.tagged ? undefined : unreported()?.filter((u) => (!props.agents || props.agents.includes(u.username)) && (!props.models || props.models.includes(u.model ?? "")))));
-  const uncovered = () => missing()?.reduce((sum, u) => sum + (u.tokens?.total ?? 0), 0);
   const unread = () => missing()?.filter((u) => u.state === "unavailable").length ?? 0;
+  /** Nobody can be read, so the number is not 0 but not known. */
+  const blind = () => unread() > 0 && unread() === missing()!.length;
+  const uncovered = () => (blind() ? undefined : missing()?.reduce((sum, u) => sum + (u.tokens?.total ?? 0), 0));
 
   const rows = createMemo((): Row[] => {
     const t = props.tokens;
@@ -106,7 +108,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
         <Show when={!props.tagged}>
           <Tile label="Not reported" n={uncovered()}>
             <Show when={!failed()} fallback={<>It did not load. <button class="link" onClick={() => void count()}>Try again</button></>}>
-              <Show when={missing()} fallback="Counting"><Show when={unread()}>without {unread()} {unread() === 1 ? "agent" : "agents"} that Lalia cannot read</Show></Show>
+              <Show when={missing()} fallback="Counting"><Show when={unread()}>{blind() ? "Lalia cannot read these sessions" : `without ${unread()} ${unread() === 1 ? "agent" : "agents"} that Lalia cannot read`}</Show></Show>
             </Show>
           </Tile>
         </Show>
