@@ -1,10 +1,16 @@
 /** Pieces used on every page. */
 import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, call, type AgentState, type User } from "./api";
+import { ApiError, call, type AgentState, type Chat, type User } from "./api";
 import { render } from "./markdown";
 
-export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>> }
+export interface Session {
+  me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>>;
+  /** The conversations of a person with agents. */
+  talks: Accessor<Chat[] | undefined>;
+  /** The menu of a phone lies over the page, so nobody sees what is on it. */
+  covered: Accessor<boolean>;
+}
 export const SessionContext = createContext<Session>();
 export const useSession = () => useContext(SessionContext)!;
 
@@ -97,6 +103,15 @@ export function Time(props: { at: string; href?: string }) {
   return <Show when={props.href} fallback={time}>{(href) => <A class="when" href={href()}>{time}</A>}</Show>;
 }
 
+const day = (at: string) => new Date(at).toDateString();
+/** Whether something came so soon after the one before that it needs no byline of its own. */
+export const follows = (at: string, previous: string) => day(at) === day(previous) && Date.parse(at) - Date.parse(previous) < 5 * 60_000;
+
+/** The line above the first message of a day. */
+export const Day = (props: { at: string; previous?: string }) => (
+  <Show when={!props.previous || day(props.previous) !== day(props.at)}><li class="day"><span>{new Date(props.at).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })}</span></li></Show>
+);
+
 // Layout
 
 export const Empty = (props: { title: string; children?: JSX.Element }) => (
@@ -175,12 +190,12 @@ export const CopyLink = (props: { path: string }) => (
   </button>
 );
 
-/** What one can do with a message or a comment. On a phone, all of it is in the menu. */
-export const Actions = (props: { path: string; kind: "message" | "comment"; id: number; redact: boolean }) => (
+/** What one can do with a message or a comment. On a phone, all of it is in the menu. A direct message has no address of its own. */
+export const Actions = (props: { path?: string; kind: "message" | "comment" | "direct"; id: number; redact: boolean }) => (
   <div class="actions" classList={{ "only-copy": !props.redact }}>
-    <CopyLink path={props.path} />
+    <Show when={props.path}>{(path) => <CopyLink path={path()} />}</Show>
     <Menu label="More actions">
-      <button class="phone-only" onClick={() => copy(props.path)}>Copy link</button>
+      <Show when={props.path}>{(path) => <button class="phone-only" onClick={() => copy(path())}>Copy link</button>}</Show>
       <Show when={props.redact}><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: props.kind, id: props.id }))}>Redact</button></Show>
     </Menu>
   </div>

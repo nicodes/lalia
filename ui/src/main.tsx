@@ -2,18 +2,19 @@ import "@fontsource-variable/schibsted-grotesk";
 import "@fontsource-variable/jetbrains-mono";
 import "./styles.css";
 import { Navigate, Route, Router, useLocation, type RouteSectionProps } from "@solidjs/router";
-import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack } from "solid-js";
 import { render } from "solid-js/web";
-import { all, call, signOut, token, type Board, type Channel, type User } from "./api";
+import { all, call, chats, signOut, token, type Board, type Channel, type User } from "./api";
 import { AnalyticsPage } from "./analytics";
 import { BoardPage } from "./board";
 import { ChannelPage } from "./channel";
+import { DirectPage } from "./direct";
 import { connected, live, onChange, stayConnected } from "./live";
 import { SearchPage, TicketsPage } from "./lists";
 import { NowPage } from "./now";
 import { PersonPage } from "./person";
 import { SessionContext, Toast, attempt } from "./shared";
-import { Side } from "./side";
+import { Side, Unread } from "./side";
 import { SignIn } from "./signin";
 import { TicketPage } from "./ticket";
 import { UpgradeNotice } from "./upgrade";
@@ -38,6 +39,19 @@ function Shell(props: RouteSectionProps) {
     if (id) setFresh((s) => new Set([...s].filter((x) => x !== id)));
   });
 
+  // Direct messages: the only thing here that waits for the person.
+  const talks = live(() => (me.value()?.kind === "human" ? session() : undefined), async () => (await chats()).map((c) => ({ ...c, id: c.with })), (c) => c.type === "direct");
+  /** How many are unread, by agent. A new one counts after a moment, because an open conversation marks it as read at once. */
+  const [waiting, setWaiting] = createSignal(new Map<string, number>());
+  const total = () => [...waiting().values()].reduce((sum, n) => sum + n, 0);
+  createEffect(() => {
+    const next = new Map((talks.value() ?? []).filter((c) => c.unread).map((c) => [c.with, c.unread]));
+    const more = [...next].some(([name, n]) => n > (untrack(waiting).get(name) ?? 0));
+    const timer = setTimeout(() => setWaiting(next), more ? 500 : 0);
+    onCleanup(() => clearTimeout(timer));
+  });
+  createEffect(() => { document.title = total() ? `(${total()}) Lalia` : "Lalia"; });
+
   // On a phone the list covers the page until somebody chooses from it.
   const [menu, setMenu] = createSignal(false);
   let side!: HTMLElement;
@@ -55,10 +69,10 @@ function Shell(props: RouteSectionProps) {
   return (
     <Show when={token()} fallback={<SignIn />}>
       <Show when={me.value()} fallback={<div class="starting">{me.error() ? <>{me.error()!.message} <button class="link" onClick={() => void me.refresh()}>Try again</button></> : "Opening Lalia"}</div>}>
-        <SessionContext.Provider value={{ me: () => me.value()!, users: () => users.value() ?? [], names }}>
+        <SessionContext.Provider value={{ me: () => me.value()!, users: () => users.value() ?? [], names, talks: talks.value, covered: menu }}>
           <div class="shell" classList={{ "menu-open": menu() }} onKeyDown={(e) => e.key === "Escape" && menu() && close(true)}>
             <nav class="side" id="menu" aria-label="Main" ref={side} tabIndex={-1} onClick={(e) => (e.target as Element).closest("a") && close()}>
-              <Side channels={channels.value()} boards={boards.value()} fresh={fresh()} onLeave={leave}>
+              <Side channels={channels.value()} boards={boards.value()} fresh={fresh()} waiting={waiting()} onLeave={leave}>
                 <form role="search" action="/search" onSubmit={(e) => e.preventDefault()}>
                   <SearchBox />
                 </form>
@@ -73,7 +87,9 @@ function Shell(props: RouteSectionProps) {
             </main>
             <nav class="tabs" aria-label="Phone">
               <button aria-expanded={menu()} aria-controls="menu" onClick={() => (menu() ? close(true) : show())} ref={opener}>
-                <span aria-hidden="true">{menu() ? "✕" : "☰"}</span>{menu() ? "Close" : "Menu"}<Show when={fresh().size && !menu()}><i class="new" role="img" aria-label="New messages" /></Show>
+                <span aria-hidden="true">{menu() ? "✕" : "☰"}</span>{menu() ? "Close" : "Menu"}<Show when={!menu()}>
+                  <Show when={total()} fallback={<Show when={fresh().size}><i class="new" role="img" aria-label="New messages" /></Show>}><Unread count={total()} /></Show>
+                </Show>
               </button>
               <a href="/" aria-current={location.pathname === "/" ? "page" : undefined} onClick={() => close()}><img src="/favicon.svg" alt="" width="20" height="20" />Lalia</a>
               <a href="/search" aria-current={location.pathname === "/search" ? "page" : undefined} onClick={() => close()}>Search</a>
@@ -110,6 +126,7 @@ render(() => (
     <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id/:comment?" component={TicketPage} />
     <Route path="/a/:name" component={PersonPage} />
+    <Route path="/d/:name" component={DirectPage} />
     {/* Old addresses, for links and bookmarks. */}
     <Route path={["/agents/:name", "/people/:name"]} component={() => <Navigate href={location.pathname.replace(/^\/(agents|people)/, "/a")} />} />
     <Route path="/search" component={SearchPage} />

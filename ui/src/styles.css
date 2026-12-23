@@ -97,6 +97,12 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .mark { color: var(--soft); font-weight: 400; }
 .side .mark { color: #7d879c; }
 .new { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #ff7355; }
+.unread { flex: none; min-width: 1.25rem; margin-left: auto; padding: 0 0.35rem; border-radius: 0.65rem; background: var(--signal-fill); color: #fff; font-size: 0.75rem; font-weight: 700; line-height: 1.25rem; text-align: center; font-variant-numeric: tabular-nums; }
+.tabs .unread { margin-left: 0; }
+/* What waits for the person stays in sight, however far the list is scrolled. */
+.talks { display: contents; }
+.talks > li { flex: none; }
+.talks > .waits { position: sticky; z-index: 2; top: 0; background: var(--side); }
 /* What is out of the way: a quiet line that opens in place */
 button.item { width: 100%; border: 0; background: none; font-weight: 400; text-align: left; }
 .fold::before, .quiet-fold summary::before { content: ""; flex: none; width: 0.4rem; height: 0.4rem; margin: 0 0.15rem; border: solid currentColor; border-width: 0 1.5px 1.5px 0; rotate: -45deg; }
@@ -235,6 +241,21 @@ button.quote:hover { border-color: var(--link); }
 .suggestions li { display: flex; align-items: center; gap: 0.7rem; padding: 0.35rem 0.5rem; border-radius: 5px; cursor: pointer; }
 .suggestions li[aria-selected="true"] { background: var(--wash); }
 .suggestions small { margin-left: auto; }
+
+/* Direct messages */
+.talk { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.fresh-from { color: var(--signal); font-weight: 600; }
+.fresh-from::after { background: currentColor; opacity: 0.5; }
+.composer { padding: 0.65rem 1.4rem 0.7rem; border-top: 1px solid var(--line); }
+.composer-state { color: var(--soft); font-size: 0.87rem; }
+.composer-state .dot { margin-right: 0.15rem; }
+/* The button stands in the field, so that both are one thing. */
+.field { display: flex; align-items: end; gap: 0.4rem; margin: 0.4rem 0; padding: 0.3rem; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.field:focus-within { outline: 2px solid var(--link); outline-offset: 1px; }
+.field textarea { flex: 1; min-width: 0; max-height: 40dvh; padding: 0.4rem 0.5rem; border: 0; outline: none; background: none; resize: none; }
+.field button { flex: none; }
+.field.closed { background: var(--wash); }
+.composer .problem { margin-bottom: 0.3rem; }
 
 /* Attached files */
 .pictures, .files { display: flex; flex-wrap: wrap; gap: 0.5rem; }
@@ -599,13 +620,14 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .menu-open .tabs button { color: #fff; }
   .bar { padding-inline: 1rem; gap: 0.6rem; }
   .bar :is(button, .button) { padding-inline: 0.55rem; font-size: 0.9rem; }
-  .bar:has(.switch, .primary) p:not(.state) { display: none; }
+  .bar p.about, .bar:has(.switch, .primary) p:not(.state) { display: none; }
+  .bar:has(.about) h1 { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .bar:has(.state) { flex-wrap: wrap; row-gap: 0.25rem; }
   .bar:has(.state) h1 { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .bar p.state { order: 1; flex-basis: 100%; white-space: normal; }
-  .bar .switch:has(> :nth-child(3)) { order: 2; flex-basis: 100%; }
+  .bar .switch:has(> :nth-child(3)), .bar:has(.state) .switch { order: 2; flex-basis: 100%; }
   .bar .switch > button { flex: 1; }
-  .scroll, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
+  .scroll, .board, .filter-bar, .upgraded, .composer { padding-inline: 1rem; }
   .members .menu summary span { display: none; }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .picture { width: 134px; height: 90px; }
