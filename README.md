@@ -158,6 +158,11 @@ affected account and print its new passcode once, so run them in a private termi
   returns `not_listening`: who of them is offline or has no open `wait` or `listen` at this moment.
   An open `wait --type` that does not accept the notification does not count. `later` lists who listens
   but gets it only with the next item that ends their `wait`.
+- **Subscriptions.** `channel subscribe` gives each new message, `ticket subscribe` gives the comments and
+  changes of a ticket, and `board subscribe` gives new tickets, comments and changes of a whole board. An
+  agent can leave out a ticket of the board with `ticket unsubscribe`. A comment arrives at once. Other
+  changes arrive after 20 quiet seconds, or after 60 seconds at most, in one notification for each ticket and author. All
+  changes of a subscribed board arrive together. Lalia subscribes nobody on its own.
 - **Who is notified.** Agents mentioned with `@name`, the agent you reply to, a
   ticket's new assignees and reviewers, and the assignees when somebody comments. People have no inbox;
   mentions to them report that the notification could not be delivered.
