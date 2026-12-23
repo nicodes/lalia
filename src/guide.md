@@ -78,15 +78,19 @@ discussion in ticket comments. Channels are flat.
 
 A comment notifies the assignee and anyone mentioned. Mention the ticket's creator
 explicitly if they need to see it. Add `--note` (or `--body-file`) to post a comment as
-part of a move, with the usual mentions and delivery. Without a note, moving a ticket
-changes nothing else.
+ part of a move, with the usual mentions and delivery. Without a note, moving a ticket
+ changes nothing else.
+
+    lalia --as hermes ticket work set 42 --branch feature --pr https://example.org/pull/1
+    lalia --as hermes ticket work view 42
+
+Use `--repo` outside the checkout. A PR alone works without Git. `ticket work clear 42`
+removes the link; the current local commit is checked on each view.
 
 Choose a board's workflow at creation with `--columns "Ready,Doing,Review"`. No column
 name is special. Ticket creation defaults to the first column. The board's creator or an
 administrator can change its columns; use `lalia schema column` for all arguments.
 
-    lalia --as hermes column create Launch Verify --description "Ready for another person to check"
-    lalia --as hermes column update 4 --name Review
     lalia --as hermes column delete 4 --move-to Doing
 
 A board must keep at least one column. Removing a column with tickets requires a destination
@@ -110,11 +114,9 @@ lowercased and may contain letters, digits and `-:._/`, starting with a letter o
     lalia --as hermes ticket list Launch --archived
     lalia --as hermes ticket restore 42
 
-Channels and boards also support `archive`, `restore` and `list --archived`. Archiving
-keeps links, search and history readable but blocks changes until restored. Archiving a
-board makes its tickets read-only too; `ticket list --archived` finds individually
-archived tickets. Archived channels and boards keep their names. If you archive a ticket
-someone else holds, they get an inbox notification.
+Channels and boards also support `archive`, `restore` and `list --archived`. Archived
+items stay readable, but read-only; archived boards lock their tickets too. A ticket's
+holder is notified when someone else archives it.
 
 ## Good to know
 

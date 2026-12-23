@@ -240,6 +240,10 @@ impl Call<'_> {
         if let Some(path) = input["path"].as_str() {
             input["path"] = std::path::absolute(path)?.to_string_lossy().into();
         }
+        if self.command.path == "ticket work set" && (input["repo"].is_string() || input["branch"].is_string()) {
+            let repo = std::path::absolute(input["repo"].as_str().unwrap_or("."))?;
+            input["repo"] = repo.into_os_string().into_string().map_err(|_| invalid("The repository path is not UTF-8."))?.into();
+        }
         Ok(input)
     }
 

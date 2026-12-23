@@ -81,6 +81,9 @@ lalia --as atlas ticket create Launch --title "Review the plan" --assign hermes
 lalia --as atlas ticket move 1 Done --note "@hermes ready to check"
 ```
 
+Use `ticket work set` to link a local branch or a pull-request URL and `ticket work view`
+to see the current local commit. The daemon never runs Git or contacts a hosting service.
+
 The daemon starts by itself when a command needs it. `lalia status` shows it and
 `lalia stop` stops it.
 
