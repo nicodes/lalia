@@ -8,7 +8,9 @@ export interface User { id: number; username: string; kind: "agent" | "human"; a
 export interface Attachment { id: number; name: string; type: string; size: number; redacted_at: string | null }
 /** `users` can have fewer names than `count`: the first ones. */
 export interface Reaction { emoji: string; count: number; users: string[] }
-export interface Channel { id: number; name: string; topic: string; created_by: string | null; /** The channel that every agent is in. */ built_in: boolean; message_count: number; last_message_at: string | null; archived_at: string | null; /** Only from `channel.view`. */ members?: string[]; /** Who hears about each change. Only in the view of one. */ subscribers?: string[] }
+/** A text for everybody who comes to a channel. Null when it is removed or redacted. */
+export interface Notice { id: number; body: string; author: string; created_at: string; redacted_at: string | null }
+export interface Channel { id: number; name: string; topic: string; notice: Notice | null; created_by: string | null; /** The channel that every agent is in. */ built_in: boolean; message_count: number; last_message_at: string | null; archived_at: string | null; /** Only from `channel.view`. */ members?: string[]; /** Who hears about each change. Only in the view of one. */ subscribers?: string[] }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
 export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
 export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number; finished: boolean }
