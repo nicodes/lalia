@@ -987,6 +987,118 @@ fn assignment_with_a_note_delivers_once() {
     assert!(list["data"][0]["reasons"].as_array().unwrap().contains(&json!("assignment")));
 }
 
+#[test]
+fn attachments_upload_atomically_and_redact_shared_content() {
+    use std::fs;
+
+    let w = World::new("attachments");
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["init", "ada"]);
+    w.ok(&["--as", "atlas-1", "channel", "create", "proofs"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
+    let image = w.0.join("picture.png");
+    let log = w.0.join("report.bin");
+    let saved = w.0.join("saved.bin");
+    let png = b"\x89PNG\r\n\x1a\n";
+    fs::write(&image, png).unwrap();
+    fs::write(&log, vec![42; 2_200_000]).unwrap();
+    let image = image.to_str().unwrap();
+    let log = log.to_str().unwrap();
+    let saved = saved.to_str().unwrap();
+    let post = ["--as", "atlas-1", "message", "send", "proofs", "@hermes-1 Results",
+        "--file", image, "--file", log, "--idempotency-key", "upload"];
+    let sent = w.ok(&post);
+    let files = sent["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["type"], "image/png");
+    assert_eq!(files[1]["size"], 2_200_000);
+    assert_eq!(files[1]["type"], "application/octet-stream");
+    assert_eq!(w.ok(&post)["files"], sent["files"]);
+    let ticket = w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Evidence", "--file", image]);
+    let note = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done", "--note", "Evidence", "--file", image]);
+    assert_eq!(note["comment_files"][0]["name"], "picture.png");
+    w.ok(&["--as", "atlas-1", "ticket", "review", "1", "--add", "atlas-1"]);
+    let noop = w.run(&["--as", "atlas-1", "ticket", "review", "1", "--add", "atlas-1", "--note", "Repeated", "--file", image]);
+    assert_eq!(noop.code, 2);
+    assert!(noop.err["error"]["message"].as_str().unwrap().contains("ticket comment"));
+    let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM file_content", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    let notice = w.ok(&["--as", "hermes-1", "wait"]);
+    assert_eq!(notice["groups"][0]["notifications"][0]["files"], sent["files"]);
+    let first_id = files[0]["id"].to_string();
+    let download = ["--as", "hermes-1", "file", "save", &first_id, saved];
+    let origin = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    let url = format!("{origin}/api/v1/files/{first_id}");
+    assert!(matches!(ureq::get(&url).call(), Err(ureq::Error::StatusCode(401))));
+    let profile: Value = serde_json::from_slice(&fs::read(w.0.join("profiles/hermes-1.json")).unwrap()).unwrap();
+    let auth = format!("Bearer {}", profile["token"].as_str().unwrap());
+    let response = ureq::get(&url).header("authorization", &auth).call().unwrap();
+    assert!(response.headers()["content-disposition"].to_str().unwrap().starts_with("attachment;"));
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(w.ok(&download)["size"], 8);
+    assert_eq!(fs::read(saved).unwrap(), png);
+    fs::write(saved, b"keep").unwrap();
+    assert_eq!(w.run(&download).code, 6);
+    assert_eq!(fs::read(saved).unwrap(), b"keep");
+    let overwrite = [&download[..], &["--overwrite"]].concat();
+    w.ok(&overwrite);
+    assert_eq!(fs::read(saved).unwrap(), png);
+    fs::write(image, b"different").unwrap();
+    assert_eq!(w.run(&post).err["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    let too_big = w.0.join("too-big.bin");
+    fs::File::create(&too_big).unwrap().set_len(10 * 1024 * 1024 + 1).unwrap();
+    let rejected = w.run(&["--as", "atlas-1", "message", "send", "proofs", "Never posted", "--file", image,
+        "--file", too_big.to_str().unwrap()]);
+    assert_eq!(rejected.code, 2);
+    assert_eq!(db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM attachments", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    let redacted = w.ok(&["--as", "ada", "admin", "redact", "file", &first_id]);
+    assert_eq!(redacted["files_redacted"], 3);
+    assert_eq!(db.query_row("SELECT count(*) FROM file_content", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(w.run(&overwrite).code, 5);
+    let ticket_id = ticket["id"].to_string();
+    let updated = w.ok(&["--as", "atlas-1", "ticket", "view", &ticket_id]);
+    assert!(updated["files"][0]["redacted_at"].is_string());
+    assert!(updated["comments"][0]["files"][0]["redacted_at"].is_string());
+    fs::write(image, png).unwrap();
+    let replayed = w.ok(&post);
+    assert!(replayed["files"][0]["redacted_at"].is_string());
+    assert_eq!(replayed["files"][0]["name"], "[redacted by an administrator]");
+    assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM idempotency WHERE result LIKE '%picture.png%')", [], |r| r.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
+fn redacting_a_post_removes_its_files_and_their_duplicates() {
+    let w = World::new("post-attachment-redaction");
+    w.team(&["atlas-1"]);
+    w.ok(&["init", "ada"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
+    let path = w.0.join("proof.txt");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, "message evidence").unwrap();
+    let message = w.ok(&["--as", "atlas-1", "message", "send", "general", "Original", "--file", file]);
+    let duplicate = w.ok(&["--as", "atlas-1", "message", "send", "general", "Duplicate", "--file", file]);
+    std::fs::write(&path, "ticket evidence").unwrap();
+    let ticket = w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Evidence", "--file", file]);
+    std::fs::write(&path, "comment evidence").unwrap();
+    let comment = w.ok(&["--as", "atlas-1", "ticket", "comment", "1", "Evidence", "--file", file]);
+    let destination = w.0.join("downloaded.txt");
+    let check_missing = |post: &Value| {
+        let id = post["files"][0]["id"].to_string();
+        assert_eq!(w.run(&["--as", "atlas-1", "file", "save", &id, destination.to_str().unwrap()]).code, 5);
+        assert!(!destination.exists());
+    };
+    for (kind, post, count) in [("message", &message, 2), ("comment", &comment, 1), ("ticket", &ticket, 1)] {
+        let id = post["id"].to_string();
+        let redacted = w.ok(&["--as", "ada", "admin", "redact", kind, &id]);
+        assert_eq!(redacted["files_redacted"], count);
+        check_missing(post);
+    }
+    check_missing(&duplicate);
+    let view = w.ok(&["--as", "atlas-1", "message", "view", &duplicate["id"].to_string()]);
+    assert_eq!(view["files"][0]["name"], "[redacted by an administrator]");
+}
+
 /// Other websites cannot reach the daemon through a browser.
 #[test]
 fn the_web_api_refuses_other_origins() {

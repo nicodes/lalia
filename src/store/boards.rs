@@ -243,10 +243,11 @@ const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.po
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
     JOIN users u ON u.id = t.author_id";
 
-fn ticket_json(r: &Row, full: bool) -> Res<Value> {
+fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
+    let id: i64 = r.get(0)?;
     let (description, truncated) = preview(&r.get::<_, String>(7)?, full);
     Ok(json!({
-        "id": r.get::<_, i64>(0)?, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
+        "id": id, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
         "assignees": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).map_err(internal)?,
         "reviewers": serde_json::from_str::<Value>(&r.get::<_, String>(20)?).map_err(internal)?,
@@ -255,6 +256,7 @@ fn ticket_json(r: &Row, full: bool) -> Res<Value> {
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
         "finished": r.get::<_, bool>(19)?,
+        "files": attachments::list(ctx, "ticket", id)?,
     }))
 }
 
@@ -305,7 +307,7 @@ impl Ticket {
 fn load(ctx: &Ctx, id: i64) -> Res<Ticket> {
     ctx.tx
         .query_row(&format!("{TICKET} WHERE t.id = ?1"), [id], |r| {
-            Ok(ticket_json(r, true).and_then(|json| Ok(Ticket {
+            Ok(ticket_json(ctx, r, true).and_then(|json| Ok(Ticket {
                 id, json, board: r.get(2)?, column: r.get(4)?,
                 assignees: serde_json::from_str(&r.get::<_, String>(14)?).map_err(internal)?, author: r.get(15)?,
             })))
@@ -356,6 +358,7 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         params![board, column, args.str("title"), args.str("description"), ctx.me.id, ctx.now],
     )?;
     let id = ctx.tx.last_insert_rowid();
+    ctx.attach("ticket", id)?;
     let assignees = ticket_people::add(ctx, id, Role::Assignee, assignees)?;
     let reviewers = ticket_people::add(ctx, id, Role::Reviewer, reviewers)?;
     place(ctx, "tickets", "column_id", column, id, None)?;
@@ -413,7 +416,7 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         filter.and("EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?)", tag.to_owned());
     }
     let full = args.flag("full");
-    ctx.page(args, TICKET, "t.id", filter, false, |_, r| ticket_json(r, full))
+    ctx.page(args, TICKET, "t.id", filter, false, |ctx, r| ticket_json(ctx, r, full))
 }
 
 pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -435,7 +438,7 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
     let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT 5"))?;
-    let rows = query.query_map([args.id()], |r| Ok(comment_json(r)))?;
+    let rows = query.query_map([args.id()], |r| Ok(comment_json(ctx, r)))?;
     let comments = rows.map(|row| {
         let mut comment = row??;
         let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
@@ -569,6 +572,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn with_note(mut result: Value, note: Option<Value>) -> Value {
     if let Some(mut comment) = note {
         result["comment_id"] = comment["id"].take();
+        result["comment_files"] = comment["files"].take();
         for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint", "here", "mention_hint"] {
             if let Some(value) = comment.get_mut(field) {
                 result[field] = value.take();
@@ -789,10 +793,12 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at FROM comments k JOIN users u ON u.id = k.author_id";
 
-fn comment_json(r: &Row) -> Res<Value> {
+fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
+    let id: i64 = r.get(0)?;
     Ok(json!({
-        "id": r.get::<_, i64>(0)?, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
+        "id": id, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
         "truncated": false, "created_at": r.get::<_, String>(4)?, "redacted_at": r.get::<_, Option<String>>(5)?,
+        "files": attachments::list(ctx, "comment", id)?,
     }))
 }
 
@@ -806,6 +812,7 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'s
     ctx.throttle("comments")?;
     ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();
+    ctx.attach("comment", id)?;
     ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;
     record(ctx, ticket.id, "commented", json!({ "id": id }))?;
     let (mentioned, mut unresolved) = ctx.mentions("comment", id, body)?;
@@ -814,13 +821,13 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'s
     to.extend(extra);
     ctx.broadcast(here::Scope::Ticket(ticket.id), &mut to, &mut unresolved)?;
     subscriptions::recipients(ctx, "ticket", ticket.id, &mut to)?;
-    let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
+    let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(ctx, r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
     ctx.deliver(comment, source, body, to, unresolved)
 }
 
 pub fn view_comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(r)))
+    ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(ctx, r)))
         .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))?
 }
 
@@ -831,7 +838,7 @@ pub fn comments(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         filter.and("k.author_id = ?", ctx.user_id(author)?);
     }
     filter.range(args, "k.id", "k.created_at");
-    ctx.page(args, COMMENT, "k.id", filter, false, |_, r| comment_json(r))
+    ctx.page(args, COMMENT, "k.id", filter, false, comment_json)
 }
 
 pub fn history(ctx: &mut Ctx, args: &Args) -> Res<Value> {

@@ -5,6 +5,7 @@ mod accounts;
 pub(crate) mod activity;
 mod analytics;
 mod archives;
+mod attachments;
 mod boards;
 mod here;
 mod inbox;
@@ -36,7 +37,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -140,6 +141,7 @@ pub(crate) struct Ctx<'a> {
     events: Vec<Event>,
     /// Set by redaction, which must also clear the write-ahead log.
     scrub: bool,
+    uploads: Vec<crate::attachments::Upload>,
 }
 
 type Handler = fn(&mut Ctx, &Args) -> Res<Value>;
@@ -286,6 +288,9 @@ impl Store {
         if version < 16 {
             tx.execute_batch(include_str!("migrations/0016_subscriptions.sql"))?;
         }
+        if version < 17 {
+            tx.execute_batch(include_str!("migrations/0017_attachments.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -336,12 +341,19 @@ impl Store {
 
     /// Run one operation for the holder of `token`.
     pub fn call(&self, op: &str, token: Option<&str>, input: Value) -> Res<Value> {
+        self.call_uploaded(op, token, input, vec![])
+    }
+
+    pub(crate) fn call_uploaded(&self, op: &str, token: Option<&str>, input: Value, uploads: Vec<crate::attachments::Upload>) -> Res<Value> {
         if matches!(op, "message.update" | "message.delete" | "ticket.update") {
             return Err(Error::new("NOT_FOUND", "Written text is permanent. Post a reply or comment to correct it."));
         }
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let mut request = registry::validate(command, input)?;
+        if !uploads.is_empty() && (!command.accepts_files() || command.param("note").is_some() && request.args.opt("note").is_none()) {
+            return Err(invalid("Attach files only when posting a message, ticket, or comment. A command with `--note` needs a note to attach files."));
+        }
         if command.write_preview().is_some() {
             request.args.0.remove("full");
         }
@@ -363,10 +375,10 @@ impl Store {
         if !polling {
             self.note_command(&tx, &me, time)?;
         }
-        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path };
+        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path, uploads };
 
         if request.dry_run {
-            let mut preview = run(&mut ctx, &request.args)?;
+            let mut preview = ctx.execute(&request.args, run)?;
             self.add_online(&tx, &mut preview)?;
             let notice = ctx.notice()?;
             // Dropping the transaction undoes everything the preview did.
@@ -375,7 +387,7 @@ impl Store {
 
         let (mut result, replayed) = match &request.idempotency_key {
             Some(key) => ctx.once(op, key, &request.args, run)?,
-            None => (run(&mut ctx, &request.args)?, false),
+            None => (ctx.execute(&request.args, run)?, false),
         };
         self.add_online(&tx, &mut result)?;
         if polling && request.args.flag("once") && result["data"].as_array().is_some_and(|d| !d.is_empty()) {
@@ -678,6 +690,7 @@ impl Ctx<'_> {
             .filter(|ids| ids.len() == 1).and_then(|ids| ids[0].as_i64());
         let request = hash(&match legacy_id {
             Some(id) => json!({ "id": id }).to_string(),
+            None if !self.uploads.is_empty() => json!({ "args": args.0, "files": attachments::fingerprint(&self.uploads) }).to_string(),
             None => serde_json::to_string(&args.0).map_err(internal)?,
         });
         let earlier: Option<(String, String)> = self
@@ -685,7 +698,7 @@ impl Ctx<'_> {
             .query_row("SELECT request_hash, result FROM idempotency WHERE user_id = ?1 AND op = ?2 AND key = ?3", params![self.me.id, op, key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((hash, result)) = earlier {
-            let legacy = (op == "ticket.create").then(|| args.list("assignee")).flatten()
+            let legacy = (op == "ticket.create" && self.uploads.is_empty()).then(|| args.list("assignee")).flatten()
                 .filter(|names| names.len() == 1 && !args.0.contains_key("reviewer"))
                 .map(|names| {
                     let mut old = args.0.clone();
@@ -704,11 +717,20 @@ impl Ctx<'_> {
                     _ => {}
                 }
             }
+            attachments::replay(self, &mut value)?;
             return Ok((value, true));
         }
-        let result = run(self, args)?;
-        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, result.to_string(), self.now])?;
+        let result = self.execute(args, run)?;
+        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, attachments::retry_snapshot(&result), self.now])?;
         Ok((result, false))
+    }
+
+    fn execute(&mut self, args: &Args, run: Handler) -> Res<Value> {
+        let result = run(self, args)?;
+        if !self.uploads.is_empty() {
+            return Err(invalid("No note was posted. Use `ticket comment --file <path>` to post a comment with files."));
+        }
+        Ok(result)
     }
 
     /// One page of `select ... FROM ...`, keyed by the column `key`, which must be column 0.

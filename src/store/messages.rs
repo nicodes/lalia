@@ -156,7 +156,8 @@ const MESSAGE: &str = "SELECT m.id, c.name, m.channel_id, u.name, m.body, m.crea
     FROM messages m JOIN channels c ON c.id = m.channel_id JOIN users u ON u.id = m.author_id
     LEFT JOIN messages q ON q.id = m.reply_to_id LEFT JOIN users qu ON qu.id = q.author_id";
 
-fn message_json(r: &Row, full: bool) -> Res<Value> {
+fn message_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
+    let id: i64 = r.get(0)?;
     let (body, truncated) = preview(&r.get::<_, String>(4)?, full);
     let quote = match r.get::<_, Option<i64>>(9)? {
         Some(id) => {
@@ -167,15 +168,16 @@ fn message_json(r: &Row, full: bool) -> Res<Value> {
         None => Value::Null,
     };
     Ok(json!({
-        "id": r.get::<_, i64>(0)?, "channel": r.get::<_, String>(1)?, "channel_id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?,
+        "id": id, "channel": r.get::<_, String>(1)?, "channel_id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?,
         "body": body, "truncated": truncated, "reply_to": quote, "created_at": r.get::<_, String>(5)?, "edited_at": r.get::<_, Option<String>>(6)?,
         "deleted_at": r.get::<_, Option<String>>(7)?, "redacted_at": r.get::<_, Option<String>>(8)?,
+        "files": attachments::list(ctx, "message", id)?,
     }))
 }
 
 pub fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
-        .query_row(&format!("{MESSAGE} WHERE m.id = ?1"), [id], |r| Ok(message_json(r, true)))
+        .query_row(&format!("{MESSAGE} WHERE m.id = ?1"), [id], |r| Ok(message_json(ctx, r, true)))
         .optional()?
         .ok_or_else(|| not_found(format!("Message {id}")))?
 }
@@ -190,6 +192,7 @@ fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> R
         params![channel, ctx.me.id, reply.map(|r| r.0), body, ctx.now],
     )?;
     let id = ctx.tx.last_insert_rowid();
+    ctx.attach("message", id)?;
     ctx.index("message", id, ctx.me.id, &ctx.now, body)?;
     ctx.emit(json!({ "type": "message", "id": id, "channel_id": channel }));
     let (mentioned, mut unresolved) = ctx.mentions("message", id, body)?;
@@ -231,7 +234,7 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     filter.range(args, "m.id", "m.created_at");
     let full = args.flag("full");
-    ctx.page(args, MESSAGE, "m.id", filter, true, |_, r| message_json(r, full))
+    ctx.page(args, MESSAGE, "m.id", filter, true, |ctx, r| message_json(ctx, r, full))
 }
 
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
