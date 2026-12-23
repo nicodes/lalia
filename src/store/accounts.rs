@@ -23,20 +23,28 @@ fn verify(passcode: &str, stored: &str) -> bool {
 }
 
 const USER: &str = "SELECT id, name, kind, is_admin, suspended_at IS NOT NULL, created_at, last_seen_at,
-    EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.revoked_at IS NULL) FROM users";
+    EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.revoked_at IS NULL),
+    CASE WHEN kind = 'agent' THEN (SELECT count(*) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL) END,
+    CASE WHEN kind = 'agent' THEN (SELECT min(created_at) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL) END
+    FROM users";
 
-fn user_json(store: &Store, r: &Row) -> Res<Value> {
+fn user_json(store: &Store, r: &Row, public_inbox: bool) -> Res<Value> {
     let id: i64 = r.get(0)?;
     let (online, seen) = store.online(id);
     let seen = seen.map(stamp).max(r.get(6)?);
-    Ok(json!({
+    let mut user = json!({
         "id": id, "username": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "admin": r.get::<_, bool>(3)?, "suspended": r.get::<_, bool>(4)?,
         "online": online, "last_seen_at": seen, "signed_in": r.get::<_, bool>(7)?, "created_at": r.get::<_, String>(5)?,
-    }))
+    });
+    if public_inbox {
+        user["unread"] = json!(r.get::<_, Option<i64>>(8)?);
+        user["oldest_unread_at"] = json!(r.get::<_, Option<String>>(9)?);
+    }
+    Ok(user)
 }
 
 fn load(store: &Store, db: &Connection, id: i64) -> Res<Value> {
-    db.query_row(&format!("{USER} WHERE id = ?1"), [id], |r| Ok(user_json(store, r)))?
+    db.query_row(&format!("{USER} WHERE id = ?1"), [id], |r| Ok(user_json(store, r, false)))?
 }
 
 fn open_session(store: &Store, tx: &Connection, user: i64) -> Res<(i64, String)> {
@@ -265,7 +273,7 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         let ids: Vec<_> = ctx.store.online_users().iter().map(i64::to_string).collect();
         filter.raw(format!("id IN ({})", ids.join(",")));
     }
-    ctx.page(args, USER, "id", filter, false, |ctx, r| user_json(ctx.store, r))
+    ctx.page(args, USER, "id", filter, false, |ctx, r| user_json(ctx.store, r, true))
 }
 
 pub fn online(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -275,7 +283,8 @@ pub fn online(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    load(ctx.store, ctx.tx, ctx.user_id(args.str("username"))?)
+    let id = ctx.user_id(args.str("username"))?;
+    ctx.tx.query_row(&format!("{USER} WHERE id = ?1"), [id], |r| Ok(user_json(ctx.store, r, true)))?
 }
 
 pub fn suspend(ctx: &mut Ctx, args: &Args) -> Res<Value> {

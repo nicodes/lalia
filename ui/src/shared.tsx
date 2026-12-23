@@ -1,9 +1,9 @@
 /** Pieces used on every page. */
-import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, type Delivery, type User } from "./api";
-import { mentions, render } from "./markdown";
+import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
+import { ApiError, type User } from "./api";
+import { render } from "./markdown";
 
-export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>>; unread: Accessor<number> }
+export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>> }
 export const SessionContext = createContext<Session>();
 export const useSession = () => useContext(SessionContext)!;
 
@@ -32,10 +32,6 @@ export const Toast = () => (
     <Show when={toast()}>{(t) => <button class="toast" classList={{ bad: t().bad }} onClick={() => setToast(undefined)} title="Dismiss">{t().text}</button>}</Show>
   </div>
 );
-
-export function sayDelivery(d: Delivery) {
-  if (d.unresolved_mentions.length) say(`Posted, but nobody is called ${d.unresolved_mentions.map((n) => "@" + n).join(", ")}.`, true);
-}
 
 /** A new passcode, on screen this once. */
 export function Passcode(props: { value: string; children?: JSX.Element }) {
@@ -83,7 +79,7 @@ export function Markdown(props: { text: string }) {
 
 // Time
 
-const [now, setNow] = createSignal(Date.now());
+export const [now, setNow] = createSignal(Date.now());
 setInterval(() => setNow(Date.now()), 30_000);
 
 export function Time(props: { at: string }) {
@@ -116,8 +112,7 @@ export function Failure(props: { error: ApiError; what: string; retry: () => voi
   );
 }
 
-/** If what it is about gets archived meanwhile, it says so and keeps what was typed until that is undone. */
-export function Dialog(props: { title: string; archived?: Archived; onClose: () => void; children: JSX.Element }) {
+export function Dialog(props: { title: string; onClose: () => void; children: JSX.Element }) {
   let dialog!: HTMLDialogElement;
   let gone = false;
   createEffect(() => dialog.showModal());
@@ -127,125 +122,15 @@ export function Dialog(props: { title: string; archived?: Archived; onClose: () 
     <dialog ref={dialog} onClose={() => gone || props.onClose()} onClick={(e) => e.target === dialog && dialog.close()} aria-label={props.title}>
       <div class="dialog-body">
         <header><h2>{props.title}</h2><button class="icon" onClick={() => dialog.close()} aria-label="Close">✕</button></header>
-        <Show when={props.archived}>{(a) => <ArchivedNote {...a()} />}</Show>
-        <fieldset disabled={!!props.archived}>{props.children}</fieldset>
+        {props.children}
       </div>
     </dialog>
   );
 }
 
-export interface Archived { what: string; at: string; restore?: () => unknown }
-
-/** Says why something cannot be changed, and offers the way back to those who may take it. */
-export const ArchivedNote = (props: Archived & { children?: JSX.Element }) => (
-  <p class="notice archived-note">
-    <span>This {props.what} was archived <Time at={props.at} />. You can read it, but not change it.</span>
-    <Show when={props.restore}><button class="link" onClick={() => props.restore!()}>Restore it</button></Show>
-    {props.children}
-  </p>
+export const ArchivedNote = (props: { what: string; at: string; children?: JSX.Element }) => (
+  <p class="notice archived-note"><span>This {props.what} was archived <Time at={props.at} />.</span>{props.children}</p>
 );
-
-// Writing
-
-/** Says who a draft will reach, and whether they are online to see it now. */
-function Reach(props: { draft: string; also: string[]; typing?: string }) {
-  const { users, me } = useSession();
-  const targets = () => [...new Set([...props.also, ...mentions(props.draft)])].filter((n) => n !== me().username && n !== props.typing);
-  return (
-    <Show when={targets().length} fallback={<span>Markdown works. @name notifies somebody, #42 links a ticket.</span>}>
-      <span>Notifies</span>
-      <For each={targets()}>
-        {(name) => {
-          const user = () => users().find((u) => u.username === name);
-          return (
-            <Show when={user()} fallback={<span class="reach unknown">@{name} does not exist</span>}>
-              {(u) => <span class="reach"><Status user={u()} hidden />@{name}{u().online ? " online" : " offline, sees it later"}</span>}
-            </Show>
-          );
-        }}
-      </For>
-    </Show>
-  );
-}
-
-export function Composer(props: { label: string; button: string; also?: string[]; focus?: unknown; onSend: (body: string) => Promise<unknown>; children?: JSX.Element }) {
-  const { users } = useSession();
-  const [draft, setDraft] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
-  const [query, setQuery] = createSignal<{ text: string; start: number }>();
-  const [choice, setChoice] = createSignal(0);
-  let area!: HTMLTextAreaElement;
-
-  const matches = () => {
-    const q = query();
-    return q ? users().filter((u) => u.username.startsWith(q.text) && !u.suspended).slice(0, 6) : [];
-  };
-  const track = () => {
-    setDraft(area.value);
-    const before = area.value.slice(0, area.selectionStart);
-    const at = /(?:^|[\s(])@([a-z0-9_-]*)$/i.exec(before);
-    setQuery(at ? { text: at[1]!.toLowerCase(), start: before.length - at[1]!.length } : undefined);
-    setChoice(0);
-  };
-  const pick = (user: User) => {
-    const { start } = query()!;
-    area.setRangeText(`${user.username} `, start, area.selectionStart, "end");
-    track();
-    area.focus();
-  };
-  const send = async () => {
-    const body = draft().trim();
-    if (!body || busy()) return;
-    setBusy(true);
-    const sent = await attempt(async () => (await props.onSend(draft()), true));
-    setBusy(false);
-    // A failed post keeps its text.
-    if (sent) {
-      area.value = "";
-      track();
-    }
-    area.focus();
-  };
-  const keys = (e: KeyboardEvent) => {
-    if (e.isComposing) return;
-    const found = matches();
-    if (found.length) {
-      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-      if (step) setChoice((c) => (c + step + found.length) % found.length);
-      else if (e.key === "Enter" || e.key === "Tab") pick(found[choice()]!);
-      else if (e.key === "Escape") setQuery(undefined);
-      else return;
-      e.preventDefault();
-    } else if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void send();
-    }
-  };
-  createEffect(() => props.focus && area.focus());
-
-  return (
-    <form class="composer" onSubmit={(e) => { e.preventDefault(); void send(); }}>
-      <Show when={matches().length}>
-        <ul class="suggestions" role="listbox" id="people" aria-label="People">
-          <For each={matches()}>
-            {(u, i) => (
-              <li role="option" id={`person-${i()}`} aria-selected={i() === choice()} onMouseDown={(e) => { e.preventDefault(); pick(u); }}>
-                <Avatar name={u.username} /> {u.username} <small aria-hidden="true">{u.online ? "online" : "offline"}</small>
-              </li>
-            )}
-          </For>
-        </ul>
-      </Show>
-      {props.children}
-      <div class="composer-row">
-        <textarea ref={area} rows="1" aria-label={props.label} placeholder={props.label} value={draft()} onInput={track} onClick={track} onKeyDown={keys} onBlur={() => setQuery(undefined)}
-          aria-autocomplete="list" aria-controls="people" aria-activedescendant={matches().length ? `person-${choice()}` : undefined} />
-        <button class="primary" disabled={busy() || !draft().trim()}>{props.button}</button>
-      </div>
-      <div class="hint"><Reach draft={draft()} also={props.also ?? []} typing={matches().length ? query()?.text : undefined} /></div>
-    </form>
-  );
-}
 
 /** A small menu of actions that closes when focus or the pointer leaves it. */
 export function Menu(props: { label: string; children: JSX.Element }) {

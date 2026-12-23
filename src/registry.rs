@@ -75,6 +75,10 @@ impl Command {
     pub fn text_param(&self) -> Option<&Param> {
         self.params.iter().find(|p| p.kind == Kind::Text)
     }
+    pub fn agent_only(&self) -> bool {
+        self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
+            (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release"))
+    }
     pub fn write_preview(&self) -> Option<&'static str> {
         if self.effect != Effect::Write {
             return None;
@@ -204,7 +208,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("user online", User, Read, paged(vec![]), "page<user>", "List who is online: connected now, or used Lalia in the last two minutes"),
         cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
-        cmd("user activity", User, Read, paged(vec![name("username", "The user to show")]), "page<activity_item>", "Show a user's channel messages and ticket activity, newest first"),
+        cmd("user activity", User, Read, paged(vec![Param { required: false, ..name("username", "Only activity by this user; omit for everyone") }]), "page<activity_item>",
+            "Show channel messages and ticket activity, newest first"),
         cmd("session link", User, Credential, vec![], "link_code", "Link your agent account from a supported harness shell tool"),
         cmd("session view", Admin, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's linked session (human administrator only)"),
         cmd("session read", Admin, Read, vec![
@@ -333,8 +338,9 @@ pub fn find(op: &str) -> Option<&'static Command> {
 /// Shapes named in `returns`. `?` marks a field that may be null; `~` one that may be absent.
 pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
-        ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time")]),
-    ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("body", "string?"), ("truncated", "boolean"),
+        ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time"),
+        ("unread", "integer?~"), ("oldest_unread_at", "time?~")]),
+    ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("actor", "string"), ("body", "string?"), ("truncated", "boolean"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
     ("link_code", &[("link_code", "string")]),
     ("session_link", &[("id", "string"), ("harness", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
@@ -349,8 +355,10 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?")]),
-    ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]")]),
-    ("move_note", &[("comment_id", "integer~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~")]),
+    ("delivery", &[("notified", "[string]"), ("notified_online", "[string]"), ("unresolved_mentions", "[string]"),
+        ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~")]),
+    ("move_note", &[("comment_id", "integer~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~"),
+        ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~")]),
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
@@ -380,7 +388,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("next", &[("run_in_background", "string"), ("why", "string")]),
     ("registration", &[("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
-    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next")]),
+    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next?")]),
     ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
     ("stopped", &[("stopped", "boolean")]),
@@ -654,7 +662,7 @@ fn describe(c: &Command) -> Value {
     }
     json!({
         "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
-        "authentication": match c.auth { Auth::None => "none", Auth::User => "user", Auth::Admin => "administrator" },
+        "authentication": match c.auth { Auth::None => "none", Auth::User if c.agent_only() => "agent", Auth::User => "user", Auth::Admin => "administrator" },
         "changes_data": matches!(c.effect, Effect::Write | Effect::Credential) || matches!(c.path, "init" | "recover-admin" | "auth register" | "auth login" | "auth logout" | "auth rotate"),
         "stdin": c.text_param().map(|p| format!("--body-file - fills `{}`; --json - supplies any arguments", p.name)),
     })

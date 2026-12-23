@@ -1,12 +1,11 @@
 /** One person: what they hold, what they did here and, for an agent, its session as it happens. */
 import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
-import { all, ApiError, call, type Activity, type Entry, type SessionLink, type Ticket } from "./api";
-import { some } from "./lists";
+import { all, ApiError, call, type Entry, type SessionLink, type Ticket } from "./api";
+import { Doings } from "./doings";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
-import { attempt, Avatar, Dialog, Empty, Failure, Markdown, Menu, Passcode, Time, useSession } from "./shared";
-import { describe } from "./ticket";
+import { attempt, Avatar, Dialog, Empty, Failure, Menu, Passcode, Time, useSession } from "./shared";
 
 const HARNESS: Record<string, string> = { claude: "Claude Code" };
 
@@ -67,6 +66,9 @@ function Person(props: { name: string }) {
                 {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
               </For>
             </dd>
+            <Show when={user()!.oldest_unread_at}>
+              {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
+            </Show>
             <Show when={mayWatch() && (session.value() || session.error())}>
               <dt>Session</dt>
               <dd class="linked">
@@ -82,7 +84,7 @@ function Person(props: { name: string }) {
             </Show>
           </dl>
         </aside>
-        <Show when={linkId()} keyed fallback={<Doings name={props.name} />}>
+        <Show when={linkId()} keyed fallback={<div class="scroll"><Doings name={props.name} /></div>}>
           {(id) => (
             <>
               {/* Hidden, not removed: coming back to it keeps the place and what was opened. */}
@@ -91,7 +93,7 @@ function Person(props: { name: string }) {
                   <Transcript name={props.name} link={id} onStale={session.refresh} shown={tab() === "session"} />
                 </Show>
               </div>
-              <Show when={tab() === "here"}><Doings name={props.name} /></Show>
+              <Show when={tab() === "here"}><div class="scroll"><Doings name={props.name} /></div></Show>
             </>
           )}
         </Show>
@@ -115,7 +117,7 @@ function ResetPasscode(props: { name: string; agent: boolean; onClose: () => voi
       <div class="stack">
         <Show when={made()} fallback={
           <>
-            <p>The old passcode stops working and {props.name} is signed out everywhere. Inbox, tickets and history stay as they are.</p>
+            <p>The old passcode stops working and {props.name} is signed out everywhere. {props.agent ? "Inbox, tickets and history stay" : "What they wrote stays"} as {props.agent ? "they are" : "it is"}.</p>
             <button class="primary" disabled={busy()} onClick={reset}>Reset passcode</button>
           </>
         }>
@@ -129,43 +131,6 @@ function ResetPasscode(props: { name: string; agent: boolean; onClose: () => voi
         </Show>
       </div>
     </Dialog>
-  );
-}
-
-/** Everything said and done in Lalia, newest first. */
-function Doings(props: { name: string }) {
-  const [pages, setPages] = createSignal(1);
-  const items = live(() => ({ username: props.name, pages: pages() }), ({ username, pages }) => some<Activity>(pages, "user.activity", { username }), (c) => ["message", "ticket", "redacted", "channels", "board"].includes(c.type));
-  return (
-    <div class="scroll">
-      <Show when={!items.error() || items.value()} fallback={<Failure error={items.error()!} what="list" retry={items.refresh} />}>
-        <Show when={items.value()}>
-          {(page) => (
-            <ol class="doings">
-              <For each={page().data} fallback={<Empty title="Nothing yet">{props.name} has not said or done anything in Lalia.</Empty>}>
-                {(a) => {
-                  const said = () => a.type === "message" || a.type === "commented";
-                  const href = () => (a.type === "message" ? `/c/${a.channel}?m=${a.message_id}` : `/t/${a.ticket_id}`);
-                  return (
-                    <li>
-                      <p class="byline">
-                        <Show when={a.type === "message"} fallback={<><A href={href()}><span class="number">#{a.ticket_id}</span> {a.ticket_title}</A> <span>{describe(a)}</span></>}><A href={href()}>#{a.channel}</A></Show>{" "}
-                        <Time at={a.at} />
-                      </p>
-                      <Show when={said()}>
-                        <Show when={a.body} fallback={<p class="gone">This text was removed.</p>}><Markdown text={a.body! + (a.truncated ? "…" : "")} /></Show>
-                        <Show when={a.truncated}><A class="read-on" href={href()}>Read it all</A></Show>
-                      </Show>
-                    </li>
-                  );
-                }}
-              </For>
-              <Show when={page().next_cursor}><li><button class="link more" onClick={() => setPages((p) => p + 1)}>Show more</button></li></Show>
-            </ol>
-          )}
-        </Show>
-      </Show>
-    </div>
   );
 }
 
