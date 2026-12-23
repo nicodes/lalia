@@ -27,7 +27,7 @@ export interface TicketEvent { id: number; type: string; actor: string; data: Re
 export interface Activity { id: string; actor: string; at: string; type: string; body: string | null; truncated: boolean; channel: string | null; message_id: number | null; ticket_id: number | null; ticket_title: string | null; comment_id: number | null; data: Record<string, unknown> }
 export interface SessionLink { id: string; program: string; session: string; subagent: string | null; linked_at: string }
 /** One piece of an agent's session, whatever program runs it. */
-export interface Entry { id: string; at: string | null; kind: "prompt" | "text" | "thinking" | "call" | "result"; text: string; truncated: boolean; size: number; next_offset: number | null; tool: string | null; tool_id: string | null; error: boolean }
+export interface Entry { id: string; at: string | null; kind: "prompt" | "command" | "notice" | "text" | "thinking" | "call" | "result"; text: string; truncated: boolean; size: number; next_offset: number | null; tool: string | null; tool_id: string | null; error: boolean }
 export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string; archived: boolean }
 export interface Page<T> { data: T[]; next_cursor: string | null }
 

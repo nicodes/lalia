@@ -173,7 +173,9 @@ pub(crate) struct Entry {
     /// Also a cursor just before the entry.
     pub id: String,
     pub at: Option<DateTime<Utc>>,
-    /// `prompt`, `text`, `thinking`, `call` or `result`.
+    /// `prompt`, `text`, `thinking`, `call` or `result`. A `command` controls the program and
+    /// asks nothing of the agent. A `notice` comes from the program: its first line says what
+    /// happened, and the rest is detail. A `result` can belong to a command, as to a call.
     pub kind: &'static str,
     pub text: String,
     pub tool: Option<String>,

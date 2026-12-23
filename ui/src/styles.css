@@ -453,6 +453,12 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .entry.prompt .log { font: inherit; }
 .entry.thinking { color: var(--soft); font-size: 0.9rem; }
 .entry.thinking summary { width: fit-content; cursor: pointer; }
+.entry.command, .entry.event { color: var(--soft); font-size: 0.85rem; }
+.entry.command p { display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; }
+.entry.command code { font: 400 0.82rem/1.5 var(--code); overflow-wrap: anywhere; }
+.entry.command button { padding: 0; border: 0; background: none; font-weight: 400; text-align: left; white-space: normal; }
+.entry.command button:hover code { text-decoration: underline; }
+.entry.event summary { width: fit-content; cursor: pointer; }
 .call-line { display: flex; align-items: baseline; gap: 0.6rem; width: 100%; padding: 0.1rem 0; border: 0; border-radius: 4px; background: none; font-weight: 400; text-align: left; }
 .call-line b { font-size: 0.9rem; }
 .call-line code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 400 0.82rem/1.5 var(--code); }
