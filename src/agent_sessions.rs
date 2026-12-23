@@ -74,11 +74,14 @@ impl Sessions {
             let args = registry::validate(command, input)?.args;
             let home = self.home.as_ref().ok_or_else(|| Error::new("CONFLICT", "The daemon has no transcript home."))?;
             let issued = Utc::now();
+            let mut opencode = None;
             if let Some(session) = args.opt("opencode_session") {
                 if !opencode_id(session) {
                     return Err(invalid("Give a local OpenCode session ID.").with("argument", "opencode_session"));
                 }
-                if opencode::Server::local(home).and_then(|server| server.session(session)).is_some() {
+                let found = opencode::Server::local(home).and_then(|server| server.session(session)).is_some();
+                opencode = Some(found);
+                if found {
                     store.db().execute(
                         "INSERT INTO opencode_links (user_id, link_id, session, linked_at)
                          SELECT ?1, ?2, ?3, ?4 WHERE EXISTS
@@ -92,14 +95,23 @@ impl Sessions {
             self.pending.lock().expect("session links mutex").insert(actor.id, Pending {
                 code: code.clone(), issued, session: actor.session,
             });
-            return Ok(json!({ "link_code": code }));
+            let mut result = json!({ "link_code": code });
+            if let Some(found) = opencode {
+                result["opencode"] = if found { "state_only" } else { "not_found" }.into();
+                result["note"] = if found {
+                    "Lalia shows the state of this OpenCode session, but cannot read its log. Only if Claude Code started the session can the log become available."
+                } else {
+                    "The local OpenCode service did not confirm this session, so Lalia did not link its state or its log. Only if Claude Code started the session can the link still succeed."
+                }.into();
+            }
+            return Ok(result);
         }
         if (op == "session.unlink" && !(actor.human && actor.admin)) || (actor.human && !actor.admin) {
             return Err(Error::new("FORBIDDEN", "Agents and human administrators can read transcripts. Only a human administrator can unlink them."));
         }
         let args = registry::validate(command, input)?.args;
         if op == "session.around" {
-            return self.around(store, &actor.name, &args);
+            return self.around(store, &args);
         }
         let username = args.str("username").trim_start_matches('@');
         let user: i64 = store.db().query_row("SELECT id FROM users WHERE name = ?1 AND kind = 'agent'", [username], |r| r.get(0))
@@ -113,7 +125,7 @@ impl Sessions {
             ).optional()?;
             if let Some((id, session, at)) = native && claude.as_ref().is_none_or(|link| link.linked_at < at) {
                 return Ok(json!({ "link": { "id": id, "harness": "opencode", "session": transcripts::safe_label(&session),
-                    "subagent": null, "linked_at": at }, "state": "ok" }));
+                    "subagent": null, "linked_at": at }, "state": "state_only" }));
             }
             let present = claude.as_ref().is_some_and(|link| self.home.as_ref().is_some_and(|home| link.location.open(home).is_ok()));
             return Ok(json!({ "link": claude.as_ref().map(Link::json), "state": if present { "ok" } else { "missing" } }));
@@ -136,9 +148,15 @@ impl Sessions {
             pending.remove(&user);
             return Ok(json!({ "unlinked": true }));
         }
-        let link = link.ok_or_else(changed)?;
+        let Some(link) = link else {
+            return Err(if native(store, user, Some(args.str("link_id")))? {
+                Error::new("CONFLICT", "Lalia can show the state of this OpenCode session, but cannot read its log.")
+            } else {
+                changed()
+            });
+        };
         let mut file = self.home.as_ref().and_then(|home| link.location.open(home).ok()).ok_or_else(|| not_found("Transcript"))?;
-        let outline = Outline { args: &args, viewer: &actor.name, username, link_id: &link.id };
+        let outline = Outline { args: &args, username, link_id: &link.id };
         let answer = match op {
             "session.read" => transcripts::read(&mut file, &outline),
             "session.entry" => transcripts::entry(&mut file, &outline),
@@ -150,7 +168,7 @@ impl Sessions {
         Ok(answer)
     }
 
-    fn around(&self, store: &Store, viewer: &str, args: &Args) -> Res<Value> {
+    fn around(&self, store: &Store, args: &Args) -> Res<Value> {
         let moment = activity::moment(store, args)?;
         let reply = |state: &str, reason: Option<&str>, link: Option<&Link>, page: Option<Value>, candidates: Vec<Value>, next: Option<&str>| {
             json!({ "username": moment.username, "at": stamp(moment.at), "state": state, "reason": reason,
@@ -164,6 +182,9 @@ impl Sessions {
         let explicit = args.opt("link_id");
         let links = list(store, moment.user, explicit)?;
         if explicit.is_some() && links.is_empty() {
+            if native(store, moment.user, explicit)? {
+                return missing("Lalia can show the state of this OpenCode session, but cannot read its log.");
+            }
             return Err(changed());
         }
         let mut unavailable = HashSet::new();
@@ -190,14 +211,16 @@ impl Sessions {
         let unavailable = !unavailable.is_empty();
         if covering.is_empty() {
             return missing(if unavailable { "A linked transcript file is gone or unavailable." }
-                else { "No linked session covers this time." });
+                else if explicit.is_none() && native(store, moment.user, None)? {
+                    "No readable log covers this time. This agent has a linked OpenCode session, and Lalia can show only the state of that session."
+                } else { "No linked session covers this time." });
         }
         let mut confirmed = covering.iter().filter(|(_, anchor)| anchor.confirmed);
         let unique_match = confirmed.next().filter(|_| confirmed.next().is_none());
         let selected = unique_match.or_else(|| (covering.len() == 1 && !unavailable).then(|| &covering[0]));
         if let Some((link, anchor)) = selected {
             let mut file = link.location.open(home).map_err(|_| not_found("Transcript"))?;
-            let outline = Outline { args, viewer, username: &moment.username, link_id: &link.id };
+            let outline = Outline { args, username: &moment.username, link_id: &link.id };
             let page = transcripts::around(&mut file, *anchor, &outline)?;
             if load(store, moment.user, Some(&link.id))?.is_none() {
                 return Err(changed());
@@ -282,6 +305,12 @@ fn changed() -> Error {
     Error::new("CONFLICT", "The linked session changed. Reload the session link.")
 }
 
+/// Whether the account has an OpenCode link. Such a link gives state but no log.
+fn native(store: &Store, user: i64, id: Option<&str>) -> Res<bool> {
+    Ok(store.db().query_row("SELECT EXISTS (SELECT 1 FROM opencode_links WHERE user_id = ?1 AND (?2 IS NULL OR link_id = ?2))",
+        params![user, id], |r| r.get(0))?)
+}
+
 fn load(store: &Store, user: i64, id: Option<&str>) -> Res<Option<Link>> {
     Ok(store.db().query_row(
         "SELECT link_id, linked_at, project, session, subagent, device, inode
@@ -343,6 +372,35 @@ mod tests {
         fs::remove_file(parent).unwrap();
         sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
         assert!(load(&store, user, None).unwrap().is_none(), "an ambiguous code cannot later be replayed");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_opencode_link_offers_state_but_no_log() {
+        let home = std::env::temp_dir().join(format!("lalia-native-{}", secret()));
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&home.join("store.db")).unwrap();
+        let agent = store.register_role("atlas").unwrap();
+        let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default(), looking: Mutex::default() };
+        let call = |op, args| sessions.call(&store, Some(&agent.token), op, args);
+        store.db().execute("INSERT INTO opencode_links (user_id, link_id, session, linked_at) VALUES (?1, 'native', 'ses_demo', ?2)",
+            params![agent.user["id"].as_i64(), stamp(Utc::now())]).unwrap();
+        let view = call("session.view", json!({ "username": "atlas-1" })).unwrap();
+        assert_eq!((&view["state"], &view["link"]["harness"]), (&json!("state_only"), &json!("opencode")));
+        let read = call("session.read", json!({ "username": "atlas-1", "link_id": "native" })).err().unwrap();
+        assert_eq!(read.code, "CONFLICT");
+        assert!(read.message.contains("cannot read its log"));
+        for link in [None, Some("native")] {
+            let mut args = json!({ "username": "atlas-1", "at": stamp(Utc::now()) });
+            if let Some(link) = link {
+                args["link_id"] = link.into();
+            }
+            let around = call("session.around", args).unwrap();
+            assert_eq!(around["state"], "missing");
+            assert!(around["reason"].as_str().unwrap().contains("OpenCode session"));
+        }
+        assert!(call("session.read", json!({ "username": "atlas-1", "link_id": "other" })).err().unwrap().message.contains("changed"));
         drop(store);
         fs::remove_dir_all(home).unwrap();
     }

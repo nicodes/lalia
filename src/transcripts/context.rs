@@ -92,8 +92,11 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
     if Path::new(words.next()?).file_name()?.to_str()? != "lalia" {
         return None;
     }
-    if words.next_if_eq(&"--as").is_some() && words.next()?.trim_matches(['\'', '"']) != username {
-        return None;
+    if words.next_if_eq(&"--as").is_some() {
+        let identity = words.next()?.trim_matches(['\'', '"']);
+        if identity.split(':').next()? != username {
+            return None;
+        }
     }
     let group = words.next()?;
     let verb = words.next()?;

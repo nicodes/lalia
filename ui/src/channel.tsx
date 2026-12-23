@@ -2,6 +2,7 @@ import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { ApiError, call, type Channel, type Message, type Page } from "./api";
 import { toMessage } from "./links";
+import { Files } from "./files";
 import { live, onChange } from "./live";
 import { ArchivedNote, attempt, Avatar, CopyLink, Dot, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, stateOf, STATES, Time, useSession } from "./shared";
 
@@ -200,6 +201,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
           </Show>
           <Show when={!m().deleted_at || m().redacted_at} fallback={<p class="gone">This message was deleted.</p>}>
             <Markdown text={m().body || (m().redacted_at ? "[redacted by an administrator]" : "")} />
+            <Files files={m().files} />
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
           </Show>
         </div>

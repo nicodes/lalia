@@ -26,6 +26,24 @@ pub(crate) fn safe_label(text: &str) -> String {
     secrets::scrub(text, false)
 }
 
+pub(crate) fn hide_agent_passcodes(text: &str) -> String {
+    secrets::hide_agent_passcodes(text)
+}
+
+pub(crate) fn contains_agent_passcode(value: &Value) -> bool {
+    match value {
+        Value::String(text) => secrets::contains_agent_passcode(text.as_bytes()),
+        Value::Array(values) => values.iter().any(contains_agent_passcode),
+        Value::Object(values) => values.iter().any(|(key, value)| secrets::contains_agent_passcode(key.as_bytes()) || contains_agent_passcode(value)),
+        _ => false,
+    }
+}
+
+/// Checks the raw bytes, so a log or a dump needs no particular encoding or file type.
+pub(crate) fn file_contains_agent_passcode(name: &str, bytes: &[u8]) -> bool {
+    secrets::contains_agent_passcode(name.as_bytes()) || secrets::contains_agent_passcode(bytes)
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Location {
     pub project: String,
@@ -271,7 +289,7 @@ pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(St
             let content = text(&block["content"]);
             for output in content.lines() {
                 let Ok(Value::Object(value)) = serde_json::from_str::<Value>(output.trim()) else { continue };
-                if value.len() == 1 && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35) {
+                if value.keys().all(|key| matches!(key.as_str(), "link_code" | "opencode" | "note")) && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35) {
                     found.push((code.into(), at));
                 }
             }
@@ -383,7 +401,6 @@ fn read_failed(_: io::Error) -> Error {
 
 pub(crate) struct Outline<'a> {
     pub args: &'a Args,
-    pub viewer: &'a str,
     pub username: &'a str,
     pub link_id: &'a str,
 }
@@ -414,8 +431,8 @@ impl Outline<'_> {
     }
 
     fn command(&self, at: Position, offset: Option<usize>) -> String {
-        let mut command = format!("lalia --as {} session entry {} --link-id {} --id {}",
-            self.viewer, self.username, self.link_id, at.encode());
+        let mut command = format!("lalia session entry {} --link-id {} --id {}",
+            self.username, self.link_id, at.encode());
         if let Some(offset) = offset {
             command.push_str(&format!(" --offset {offset}"));
         }
@@ -569,7 +586,7 @@ mod tests {
         ] } });
         fs::write(&path, format!("{line}\n")).unwrap();
         let mut file = File::open(&path).unwrap();
-        let outline = |args| Outline { args, viewer: "reader-1", username: "atlas-1", link_id: "test-link" };
+        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link" };
         let defaults = Args::default();
         let answer = read(&mut file, &outline(&defaults)).unwrap();
         assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);
