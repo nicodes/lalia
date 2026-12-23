@@ -91,6 +91,9 @@ const TABLES: &[&str] = &["users", "channels", "messages", "boards", "columns", 
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
+const DROP_AGENT_FIELDS: &str = "DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
+    DROP INDEX transcript_links_session; ALTER TABLE transcript_links DROP COLUMN started_by;
+    ALTER TABLE users DROP COLUMN model; ALTER TABLE sessions DROP COLUMN last_command_at;";
 const PERMANENT_TEXT: &str = include_str!("../src/store/migrations/0010_permanent_text.sql");
 
 fn legacy_message(world: &World, changes: &str) {
@@ -172,6 +175,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
+    w.sql(DROP_AGENT_FIELDS);
     w.sql("PRAGMA user_version = 9; DROP TRIGGER message_text_immutable");
     assert!(w.store.db().execute("DELETE FROM notifications", []).is_err(), "even raw SQL cannot delete an inbox entry");
 
@@ -379,6 +383,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
     legacy.ok("board.archive", json!({ "board": "Paused" }));
     let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
+    w.sql(DROP_AGENT_FIELDS);
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 7;");
     let w = w.reopen();
     let (legacy, atlas) = (User(&w, legacy_token), User(&w, atlas_token));
@@ -676,6 +681,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
+        db.execute_batch(DROP_AGENT_FIELDS).unwrap();
         db.execute_batch(DROP_LATER_TABLES).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
@@ -688,7 +694,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -794,7 +800,7 @@ fn a_restart_remembers_who_was_just_here() {
     let w = World::new("recall");
     let (atlas, hermes, iris) = (w.agent("atlas").1, w.agent("hermes").1, w.agent("iris").1);
     w.store.logout(&w.store.authenticate(Some(&iris)).unwrap()).unwrap();
-    w.sql(&format!("UPDATE sessions SET last_used_at = '2026-01-01T00:00:00.000Z' WHERE token_hash = '{}'", lalia::store::hash(&hermes)));
+    w.sql(&format!("UPDATE sessions SET last_command_at = '2026-01-01T00:00:00.000Z' WHERE token_hash = '{}'", lalia::store::hash(&hermes)));
     let w = w.reopen();
     let people = User(&w, atlas).ok("user.list", json!({}));
     let online: Vec<_> = people["data"].as_array().unwrap().iter().map(|u| u["online"] == true).collect();
@@ -1208,6 +1214,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
+    w.sql(DROP_AGENT_FIELDS);
     w.sql(DROP_LATER_TABLES);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
         UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';

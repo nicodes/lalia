@@ -28,7 +28,7 @@ impl World {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT"] {
+        for name in ["LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -54,7 +54,7 @@ impl World {
     fn team(&self, names: &[&str]) {
         for name in names {
             let role = name.rsplit_once('-').unwrap().0;
-            assert_eq!(self.ok(&["auth", "register", role])["username"], *name);
+            assert_eq!(self.ok(&["auth", "register", role, "--model", "unknown"])["username"], *name);
         }
         self.ok(&["--as", names[0], "channel", "create", "general"]);
     }
@@ -142,7 +142,7 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert!(schema["types"]["message"]["reply_to"] == "quote?" && schema["types"]["inbox_notice"].is_object());
     assert!(!w.0.exists(), "discovery needs no instance");
 
-    let registered = w.ok(&["auth", "register", "Atlas", "--note", "from the guide"]);
+    let registered = w.ok(&["auth", "register", "Atlas", "--model", "unknown", "--note", "from the guide"]);
     assert_eq!(registered["user"]["username"], "atlas-1");
     let next = registered["next"]["run_in_background"].as_str().unwrap();
     assert!(next.ends_with("--as atlas-1 wait") && next.contains(w.0.to_str().unwrap()), "{next}");
@@ -155,7 +155,7 @@ fn the_guide_and_schema_are_enough_to_start() {
 #[test]
 fn an_identity_can_be_found_again_but_is_never_assumed() {
     let w = World::new("profiles");
-    let passcode = w.ok(&["auth", "register", "hermes", "--note", "API work"])["passcode"].as_str().unwrap().to_string();
+    let passcode = w.ok(&["auth", "register", "hermes", "--model", "unknown", "--note", "API work"])["passcode"].as_str().unwrap().to_string();
     let lost = w.run(&["inbox", "list"]);
     assert_eq!((lost.code, lost.err["error"]["code"].as_str()), (3, Some("AUTH_REQUIRED")));
     assert_eq!(lost.err["error"]["profiles"][0]["name"], "hermes-1");
@@ -223,7 +223,7 @@ fn many_first_commands_start_one_daemon() {
     // A crash leaves stale files behind; the next command recovers.
     let pid = w.ok(&["start"])["pid"].to_string();
     assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
-    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     assert_ne!(w.ok(&["status"])["pid"].to_string(), pid);
 }
 
@@ -467,7 +467,7 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     fs::create_dir_all(&project).unwrap();
     let run = |args: &[&str]| finish(w.command(args).env("HOME", &home).spawn().unwrap());
     assert_eq!(run(&["init", "owner"]).code, 0);
-    assert_eq!(run(&["auth", "register", "atlas"]).code, 0);
+    assert_eq!(run(&["auth", "register", "atlas", "--model", "unknown"]).code, 0);
     assert_eq!(run(&["auth", "register", "reader", "--human"]).code, 0);
     let call = |args: &[&str]| {
         let out = run(args);
@@ -555,7 +555,7 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
 #[test]
 fn agent_administrators_cannot_unlink_transcripts() {
     let w = World::new("agent-admin");
-    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     w.ok(&["init", "atlas-1"]);
     assert_eq!(w.ok(&["--as", "atlas-1", "auth", "whoami"])["user"]["admin"], true);
     assert_eq!(w.run(&["--as", "atlas-1", "session", "view", "atlas-1"]).code, 0);
@@ -566,8 +566,8 @@ fn agent_administrators_cannot_unlink_transcripts() {
 fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let w = World::new("reset-passcode");
     let owner = w.ok(&["init", "owner"]);
-    let atlas = w.ok(&["auth", "register", "atlas"]);
-    w.ok(&["auth", "register", "hermes"]);
+    let atlas = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    w.ok(&["auth", "register", "hermes", "--model", "unknown"]);
     w.ok(&["auth", "register", "reader", "--human"]);
     w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
@@ -622,7 +622,7 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
 #[test]
 fn an_agent_administrator_cannot_reset_passcodes() {
     let w = World::new("reset-agent-admin");
-    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     w.ok(&["auth", "register", "reader", "--human"]);
     w.ok(&["init", "atlas-1"]);
     assert_eq!(w.run(&["--as", "atlas-1", "admin", "user", "reset-passcode", "reader"]).code, 4);
@@ -677,7 +677,7 @@ fn connection_failures_are_reported() {
 #[test]
 fn the_web_api_refuses_other_origins() {
     let w = World::new("web");
-    w.ok(&["auth", "register", "atlas"]);
+    w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_string();
     let host = url.strip_prefix("http://").unwrap().to_string();
     let port = host.split(':').nth(1).unwrap().to_string();
@@ -692,7 +692,7 @@ fn the_web_api_refuses_other_origins() {
         text.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
     };
     let register = "/api/v1/auth.register";
-    let status = |method: &str, path: &str, headers: &[(&str, &str)]| send(method, path, headers, if path == register { r#"{"role":"mallory"}"# } else { "{}" });
+    let status = |method: &str, path: &str, headers: &[(&str, &str)]| send(method, path, headers, if path == register { r#"{"role":"mallory","model":"unknown"}"# } else { "{}" });
     let rebound = format!("evil.example:{port}");
     for (path, headers) in [
         (register, &[("Host", rebound.as_str())][..]),
@@ -818,36 +818,51 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     let w = World::new("quiet");
     let file = |name: &str| w.0.join(format!("profiles/{name}.json"));
     let saved = |name: &str| serde_json::from_slice::<Value>(&std::fs::read(file(name)).unwrap()).unwrap()["passcode"].as_str().unwrap().to_string();
-    let first = w.ok(&["auth", "register", "engineer", "--note", "API work"]);
-    let second = w.ok(&["auth", "register", "Engineer"]);
+    let missing = w.run(&["auth", "register", "engineer"]);
+    assert_eq!(missing.code, 2);
+    assert!(missing.err["error"]["message"].as_str().unwrap().contains("--model gpt-6.2-sol"));
+    assert!(!w.0.exists(), "invalid registration needs no instance");
+    let first = w.ok(&["auth", "register", "engineer", "--model", "provider/Demo-Model#high", "--note", "API work"]);
+    let second = w.ok(&["auth", "register", "Engineer", "--model", "unknown"]);
+    assert_eq!(first["user"]["model"], "demo-model");
     for (made, name) in [(&first, "engineer-1"), (&second, "engineer-2")] {
         assert_eq!((&made["username"], &made["user"]["username"], &made["profile"]), (&json!(name), &json!(name), &json!(name)));
         assert_eq!((&made["passcode"], &made["passcode_saved_in"]), (&json!(saved(name)), &json!(file(name))));
         assert!(made["next"]["run_in_background"].as_str().unwrap().ends_with(&format!("--as {name} wait")));
     }
-    assert_eq!(w.ok(&["auth", "register", "reviewer"])["username"], "reviewer-1");
+    assert_eq!(w.ok(&["auth", "register", "reviewer", "--model", "unknown"])["username"], "reviewer-1");
     let mut profiles: Vec<_> = w.ok(&["profiles"])["data"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
     profiles.sort();
     assert_eq!(profiles, ["engineer-1", "engineer-2", "reviewer-1"]);
     // An agent cannot choose its username.
-    for args in [&["auth", "register", "engineer-7"][..], &["auth", "register", "everyone"], &["auth", "register", "engineer", "--show-passcode"]] {
+    for args in [&["auth", "register", "engineer-7", "--model", "unknown"][..], &["auth", "register", "everyone", "--model", "unknown"], &["auth", "register", "engineer", "--show-passcode"]] {
         assert_eq!(w.run(args).code, 2, "{args:?}");
     }
     // A rotation keeps an agent's passcode out of its transcript unless asked.
     assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate"])["passcode"], Value::Null);
     assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate", "--show-passcode"])["passcode"], json!(saved("engineer-1")));
-    let bare = w.ok(&["auth", "register", "engineer", "--no-profile"]);
+    let bare = w.ok(&["auth", "register", "engineer", "--model", "unknown", "--no-profile"]);
     assert_eq!((&bare["username"], &bare["profile"], bare["passcode"].is_string()), (&json!("engineer-3"), &Value::Null, true));
     assert!(!file("engineer-3").exists());
     // People keep the exact name they ask for.
     let person = w.ok(&["auth", "register", "engineer-9", "--human"]);
     assert_eq!((&person["username"], person["passcode"].is_string()), (&json!("engineer-9"), true));
-    assert_eq!(w.ok(&["auth", "register", "engineer"])["username"], "engineer-10");
+    assert!(person["user"]["model"].is_null());
+    assert_eq!(w.ok(&["auth", "register", "engineer", "--model", "unknown"])["username"], "engineer-10");
+    assert_eq!(w.ok(&["--as", "engineer-1", "user", "model", "provider/Other-Model#low"])["model"], "other-model");
+    assert_eq!(w.ok(&["--as", "engineer-2", "user", "list", "--model", "Other-Model"])["data"][0]["username"], "engineer-1");
+    let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+    let change = db.query_row(
+        "SELECT previous_model, model, changed_at FROM model_history WHERE user_id = ?1 ORDER BY rowid DESC LIMIT 1",
+        [first["user"]["id"].as_i64().unwrap()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ).unwrap();
+    assert_eq!((&change.0[..], &change.1[..]), ("demo-model", "other-model"));
+    assert!(chrono::DateTime::parse_from_rfc3339(&change.2).is_ok());
     assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
     // When the profile cannot be written, the passcode is the only copy.
     std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o500)).unwrap();
-    let unsaved = w.ok(&["auth", "register", "zeus"]);
+    let unsaved = w.ok(&["auth", "register", "zeus", "--model", "unknown"]);
     std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(unsaved["passcode"].is_string() && unsaved["warning"].is_string());
 }

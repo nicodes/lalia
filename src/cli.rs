@@ -152,6 +152,12 @@ fn run(root: &ArgMatches) -> Res<()> {
     let client = call.client()?;
     let identity = Identity::resolve(&client.home, call.profile)?;
     let mut input = call.absolute(input)?;
+    if command.path == "session link" && input.get("opencode_session").is_none()
+        && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
+        && crate::agent_sessions::opencode_id(&session)
+    {
+        input["opencode_session"] = session.into();
+    }
     let full = input["full"] == true;
     if command.write_preview().is_some() {
         // The daemon already returns the full record. Presentation must not change
@@ -451,9 +457,16 @@ impl Call<'_> {
     }
 
     fn register(&self, args: &Args) -> Res<Value> {
-        let client = self.client()?;
         let human = args.flag("human");
-        let input = if human { json!({ "username": args.str("role"), "human": true }) } else { json!({ "role": args.str("role") }) };
+        let input = if human {
+            if args.opt("model").is_some() {
+                return Err(invalid("People do not have a model. Remove `--model`.").with("argument", "model"));
+            }
+            json!({ "username": args.str("role"), "human": true })
+        } else {
+            json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))? })
+        };
+        let client = self.client()?;
         let created = client.call("auth.register", None, &input)?;
         Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile")))
     }
@@ -704,7 +717,7 @@ impl Identity {
             (Some(name), None, None) => {
                 let name = name.trim_start_matches('@').to_ascii_lowercase();
                 let unusable = |why: String| Error::new("AUTH_REQUIRED", why).with("profiles", home.profiles());
-                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <role>`.")))?;
+                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <role> --model <model>`.")))?;
                 let token = saved["token"].as_str().ok_or_else(|| unusable(format!("@{name} is signed out. Run `lalia auth login {name}`.")))?.to_string();
                 Ok(Self { token, source: Source::Profile(name) })
             }
@@ -715,7 +728,7 @@ impl Identity {
             (None, None, Some(token)) => Ok(Self { token, source: Source::Token }),
             (None, None, None) => Err(Error::new(
                 "AUTH_REQUIRED",
-                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <role>`.",
+                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <role> --model <model>`.",
             )
             .with("profiles", home.profiles())),
             _ => Err(invalid("Use only one of --as (or LALIA_AS), LALIA_SESSION_FILE and LALIA_SESSION.")),

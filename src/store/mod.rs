@@ -7,10 +7,11 @@ mod archives;
 mod boards;
 mod inbox;
 mod messages;
+pub(crate) mod presence;
 mod search;
 mod tags;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -26,10 +27,12 @@ use tokio::sync::broadcast;
 
 use crate::error::{Error, Res, internal, invalid, not_found};
 use crate::registry::{self, Args, Auth, Command, Effect};
+use presence::{Observation, Reading};
 
 pub use accounts::Registration;
+pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -98,6 +101,7 @@ struct Live {
     user: i64,
     /// Held long polls and event streams.
     connections: usize,
+    listeners: usize,
     web: bool,
     command: Option<Instant>,
 }
@@ -105,8 +109,8 @@ struct Live {
 #[derive(Default)]
 struct Presence {
     sessions: HashMap<i64, Live>,
-    /// Who was online when everyone was last told.
-    announced: HashSet<i64>,
+    harness: HashMap<i64, Observation>,
+    announced: HashMap<i64, Reading>,
 }
 
 pub struct Store {
@@ -142,6 +146,7 @@ fn handler(op: &str) -> Option<Handler> {
         "user.list" | "user.search" => accounts::list,
         "user.online" => accounts::online,
         "user.view" => accounts::view,
+        "user.model" => accounts::model,
         "user.activity" => activity::list,
         "admin.user.suspend" => accounts::suspend,
         "admin.user.unsuspend" => accounts::unsuspend,
@@ -245,6 +250,9 @@ impl Store {
         if version < 10 {
             tx.execute_batch(include_str!("migrations/0010_permanent_text.sql"))?;
         }
+        if version < 11 {
+            tx.execute_batch(include_str!("migrations/0011_agent_states.sql"))?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
@@ -259,7 +267,7 @@ impl Store {
     fn recall_online(&self) -> Res<()> {
         let now = Utc::now();
         let db = self.db();
-        let mut recent = db.prepare("SELECT s.id, s.user_id, s.last_used_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.revoked_at IS NULL AND u.suspended_at IS NULL AND s.last_used_at > ?1")?;
+        let mut recent = db.prepare("SELECT s.id, s.user_id, s.last_command_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.revoked_at IS NULL AND u.suspended_at IS NULL AND s.last_command_at > ?1")?;
         let mut rows = recent.query([stamp(now - TimeDelta::minutes(2))])?;
         let mut live = self.live();
         while let Some(r) = rows.next()? {
@@ -316,7 +324,7 @@ impl Store {
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
         if !polling {
-            self.touch(me.id, me.session);
+            self.note_command(&tx, &me, time)?;
         }
         let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false };
 
@@ -335,7 +343,7 @@ impl Store {
         self.add_online(&tx, &mut result)?;
         if polling && request.args.flag("once") && result["data"].as_array().is_some_and(|d| !d.is_empty()) {
             // `wait` ends here, and its user has something to do.
-            self.touch(ctx.me.id, ctx.me.session);
+            self.note_command(&tx, &ctx.me, time)?;
         }
         if cfg!(debug_assertions) && !replayed {
             registry::conforms(command.returns, &result).map_err(|e| internal(format!("{op} does not match its schema: {e}")))?;
@@ -359,11 +367,29 @@ impl Store {
     }
 
     pub fn authenticate(&self, token: Option<&str>) -> Res<Actor> {
+        self.authenticate_as(token, false)
+    }
+
+    pub(crate) fn authenticate_command(&self, token: Option<&str>) -> Res<Actor> {
+        self.authenticate_as(token, true)
+    }
+
+    fn authenticate_as(&self, token: Option<&str>, command: bool) -> Res<Actor> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        let me = authenticate(&tx, token, Utc::now())?;
+        let time = Utc::now();
+        let me = authenticate(&tx, token, time)?;
+        if command {
+            self.note_command(&tx, &me, time)?;
+        }
         tx.commit()?;
         Ok(me)
+    }
+
+    fn note_command(&self, tx: &Connection, me: &Actor, time: DateTime<Utc>) -> Res<()> {
+        tx.execute("UPDATE sessions SET last_command_at = ?1 WHERE id = ?2", params![stamp(time), me.session])?;
+        self.touch(me.id, me.session);
+        Ok(())
     }
 
     /// Note a command, which keeps its user online for a while.
@@ -387,13 +413,15 @@ impl Store {
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
+        entry.listeners += usize::from(!web);
         self.announce(&mut live);
     }
 
-    pub fn disconnect(&self, me: &Actor) {
+    pub fn disconnect(&self, me: &Actor, web: bool) {
         let mut live = self.live();
         if let Some(entry) = live.sessions.get_mut(&me.session) {
             entry.connections = entry.connections.saturating_sub(1);
+            entry.listeners = entry.listeners.saturating_sub(usize::from(!web));
         }
         self.announce(&mut live);
     }
@@ -403,31 +431,11 @@ impl Store {
         let _ = self.db().execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(Utc::now()), me.id]);
     }
 
-    /// Tell everyone if somebody came online or went offline. People also go offline by
-    /// doing nothing, so the daemon calls this regularly.
-    pub fn check_online(&self) {
-        self.announce(&mut self.live());
-    }
-
-    fn announce(&self, live: &mut Presence) {
-        let online = live.sessions.values().filter(|l| self.is_online(l)).map(|l| l.user).collect();
-        if live.announced != online {
-            live.announced = online;
-            self.emit(json!({ "type": "online" }));
-        }
-    }
-
-    fn is_online(&self, session: &Live) -> bool {
-        session.connections > 0 || (!session.web && session.command.is_some_and(|t| t.elapsed() < self.online_for))
-    }
-
-    /// Whether any session of `user` is online, and when they last did something if that is
-    /// known better than the database does.
-    fn online(&self, user: i64) -> (bool, Option<DateTime<Utc>>) {
+    fn last_live_activity(&self, user: i64) -> Option<DateTime<Utc>> {
         let live = self.live();
         let mine = || live.sessions.values().filter(|l| l.user == user);
         let idle = if mine().any(|l| l.connections > 0) { Some(Duration::ZERO) } else { mine().filter_map(|l| l.command).map(|t| t.elapsed()).min() };
-        (mine().any(|l| self.is_online(l)), idle.and_then(|d| TimeDelta::from_std(d).ok()).map(|d| Utc::now() - d))
+        idle.and_then(|d| TimeDelta::from_std(d).ok()).map(|d| Utc::now() - d)
     }
 
     pub fn is_listening(&self, user: i64) -> bool {
@@ -436,10 +444,6 @@ impl Store {
 
     fn session_listening(&self, session: i64) -> bool {
         self.live().sessions.get(&session).is_some_and(|l| l.connections > 0)
-    }
-
-    fn online_users(&self) -> Vec<i64> {
-        self.live().sessions.values().filter(|l| self.is_online(l)).map(|l| l.user).collect()
     }
 
     fn forget_sessions(&self, sessions: &[i64]) {
@@ -454,8 +458,11 @@ impl Store {
         let Some(names) = result["notified"].as_array() else { return Ok(()) };
         let mut online = Vec::new();
         for name in names {
-            let id = tx.query_row("SELECT id FROM users WHERE name = ?1", [name.as_str()], |r| r.get(0))?;
-            if self.online(id).0 {
+            let id = tx.query_row(
+                "SELECT id FROM users WHERE name = ?1 AND suspended_at IS NULL AND EXISTS
+                     (SELECT 1 FROM sessions WHERE user_id = users.id AND revoked_at IS NULL)",
+                [name.as_str()], |r| r.get(0)).optional()?;
+            if id.and_then(|id| self.reading(id)).is_some_and(|reading| reading.state.online()) {
                 online.push(name.clone());
             }
         }

@@ -7,7 +7,7 @@ pub(crate) use context::{Anchor, locate};
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -52,6 +52,22 @@ impl Location {
         }
         Ok(file)
     }
+
+    pub(crate) fn agent_meta(&self, home: &Path) -> Option<(Value, DateTime<Utc>)> {
+        let subagent = self.subagent.as_deref()?;
+        let file = open_under(home, &self.path().with_file_name(format!("{subagent}.meta.json"))).ok()?;
+        small_json(file)
+    }
+}
+
+pub(crate) fn small_json(file: File) -> Option<(Value, DateTime<Utc>)> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    Some((serde_json::from_slice(&bytes).ok()?, metadata.modified().ok()?.into()))
 }
 
 fn open_under(home: &Path, relative: &Path) -> io::Result<File> {
@@ -70,7 +86,7 @@ fn open_under(home: &Path, relative: &Path) -> io::Result<File> {
     Err(io::Error::from(io::ErrorKind::InvalidInput))
 }
 
-fn known_id(text: &str) -> bool {
+pub(crate) fn known_id(text: &str) -> bool {
     !text.is_empty() && text.len() <= 100 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -175,8 +191,57 @@ fn text(value: &Value) -> String {
     }
 }
 
-fn timestamp(line: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn timestamp(line: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(line["timestamp"].as_str()?).ok().map(|at| at.to_utc())
+}
+
+/// Read new complete records up to the current file size. Keep the offset of a
+/// partial last record so that it can be retried on the next pass.
+pub(crate) fn read_appended(file: &mut File, offset: &mut u64, mut visit: impl FnMut(Value)) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(len.saturating_sub(*offset)));
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let read = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut bytes)? as u64;
+        if read == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            *offset += read;
+            if read <= MAX_LINE && let Ok(record) = serde_json::from_slice(&bytes) {
+                visit(record);
+            }
+        } else if read > MAX_LINE {
+            // Oversized records are not state evidence. Keep the position at
+            // the record until its newline has been written.
+            let skipped = reader.skip_until(b'\n')? as u64;
+            let next = *offset + read + skipped;
+            let mut end = [0];
+            if next < len || reader.get_ref().get_ref().read_at(&mut end, next - 1)? == 1 && end[0] == b'\n' {
+                *offset = next;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn first_timestamp(file: &mut File) -> Option<DateTime<Utc>> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut reader = BufReader::new(file.take(1024 * 1024));
+    let mut bytes = Vec::new();
+    while reader.read_until(b'\n', &mut bytes).ok()? != 0 {
+        if let Ok(record) = serde_json::from_slice(&bytes) && let Some(at) = timestamp(&record) {
+            return Some(at);
+        }
+        bytes.clear();
+    }
+    None
 }
 
 fn tool_results(line: &Value) -> impl Iterator<Item = (usize, &Value)> {

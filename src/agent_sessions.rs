@@ -1,5 +1,12 @@
 //! Link an account to a harness log without storing transcript text or broadcasting it.
 
+mod claude;
+mod opencode;
+mod monitor;
+
+pub(crate) use opencode::opencode_id;
+pub(crate) use monitor::Monitor;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -9,7 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::error::{Error, Res, not_found};
+use crate::error::{Error, Res, invalid, not_found};
 use crate::registry;
 use crate::registry::Args;
 use crate::store::activity;
@@ -58,19 +65,32 @@ impl Sessions {
     }
 
     pub fn call(&self, store: &Store, token: Option<&str>, op: &str, input: Value) -> Res<Value> {
-        let actor = store.authenticate(token)?;
+        let actor = store.authenticate_command(token)?;
         let command = registry::find(op).ok_or_else(|| not_found("Session operation"))?;
         if op == "session.link" {
             if actor.human {
                 return Err(Error::new("FORBIDDEN", "Only an agent can request a session link."));
             }
-            registry::validate(command, input)?;
-            if self.home.is_none() {
-                return Err(Error::new("CONFLICT", "The daemon has no transcript home."));
+            let args = registry::validate(command, input)?.args;
+            let home = self.home.as_ref().ok_or_else(|| Error::new("CONFLICT", "The daemon has no transcript home."))?;
+            let issued = Utc::now();
+            if let Some(session) = args.opt("opencode_session") {
+                if !opencode_id(session) {
+                    return Err(invalid("Give a local OpenCode session ID.").with("argument", "opencode_session"));
+                }
+                if opencode::Server::local(home).and_then(|server| server.session(session)).is_some() {
+                    store.db().execute(
+                        "INSERT INTO opencode_links (user_id, link_id, session, linked_at)
+                         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS
+                         (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+                          WHERE s.id = ?5 AND u.id = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL)",
+                        params![actor.id, secret(), session, stamp(issued), actor.session],
+                    )?;
+                }
             }
             let code = secret();
             self.pending.lock().expect("session links mutex").insert(actor.id, Pending {
-                code: code.clone(), issued: Utc::now(), session: actor.session,
+                code: code.clone(), issued, session: actor.session,
             });
             return Ok(json!({ "link_code": code }));
         }
@@ -85,25 +105,38 @@ impl Sessions {
         let user: i64 = store.db().query_row("SELECT id FROM users WHERE name = ?1 AND kind = 'agent'", [username], |r| r.get(0))
             .optional()?.ok_or_else(|| not_found("Agent"))?;
         if op == "session.view" {
-            let Some(link) = load(store, user, None)? else { return Ok(json!({ "link": null, "state": "missing" })) };
-            let present = self.home.as_ref().is_some_and(|home| link.location.open(home).is_ok());
-            return Ok(json!({
-                "link": link.json(),
-                "state": if present { "ok" } else { "missing" },
-            }));
+            let claude = load(store, user, None)?;
+            let native = store.db().query_row(
+                "SELECT link_id, session, linked_at FROM opencode_links WHERE user_id = ?1
+                 ORDER BY linked_at DESC, rowid DESC LIMIT 1", [user],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            ).optional()?;
+            if let Some((id, session, at)) = native && claude.as_ref().is_none_or(|link| link.linked_at < at) {
+                return Ok(json!({ "link": { "id": id, "harness": "opencode", "session": transcripts::safe_label(&session),
+                    "subagent": null, "linked_at": at }, "state": "ok" }));
+            }
+            let present = claude.as_ref().is_some_and(|link| self.home.as_ref().is_some_and(|home| link.location.open(home).is_ok()));
+            return Ok(json!({ "link": claude.as_ref().map(Link::json), "state": if present { "ok" } else { "missing" } }));
         }
-        let link = load(store, user, Some(args.str("link_id")))?.ok_or_else(changed)?;
+        let link = load(store, user, Some(args.str("link_id")))?;
         if op == "session.unlink" {
             let mut pending = self.pending.lock().expect("session links mutex");
             // Re-linking the same file records another link. Unlink all pointers
             // to that file for this account so an older pointer cannot expose it.
-            if store.db().execute("DELETE FROM transcript_links WHERE user_id = ?1 AND device = ?2 AND inode = ?3",
-                params![user, link.location.device, link.location.inode])? == 0 {
+            let deleted = if let Some(link) = link {
+                store.db().execute("DELETE FROM transcript_links WHERE user_id = ?1 AND device = ?2 AND inode = ?3",
+                    params![user, link.location.device, link.location.inode])?
+            } else {
+                store.db().execute("DELETE FROM opencode_links WHERE user_id = ?1 AND session =
+                    (SELECT session FROM opencode_links WHERE user_id = ?1 AND link_id = ?2)", params![user, args.str("link_id")])?
+            };
+            if deleted == 0 {
                 return Err(changed());
             }
             pending.remove(&user);
             return Ok(json!({ "unlinked": true }));
         }
+        let link = link.ok_or_else(changed)?;
         let mut file = self.home.as_ref().and_then(|home| link.location.open(home).ok()).ok_or_else(|| not_found("Transcript"))?;
         let outline = Outline { args: &args, viewer: &actor.name, username, link_id: &link.id };
         let answer = match op {
@@ -236,7 +269,7 @@ impl Sessions {
                        WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
                                       WHERE s.id = ?9 AND u.id = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL)",
                     params![user, secret(), location.project, location.session, location.subagent,
-                        location.device, location.inode, stamp(Utc::now()), request.session],
+                         location.device, location.inode, stamp(request.issued), request.session],
                 )?;
             }
             pending.remove(&user);

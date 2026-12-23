@@ -1,0 +1,143 @@
+//! The local OpenCode v2 service owns native session and shell state.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
+
+use super::claude::{lalia_listener, millis};
+use crate::files::open_at_read;
+use crate::store::presence::{Observation, State};
+use crate::transcripts::{known_id, small_json};
+
+pub(crate) fn opencode_id(id: &str) -> bool {
+    id.starts_with("ses_") && id.len() > 4 && known_id(id)
+}
+
+pub(super) struct Server {
+    url: String,
+    credentials: String,
+    client: ureq::Agent,
+    registered_at: DateTime<Utc>,
+    shells: HashMap<String, Option<HashMap<String, usize>>>,
+}
+
+impl Server {
+    pub fn local(home: &Path) -> Option<Self> {
+        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/state"));
+        let directory = open_at_read(&File::open(state).ok()?, "opencode".as_ref(), true).ok()?;
+        let descriptor = open_at_read(&directory, "service.json".as_ref(), false).ok()?;
+        let metadata = descriptor.metadata().ok()?;
+        // The service password stays local and is used only for a literal loopback URL.
+        if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 || metadata.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        let (service, registered_at) = small_json(descriptor)?;
+        let url = service["url"].as_str()?;
+        url.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+        let pid = service["pid"].as_u64()?;
+        let config = ureq::Agent::config_builder().proxy(None).max_redirects(0)
+            .timeout_global(Some(Duration::from_millis(750))).build();
+        let server = Self {
+            url: url.to_owned(),
+            credentials: format!("Basic {}", STANDARD.encode(format!("opencode:{}", service["password"].as_str()?))),
+            client: config.into(),
+            registered_at,
+            shells: HashMap::new(),
+        };
+        (server.get("/api/info")?["pid"].as_u64() == Some(pid)).then_some(server)
+    }
+
+    fn get(&self, path: &str) -> Option<Value> {
+        let mut response = self.client.get(format!("{}{path}", self.url))
+            .header("Authorization", &self.credentials).call().ok()?;
+        let bytes = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_vec().ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn session(&self, id: &str) -> Option<Value> {
+        if !opencode_id(id) {
+            return None;
+        }
+        let mut response = self.get(&format!("/api/session/{id}"))?;
+        (response["data"]["id"] == id).then(|| response["data"].take())
+    }
+
+    fn shell_counts(&mut self, directory: &str) -> Option<&HashMap<String, usize>> {
+        if !self.shells.contains_key(directory) {
+            let counts = self.get(&format!("/api/shell?location%5Bdirectory%5D={}", encode(directory))).and_then(|value| {
+                let mut counts = HashMap::new();
+                for run in value["data"].as_array()? {
+                    let metadata = &run["metadata"];
+                    if run["status"] == "running" && metadata["background"] == true
+                        && let Some(owner) = metadata["sessionID"].as_str()
+                        && !run["command"].as_str().is_some_and(lalia_listener)
+                    {
+                        *counts.entry(owner.to_owned()).or_default() += 1;
+                    }
+                }
+                Some(counts)
+            });
+            self.shells.insert(directory.to_owned(), counts);
+        }
+        self.shells.get(directory)?.as_ref()
+    }
+
+    fn running_children(&self, id: &str) -> Option<usize> {
+        let answer = self.get(&format!("/api/session?parentID={id}&archived=false&limit=100"))?;
+        Some(answer["data"].as_array()?.iter().filter(|child| busy(child)).count())
+    }
+
+    pub fn observe(&mut self, session: &Value, projected: (usize, usize), now: DateTime<Utc>) -> Observation {
+        let time = &session["time"];
+        if let Some(at) = millis(&time["archived"]) {
+            return Observation::new(State::Offline, at);
+        }
+        if busy(session) && let Some(at) = millis(&time["busy"]) {
+            // The database can retain a busy timestamp after the server crashes.
+            if at < self.registered_at - TimeDelta::seconds(5) {
+                return Observation::new(State::Offline, self.registered_at).guess();
+            }
+            return Observation::new(State::Working, at);
+        }
+        let at = millis(&time["idle"]).or_else(|| millis(&time["created"])).unwrap_or(now);
+        let id = session["id"].as_str().expect("verified OpenCode session");
+        let commands = session["location"]["directory"].as_str()
+            .and_then(|dir| self.shell_counts(dir)).map_or(projected.0, |counts| counts.get(id).copied().unwrap_or(0).max(projected.0));
+        let children = self.running_children(id).map_or(projected.1, |count| count.max(projected.1));
+        if commands != 0 || children != 0 {
+            return Observation::resting(at, commands, children);
+        }
+        if session["parentID"].is_string() && millis(&time["idle"]).is_some() {
+            return Observation::new(State::Offline, at);
+        }
+        let mut idle = Observation::new(State::Idle, at);
+        let updated = millis(&time["updated"]).unwrap_or(at);
+        idle.inactive_after = Some(updated.max(at) + TimeDelta::minutes(30));
+        idle
+    }
+}
+
+fn busy(session: &Value) -> bool {
+    millis(&session["time"]["busy"]) > millis(&session["time"]["idle"])
+}
+
+fn encode(text: &str) -> String {
+    let mut escaped = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            escaped.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(escaped, "%{byte:02X}");
+        }
+    }
+    escaped
+}
