@@ -55,9 +55,9 @@ impl Error {
     pub fn to_json(&self) -> Value {
         let mut body = Map::new();
         body.insert("code".into(), json!(self.code));
-        body.insert("message".into(), json!(self.message));
+        body.insert("message".into(), json!(crate::transcripts::hide_agent_passcodes(&self.message)));
         body.insert("retryable".into(), json!(self.row().3));
-        body.extend(self.extra.clone());
+        body.extend(self.extra.iter().map(|(key, value)| (crate::transcripts::hide_agent_passcodes(key), redact_error_value(value))));
         json!({ "error": body })
     }
 
@@ -71,6 +71,17 @@ impl Error {
         }
         let message = body.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
         Some(Self { code, message, extra })
+    }
+}
+
+fn redact_error_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(crate::transcripts::hide_agent_passcodes(text)),
+        Value::Array(values) => Value::Array(values.iter().map(redact_error_value).collect()),
+        Value::Object(values) => Value::Object(values.iter().map(|(key, value)| {
+            (crate::transcripts::hide_agent_passcodes(key), redact_error_value(value))
+        }).collect()),
+        value => value.clone(),
     }
 }
 

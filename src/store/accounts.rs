@@ -24,7 +24,70 @@ fn verifier(passcode: &str) -> Res<String> {
 }
 
 fn verify(passcode: &str, stored: &str) -> bool {
+    if let Some(expected) = stored.strip_prefix("sha256:") {
+        return agent_passcode_shape(passcode) && constant_time_digest_eq(expected, &hash(passcode));
+    }
     PasswordHash::new(stored).is_ok_and(|h| Argon2::default().verify_password(passcode.as_bytes(), &h).is_ok())
+}
+
+fn constant_time_digest_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+fn agent_passcode() -> String {
+    let random: String = secret().chars().filter(|c| *c != '-').take(20).collect();
+    format!("lp_{random}")
+}
+
+fn agent_verifier(passcode: &str) -> String {
+    format!("sha256:{}", hash(passcode))
+}
+
+fn agent_passcode_shape(passcode: &str) -> bool {
+    passcode.strip_prefix("lp_").is_some_and(|suffix| {
+        suffix.len() == 20 && suffix.bytes().all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+    })
+}
+
+fn wrong_passcode() -> Error {
+    Error::new("INVALID_CREDENTIALS", "Unknown username or wrong passcode.")
+}
+
+pub(super) fn authenticate_agent(db: &Connection, name: &str, passcode: &str, time: DateTime<Utc>) -> Res<Actor> {
+    let (id, name, admin, stored, suspended): (i64, String, bool, String, bool) = db.query_row(
+        "SELECT id, name, is_admin, verifier, suspended_at IS NOT NULL FROM users WHERE name = ?1 AND kind = 'agent'",
+        [name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?.ok_or_else(wrong_passcode)?;
+    // Legacy passcodes are accepted only by the one-time, slow migration command.
+    if !stored.starts_with("sha256:") || !verify(passcode, &stored) {
+        return Err(wrong_passcode());
+    }
+    if suspended {
+        return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{name} is suspended.")));
+    }
+    let now = stamp(time);
+    let existing: Option<(i64, String)> = db.query_row(
+        "SELECT id, last_used_at FROM sessions WHERE user_id = ?1 AND token_hash LIKE 'direct:%' AND revoked_at IS NULL",
+        [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let session = match existing {
+        Some((session, last_used)) => {
+            if last_used < stamp(time - TimeDelta::minutes(1)) {
+                db.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![now, session])?;
+                db.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![now, id])?;
+            }
+            session
+        }
+        None => db.query_row(
+            // This records presence without a bearer credential. No bearer
+            // hash can contain the `direct:` namespace marker.
+            "INSERT INTO sessions (user_id, token_hash, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?3) RETURNING id",
+            params![id, format!("direct:{}", hash(&secret())), now], |r| r.get(0),
+        )?,
+    };
+    Ok(Actor { id, name, admin, human: false, session })
 }
 
 const USER: &str = "SELECT id, name, kind, is_admin, suspended_at, created_at, last_seen_at,
@@ -184,9 +247,27 @@ impl Store {
         self.db().query_row("SELECT 1 FROM users WHERE is_admin", [], |_| Ok(())).is_ok()
     }
 
+    pub(crate) fn admin_names(&self) -> Res<Vec<String>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT name FROM users WHERE is_admin")?;
+        Ok(query.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn is_human(&self, name: &str) -> Res<bool> {
+        Ok(self.db().query_row("SELECT kind = 'human' FROM users WHERE name = ?1", [name], |row| row.get(0))
+            .optional()?.unwrap_or(false))
+    }
+
     fn create(&self, human: bool, admin: bool, model: Option<&str>, name: impl FnOnce(&Connection) -> Res<String>) -> Res<Registration> {
-        let passcode = secret();
-        let verifier = verifier(&passcode)?;
+        let (passcode, verifier) = if model.is_some() {
+            let passcode = agent_passcode();
+            let verifier = agent_verifier(&passcode);
+            (passcode, verifier)
+        } else {
+            let passcode = secret();
+            let verifier = verifier(&passcode)?;
+            (passcode, verifier)
+        };
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if admin {
@@ -212,11 +293,43 @@ impl Store {
     }
 
     pub fn login(&self, name: &str, passcode: &str) -> Res<Registration> {
-        let find = "SELECT id, verifier FROM users WHERE name = ?1";
-        let found: Option<(i64, String)> = self.db().query_row(find, [name.trim_start_matches('@')], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        self.login_for(name, passcode, false)
+    }
+
+    pub(crate) fn login_human(&self, name: &str, passcode: &str) -> Res<Registration> {
+        self.login_for(name, passcode, true)
+    }
+
+    fn login_for(&self, name: &str, passcode: &str, human_only: bool) -> Res<Registration> {
+        let find = "SELECT id, verifier FROM users WHERE name = ?1 AND (NOT ?2 OR kind = 'human')";
+        let found: Option<(i64, String)> = self.db().query_row(find, params![name.trim_start_matches('@'), human_only], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         // Hash outside the lock; it is deliberately slow.
         let (id, verified) = found.filter(|(_, v)| verify(passcode.trim(), v)).ok_or_else(|| Error::new("INVALID_CREDENTIALS", "Unknown username or wrong passcode."))?;
         self.finish_login(name, id, &verified)
+    }
+
+    pub(crate) fn migrate_agent(&self, name: &str, old_passcode: &str) -> Res<Value> {
+        let old: Option<(i64, String)> = self.db().query_row(
+            "SELECT id, verifier FROM users WHERE name = ?1 AND kind = 'agent' AND suspended_at IS NULL",
+            [name], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        // Match the exact verifier again inside the write transaction.
+        let (id, old) = old.filter(|(_, v)| !v.starts_with("sha256:") && verify(old_passcode, v)).ok_or_else(wrong_passcode)?;
+        let passcode = agent_passcode();
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE users SET verifier = ?1 WHERE id = ?2 AND verifier = ?3 AND suspended_at IS NULL",
+            params![agent_verifier(&passcode), id, old],
+        )? != 1 {
+            return Err(wrong_passcode());
+        }
+        let retired = revoke_rows(&tx, id, None)?;
+        let user = load(self, &tx, id)?;
+        tx.commit()?;
+        self.forget_sessions(&retired);
+        self.emit(sessions_changed());
+        Ok(json!({ "user": user, "passcode": passcode }))
     }
 
     fn finish_login(&self, name: &str, id: i64, verified: &str) -> Res<Registration> {
@@ -247,8 +360,8 @@ impl Store {
     }
 
     pub fn rotate(&self, me: &Actor) -> Res<Registration> {
-        let passcode = secret();
-        let verifier = verifier(&passcode)?;
+        let passcode = if me.human { secret() } else { agent_passcode() };
+        let verifier = if me.human { verifier(&passcode)? } else { agent_verifier(&passcode) };
         self.finish_rotation(me, passcode, &verifier)
     }
 
@@ -291,11 +404,12 @@ impl Store {
     }
 
     fn replace_passcode(&self, target: impl FnOnce(&Connection) -> Res<i64>) -> Res<Value> {
-        let passcode = secret();
-        let verifier = verifier(&passcode)?;
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = target(&tx)?;
+        let human = tx.query_row("SELECT kind = 'human' FROM users WHERE id = ?1", [id], |r| r.get::<_, bool>(0))?;
+        let passcode = if human { secret() } else { agent_passcode() };
+        let verifier = if human { verifier(&passcode)? } else { agent_verifier(&passcode) };
         tx.execute("UPDATE users SET verifier = ?1 WHERE id = ?2", params![verifier, id])?;
         let retired = revoke_rows(&tx, id, None)?;
         let user = load(self, &tx, id)?;

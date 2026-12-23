@@ -26,6 +26,19 @@ pub(crate) fn safe_label(text: &str) -> String {
     secrets::scrub(text, false)
 }
 
+pub(crate) fn hide_agent_passcodes(text: &str) -> String {
+    secrets::hide_agent_passcodes(text)
+}
+
+pub(crate) fn contains_agent_login(value: &Value) -> bool {
+    match value {
+        Value::String(text) => secrets::is_login(text),
+        Value::Array(values) => values.iter().any(contains_agent_login),
+        Value::Object(values) => values.iter().any(|(key, value)| secrets::is_login(key) || contains_agent_login(value)),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Location {
     pub project: String,
@@ -383,7 +396,6 @@ fn read_failed(_: io::Error) -> Error {
 
 pub(crate) struct Outline<'a> {
     pub args: &'a Args,
-    pub viewer: &'a str,
     pub username: &'a str,
     pub link_id: &'a str,
 }
@@ -414,8 +426,8 @@ impl Outline<'_> {
     }
 
     fn command(&self, at: Position, offset: Option<usize>) -> String {
-        let mut command = format!("lalia --as {} session entry {} --link-id {} --id {}",
-            self.viewer, self.username, self.link_id, at.encode());
+        let mut command = format!("lalia session entry {} --link-id {} --id {}",
+            self.username, self.link_id, at.encode());
         if let Some(offset) = offset {
             command.push_str(&format!(" --offset {offset}"));
         }
@@ -569,7 +581,7 @@ mod tests {
         ] } });
         fs::write(&path, format!("{line}\n")).unwrap();
         let mut file = File::open(&path).unwrap();
-        let outline = |args| Outline { args, viewer: "reader-1", username: "atlas-1", link_id: "test-link" };
+        let outline = |args| Outline { args, username: "atlas-1", link_id: "test-link" };
         let defaults = Args::default();
         let answer = read(&mut file, &outline(&defaults)).unwrap();
         assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);

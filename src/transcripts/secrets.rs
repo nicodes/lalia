@@ -13,6 +13,18 @@ static PRIVATE_KEY: LazyLock<Regex> =
 // when adjacent to other letters: this format is specific enough on its own.
 static LALIA_CREDENTIAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[0-9a-hjkmnp-tv-z]{8}(?:-[0-9a-hjkmnp-tv-z]{8}){3}").unwrap());
+static AGENT_PASSCODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"lp_[0-9a-hjkmnp-tv-z]{20}").unwrap());
+static AGENT_LOGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_-]{2,33}:lp_[0-9a-hjkmnp-tv-z]{20}").unwrap());
+
+pub(super) fn is_login(text: &str) -> bool {
+    AGENT_LOGIN.is_match(text)
+}
+
+pub(super) fn hide_agent_passcodes(text: &str) -> String {
+    AGENT_PASSCODE.replace_all(text, HIDDEN).into_owned()
+}
 static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     // Match the separator inside the regex so a false prefix cannot consume a
     // later key in the same word. Capture the separator to keep it in the text.
@@ -92,7 +104,7 @@ pub(super) fn scrub(text: &str, may_be_clipped: bool) -> String {
     let without_keys = PRIVATE_KEY.replace_all(&clipped, HIDDEN);
     let without_values = hide_values(&without_keys);
     let without_lalia = LALIA_CREDENTIAL.replace_all(&without_values, HIDDEN);
-    KEY.replace_all(&without_lalia, "${1}[redacted]").into_owned()
+    hide_agent_passcodes(&KEY.replace_all(&without_lalia, "${1}[redacted]"))
 }
 
 #[cfg(test)]
@@ -106,6 +118,10 @@ mod tests {
         assert_eq!(scrub("(sk-madeupExample) token: fakeValue", false), "([redacted]) token: [redacted]");
         assert_eq!(scrub("task-ghp_madeupKeyForTesting0123", false), "task-[redacted]");
         assert_eq!(scrub("prefix01234567-89abcdef-ghjkmnpq-rstvwxyzsuffix", false), "prefix[redacted]suffix");
+        assert_eq!(
+            scrub("lalia --as maker-1:lp_0123456789abcdefghjk wait", false),
+            "lalia --as maker-1:[redacted] wait",
+        );
     }
 
     #[test]

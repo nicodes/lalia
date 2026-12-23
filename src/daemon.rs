@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -15,6 +15,7 @@ use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
@@ -39,6 +40,7 @@ struct App {
     port: u16,
     control: Arc<str>,
     closing: watch::Sender<bool>,
+    failed_logins: Arc<Mutex<(Instant, u32)>>,
 }
 
 /// Run the daemon until it is told to stop.
@@ -60,7 +62,8 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     files::write_private(&home.control(), control.as_bytes())?;
     let url = format!("http://127.0.0.1:{port}");
     let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
-    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(), closing: watch::channel(false).0 };
+    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(), closing: watch::channel(false).0,
+        failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) };
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(async {
@@ -164,7 +167,7 @@ fn router(app: App) -> Router {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         if self.code == "INTERNAL" {
-            eprintln!("error: {}", self.message);
+            eprintln!("error: {}", crate::transcripts::hide_agent_passcodes(&self.message));
         }
         let status = StatusCode::from_u16(self.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(self.to_json())).into_response()
@@ -213,7 +216,15 @@ async fn health(State(app): State<App>) -> Json<Value> {
 }
 
 fn token(headers: &HeaderMap) -> Option<String> {
-    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(String::from)
+    let token = headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?;
+    (!token.contains(':')).then(|| token.to_owned())
+}
+
+fn login(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Basic ")?;
+    let login = String::from_utf8(STANDARD.decode(header).ok()?).ok()?;
+    let (name, passcode) = login.split_once(':')?;
+    (!name.is_empty() && !passcode.is_empty()).then_some(login)
 }
 
 fn parse(body: Result<Bytes, BytesRejection>) -> Res<Value> {
@@ -230,13 +241,33 @@ fn credentials(r: Registration) -> Value {
 }
 
 async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Json<Value>> {
+    let result = call_inner(&app, op, headers, body).await;
+    if result.as_ref().is_err_and(|error| error.code == "INVALID_CREDENTIALS") {
+        let limited = {
+            let mut attempts = app.failed_logins.lock().unwrap_or_else(|p| p.into_inner());
+            if attempts.0.elapsed() >= Duration::from_secs(30) {
+                *attempts = (Instant::now(), 0);
+            }
+            attempts.1 = attempts.1.saturating_add(1);
+            attempts.1 > 10
+        };
+        if limited {
+            return Err(Error::new("RATE_LIMITED", "Too many incorrect logins. Try again later.")
+                .with("retry_after_seconds", 30));
+        }
+    }
+    result.map(Json)
+}
+
+async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Value> {
     let input = parse(body)?;
-    let token = token(&headers);
+    let token = login(&headers).or_else(|| token(&headers));
     if op == "inbox.next" {
-        return next(app, token, input).await.map(Json);
+        return next(app.clone(), token, input).await;
     }
     if op.starts_with("session.") {
-        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await.map(Json);
+        let app = app.clone();
+        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
     }
     let store = app.store.clone();
     let result = blocking(move || {
@@ -254,11 +285,18 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
                     Value::Null => None,
                     _ => Some(text("model")?),
                 };
-                credentials(store.register_agent(text("role")?, model)?)
+                let created = store.register_agent(text("role")?, model)?;
+                json!({ "user": created.user, "passcode": created.passcode })
             }
-            "auth.login" => credentials(store.login(text("username")?, text("passcode")?)?),
+            "auth.login" => credentials(store.login_human(text("username")?, text("passcode")?)?),
+            "auth.human" => json!({ "human": store.is_human(text("username")?)? }),
+            "auth.migrate" => store.migrate_agent(text("username")?, text("passcode")?)?,
             "auth.logout" => store.logout(&store.authenticate(token.as_deref())?)?,
-            "auth.rotate" => credentials(store.rotate(&store.authenticate(token.as_deref())?)?),
+            "auth.rotate" => {
+                let me = store.authenticate(token.as_deref())?;
+                let created = store.rotate(&me)?;
+                if me.human { credentials(created) } else { json!({ "user": created.user, "passcode": created.passcode }) }
+            }
             "admin.user.reset-passcode" => {
                 let command = crate::registry::find(&op).expect("reset-passcode is registered");
                 let args = crate::registry::validate(command, input)?.args;
@@ -269,7 +307,7 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
             _ => store.call(&op, token.as_deref(), input)?,
         })
     });
-    result.await.map(Json)
+    result.await
 }
 
 /// Counts an open connection as listening until shortly after it closes.
@@ -394,6 +432,11 @@ async fn control(State(app): State<App>, Path(action): Path<String>, headers: He
             Ok(Json(json!({ "stopped": true })))
         }
         "state" => Ok(Json(json!({ "initialized": app.store.has_admin() }))),
+        "migration-admins" => Ok(Json(json!(blocking(move || app.store.admin_names()).await?))),
+        "backup" => {
+            let path = input["path"].as_str().ok_or_else(|| invalid("A backup path is required."))?.to_owned();
+            Ok(Json(blocking(move || app.store.backup_local(&path)).await?))
+        }
         "init" => {
             let name = input["username"].as_str().unwrap_or_default().to_string();
             let done = blocking(move || app.store.bootstrap(&name)).await?;
@@ -440,7 +483,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut store = Store::open(&dir.join("lalia.db")).unwrap();
             store.online_for = online_for;
-            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(), closing: watch::channel(false).0 }, dir)
+            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(), closing: watch::channel(false).0,
+                failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) }, dir)
         }
         fn join(&self, name: &str) -> String {
             self.0.store.register(name, false).unwrap().token

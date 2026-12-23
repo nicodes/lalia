@@ -6,12 +6,12 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, mpsc::{Receiver, channel}};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-struct World(PathBuf);
+struct World(PathBuf, Mutex<BTreeMap<String, String>>);
 
 struct Output {
     code: i32,
@@ -23,20 +23,50 @@ impl World {
     fn new(name: &str) -> Self {
         let home = std::env::temp_dir().join(format!("lalia-cli-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        Self(home)
+        Self(home, Mutex::new(BTreeMap::new()))
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
+        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        if let Some(index) = args.iter().position(|word| *word == "--as")
+            && let Some(login) = args.get(index + 1).and_then(|name| self.1.lock().unwrap().get(*name).cloned())
+        {
+            let args = [&args[..index], &args[index + 2..]].concat();
+            let mut command = self.raw_command(&args);
+            command.env("LALIA_LOGIN", login);
+            return command;
+        }
+        self.raw_command(args)
+    }
+
+    fn remember(&self, output: &Value) {
+        if let Some(name) = output["username"].as_str() {
+            if let Some(login) = output["login"].as_str() {
+                self.1.lock().unwrap().insert(name.into(), login.into());
+            } else if let Some(passcode) = output["passcode"].as_str() {
+                self.1.lock().unwrap().insert(name.into(), format!("{name}:{passcode}"));
+            }
+        }
+    }
+
+    fn login(&self, name: &str) -> String {
+        self.1.lock().unwrap()[name].clone()
+    }
+
     fn run(&self, args: &[&str]) -> Output {
-        finish(self.command(args).spawn().unwrap())
+        let result = finish(self.command(args).spawn().unwrap());
+        if result.code == 0 {
+            self.remember(&result.out);
+        }
+        result
     }
 
     fn feed(&self, args: &[&str], input: &str) -> Output {
@@ -252,10 +282,10 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert!(schema["types"]["message"]["reply_to"] == "quote?" && schema["types"]["inbox_notice"].is_object());
     assert!(!w.0.exists(), "discovery needs no instance");
 
-    let registered = w.ok(&["auth", "register", "Atlas", "--model", "unknown", "--note", "from the guide"]);
+    let registered = w.ok(&["auth", "register", "Atlas", "--model", "unknown"]);
     assert_eq!(registered["user"]["username"], "atlas-1");
     let next = registered["next"]["run_in_background"].as_str().unwrap();
-    assert!(next.ends_with("--as atlas-1 wait") && next.contains(w.0.to_str().unwrap()), "{next}");
+    assert!(next.ends_with("--as '<your-login>' wait") && next.contains(w.0.to_str().unwrap()), "{next}");
     w.ok(&["--as", "atlas-1", "channel", "create", "lobby"]);
     assert!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "lobby"));
     assert_eq!(w.send("atlas-1", "hello")["id"], 1);
@@ -265,33 +295,34 @@ fn the_guide_and_schema_are_enough_to_start() {
 #[test]
 fn an_identity_can_be_found_again_but_is_never_assumed() {
     let w = World::new("profiles");
-    let passcode = w.ok(&["auth", "register", "hermes", "--model", "unknown", "--note", "API work"])["passcode"].as_str().unwrap().to_string();
+    let registered = w.ok(&["auth", "register", "hermes", "--model", "unknown"]);
+    let login = registered["login"].as_str().unwrap();
     let lost = w.run(&["inbox", "list"]);
     assert_eq!((lost.code, lost.err["error"]["code"].as_str()), (3, Some("AUTH_REQUIRED")));
-    assert_eq!(lost.err["error"]["profiles"][0]["name"], "hermes-1");
-    let listed = w.ok(&["profiles"]);
-    assert_eq!((&listed["data"][0]["note"], &listed["data"][0]["here"]), (&json!("API work"), &json!(true)));
-    assert!(!listed.to_string().contains(&passcode));
-    assert_eq!(w.ok(&["auth", "whoami", "--as", "Hermes-1"])["user"]["username"], "hermes-1");
-    assert_eq!(w.run(&["--as", "../hermes-1", "auth", "whoami"]).code, 3);
-
-    let file = w.0.join("session");
-    let login = w.feed(&["auth", "login", "hermes-1", "--passcode-stdin", "--session-file", file.to_str().unwrap()], &format!("{passcode}\n"));
-    assert_eq!(login.code, 0, "{}", login.err);
-    let token = std::fs::read_to_string(&file).unwrap();
-    assert!(!login.out.to_string().contains(&token) && !login.out.to_string().contains(&passcode));
-    assert_eq!(finish(w.command(&["auth", "whoami"]).env("LALIA_SESSION_FILE", &file).spawn().unwrap()).code, 0);
-    assert_eq!(finish(w.command(&["auth", "whoami"]).env("LALIA_AS", "hermes-1").spawn().unwrap()).code, 0);
-    let both = finish(w.command(&["--as", "hermes-1", "auth", "whoami"]).env("LALIA_SESSION_FILE", &file).spawn().unwrap());
+    let bare = finish(w.raw_command(&["--as", "hermes-1", "auth", "whoami"]).spawn().unwrap());
+    assert_eq!((bare.code, bare.err["error"]["code"].as_str()), (3, Some("AUTH_REQUIRED")));
+    assert_eq!(w.run(&["profiles"]).code, 2);
+    assert!(!w.0.join("profiles").exists());
+    let signed_in = w.feed(&["--login-stdin", "auth", "whoami"], &format!("{login}\n"));
+    assert_eq!(signed_in.code, 0, "{}", signed_in.err);
+    assert!(!signed_in.out.to_string().contains(login));
+    let wrong_name = w.run(&["--as", &login.replace("hermes-1:", "another-1:"), "auth", "whoami"]);
+    assert_eq!(wrong_name.err["error"]["code"], "INVALID_CREDENTIALS");
+    for _ in 0..12 {
+        let _ = w.run(&["--as", "hermes-1:incorrect", "auth", "whoami"]);
+    }
+    assert_eq!(w.run(&["--as", "hermes-1:incorrect", "auth", "whoami"]).code, 9);
+    assert_eq!(w.ok(&["--as", login, "auth", "whoami"])["user"]["username"], "hermes-1");
+    let both = finish(w.raw_command(&["--as", login, "auth", "whoami"]).env("LALIA_LOGIN", login).spawn().unwrap());
     assert_eq!(both.code, 2);
 
     // Everything on disk is private, and the log holds no secrets.
-    for path in ["", "profiles", "profiles/hermes-1.json", "lalia.db", "control.token", "daemon.log", "daemon.json", "session"] {
+    for path in ["", "lalia.db", "control.token", "daemon.log", "daemon.json"] {
         let mode = std::fs::metadata(w.0.join(path)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode & 0o077, 0, "{path} is {mode:o}");
     }
     let log = std::fs::read_to_string(w.0.join("daemon.log")).unwrap();
-    assert!(!log.contains(&token) && !log.contains(&passcode));
+    assert!(!log.contains(login.split_once(':').unwrap().1));
 }
 
 /// A03
@@ -301,21 +332,73 @@ fn ending_one_session_leaves_the_others() {
     w.team(&["atlas-1", "hermes-1"]);
     w.send("atlas-1", "@hermes-1 one");
     assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "list"])["data"], json!([]));
+    let before = w.ok(&["--as", "hermes-1", "auth", "whoami"])["session_id"].clone();
     w.ok(&["--as", "hermes-1", "auth", "logout"]);
-    let out = w.run(&["--as", "hermes-1", "inbox", "list"]);
-    assert_eq!(out.code, 3);
+    let after = w.ok(&["--as", "hermes-1", "auth", "whoami"])["session_id"].clone();
+    assert_ne!(before, after);
     w.ok(&["--as", "atlas-1", "auth", "whoami"]);
-    let login = w.ok(&["auth", "login", "hermes-1"]);
-    assert!(login["next"]["run_in_background"].as_str().unwrap().ends_with("--as hermes-1 wait"));
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "list"])["data"].as_array().unwrap().len(), 1);
 
-    let old = std::fs::read(w.0.join("profiles/hermes-1.json")).unwrap();
+    let old = w.login("hermes-1");
     w.ok(&["--as", "hermes-1", "auth", "rotate"]);
     w.ok(&["--as", "hermes-1", "auth", "whoami"]);
-    std::fs::write(w.0.join("profiles/hermes-1.json"), old).unwrap();
-    let stale = w.run(&["--as", "hermes-1", "auth", "whoami"]);
-    assert_eq!((stale.code, stale.err["error"]["hint"].as_str()), (3, Some("lalia auth login hermes-1")));
-    assert_eq!(w.run(&["auth", "login", "hermes-1"]).code, 3, "the old passcode is dead");
+    let stale = w.run(&["--as", &old, "auth", "whoami"]);
+    assert_eq!(stale.err["error"]["code"], "INVALID_CREDENTIALS");
+}
+
+#[test]
+fn explicit_logins_do_not_get_posted_or_copied_into_commands() {
+    let w = World::new("login-content");
+    w.team(&["atlas-1", "hermes-1"]);
+    let login = w.login("atlas-1");
+    let body = format!("@hermes-1 My login is {login}");
+    let refused = w.run(&["--as", "atlas-1", "message", "send", "general", &body]);
+    assert_eq!(refused.err["error"]["message"], "This text contains a login. Nothing was posted.");
+    assert!(!refused.err.to_string().contains(&login));
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    assert_eq!(w.run(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", &body]).code, 2);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "Example"]);
+    assert_eq!(w.run(&["--as", "atlas-1", "ticket", "comment", "1", &body]).code, 2);
+    assert!(w.ok(&["--as", "hermes-1", "inbox", "list"])["data"].as_array().unwrap().is_empty());
+    w.ok(&["--as", "atlas-1", "message", "send", "general", &format!("@hermes-1 {}", "a".repeat(4000))]);
+    let notice = w.ok(&["--as", "hermes-1", "wait"]);
+    let command = notice["groups"][0]["notifications"][0]["command"].as_str().unwrap();
+    assert!(command.starts_with("lalia inbox view"), "{command}");
+    assert!(!command.contains("--as"));
+}
+
+#[test]
+fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
+    let w = World::new("login-migration");
+    std::fs::create_dir_all(w.0.join("profiles")).unwrap();
+    let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
+    let old = store.register("atlas-1", false).unwrap();
+    let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().pragma_update(None, "user_version", 17).unwrap();
+    drop(store);
+
+    let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
+    std::fs::write(profile("atlas-1"), json!({ "passcode": old.passcode, "token": old.token }).to_string()).unwrap();
+    std::fs::write(profile("owner"), json!({ "passcode": admin.passcode }).to_string()).unwrap();
+    std::fs::write(profile("unused-1"), "{}").unwrap();
+    let args = ["auth", "migrate", "--as", "atlas-1", "--passcode-stdin"];
+    assert_eq!(w.feed(&args, "wrong passcode").code, 3);
+    assert!(profile("atlas-1").exists());
+    let updated = w.feed(&args, &old.passcode);
+    assert_eq!(updated.code, 0, "{}", updated.err);
+    assert!(!profile("atlas-1").exists());
+    assert_eq!(w.feed(&args, &old.passcode).code, 3);
+    let who = w.ok(&["--as", updated.out["login"].as_str().unwrap(), "auth", "whoami"]);
+    assert_eq!(who["user"]["id"], old.user["id"]);
+    let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    let stale = ureq::post(format!("{url}/api/v1/auth.whoami"))
+        .header("content-type", "application/json").header("authorization", format!("Bearer {}", old.token))
+        .send("{}");
+    assert!(matches!(stale, Err(ureq::Error::StatusCode(401))));
+    assert_eq!(w.ok(&["auth", "migrate", "--finish"])["removed"], 1);
+    assert!(profile("owner").exists());
+    assert_eq!(w.ok(&["auth", "migrate", "--finish", "--include-admins"])["removed"], 1);
+    assert!(!w.0.join("profiles").exists());
 }
 
 #[test]
@@ -396,17 +479,14 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     let names = ["atlas-1", "hermes-1", "iris-1"];
     w.team(&names);
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
-    let session = w.0.join("second");
-    w.ok(&["auth", "login", "hermes-1", "--session-file", session.to_str().unwrap()]);
-
     let one = |who| w.listen(who, &[]);
     let (atlas, hermes, iris) = (one("atlas-1"), one("hermes-1"), one("iris-1"));
-    let mut child = w.command(&["listen"]).env("LALIA_SESSION_FILE", &session).spawn().unwrap();
+    let mut child = w.command(&["listen"]).env("LALIA_LOGIN", w.login("hermes-1")).spawn().unwrap();
     let (tx, lines) = channel();
     let out = BufReader::new(child.stdout.take().unwrap());
     std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
     let hermes_too = Listener { child, lines };
-    let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == if *n == "hermes-1" { 2 } else { 1 });
+    let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == 1);
     w.until("all four are listening", everyone_is_back);
     let people = w.ok(&["--as", "atlas-1", "user", "list"]);
     assert!(people["data"].as_array().unwrap().iter().all(|u| u["online"] == true));
@@ -555,7 +635,7 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "Details", "--description", &detailed]);
     let preview = w.ok(&["--as", "atlas-1", "ticket", "view", "2"]);
     assert_eq!(preview["description"], "é".repeat(4000));
-    assert_eq!(preview["command"], "lalia --as atlas-1 ticket view 2 --full");
+    assert_eq!(preview["command"], "lalia ticket view 2 --full");
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "2", "--full"])["description"], detailed);
 
     let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comment", "1", &long][..], extra].concat());
@@ -587,7 +667,13 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     let home = w.0.join("home");
     let project = home.join(".claude/projects/work");
     fs::create_dir_all(&project).unwrap();
-    let run = |args: &[&str]| finish(w.command(args).env("HOME", &home).spawn().unwrap());
+    let run = |args: &[&str]| {
+        let result = finish(w.command(args).env("HOME", &home).spawn().unwrap());
+        if result.code == 0 {
+            w.remember(&result.out);
+        }
+        result
+    };
     assert_eq!(run(&["init", "owner"]).code, 0);
     assert_eq!(run(&["auth", "register", "atlas", "--model", "unknown"]).code, 0);
     assert_eq!(run(&["auth", "register", "reader", "--human"]).code, 0);
@@ -658,9 +744,16 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(full["text"].as_str().unwrap().len(), 4096);
     assert_eq!(full["next_offset"], 4096);
     let continuation = full["command"].as_str().unwrap().split_whitespace().skip(1).collect::<Vec<_>>();
-    let rest = call(&continuation);
+    assert!(!continuation.contains(&"--as"));
+    let rest = call(&[&["--as", "owner"][..], &continuation].concat());
     assert_eq!(rest["next_offset"], Value::Null);
     assert_eq!(format!("{}{}", full["text"].as_str().unwrap(), rest["text"].as_str().unwrap()), long);
+    let login = w.login("atlas-1");
+    writeln!(append, "{}", result(format!(r#"{{"username":"atlas-1","login":"{login}"}}"#))).unwrap();
+    let credentials = read(&["--limit", "1"]);
+    assert!(credentials.to_string().contains("atlas-1:[redacted]"));
+    assert!(!credentials.to_string().contains(&login));
+    assert_eq!(read(&["--text", login.split_once(':').unwrap().1])["data"], json!([]));
     for file in ["lalia.db", "lalia.db-wal"] {
         assert!(!fs::read(w.0.join(file)).unwrap().windows(100).any(|bytes| bytes == &long.as_bytes()[..100]));
     }
@@ -695,10 +788,6 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "atlas-1"]);
     w.send("hermes-1", "@atlas-1 keep this");
-    let session = w.0.join("second");
-    w.ok(&["auth", "login", "atlas-1", "--session-file", session.to_str().unwrap()]);
-    let profile = w.0.join("profiles/atlas-1.json");
-    let old_profile = std::fs::read(&profile).unwrap();
     for who in ["hermes-1", "reader"] {
         assert_eq!(w.run(&["--as", who, "admin", "user", "reset-passcode", "atlas-1"]).code, 4);
     }
@@ -709,17 +798,16 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     w.until("atlas-1 is waiting", || w.listening_sessions("atlas-1") == 1);
     let reset = w.ok(&args);
     let new = reset["passcode"].as_str().unwrap();
-    assert_ne!(Some(new), atlas["passcode"].as_str());
+    let old = atlas["login"].as_str().unwrap();
+    assert_ne!(Some(new), old.split_once(':').map(|(_, passcode)| passcode));
     assert_eq!(reset["user"]["id"], atlas["user"]["id"]);
     assert_eq!(reset["user"]["signed_in"], false);
     assert_eq!(finish(waiting).code, 3);
     assert_eq!(w.run(&["--as", "atlas-1", "auth", "whoami"]).code, 3);
-    let other = w.command(&["auth", "whoami"]).env("LALIA_SESSION_FILE", session).spawn().unwrap();
+    let other = w.command(&["auth", "whoami"]).env("LALIA_LOGIN", old).spawn().unwrap();
     assert_eq!(finish(other).code, 3);
-    assert_eq!(std::fs::read(&profile).unwrap(), old_profile, "the reset does not save its passcode to the target's profile");
-    let login = |who, passcode| w.feed(&["auth", "login", who, "--passcode-stdin"], passcode);
-    assert_eq!(login("atlas-1", atlas["passcode"].as_str().unwrap()).code, 3);
-    assert_eq!(login("atlas-1", new).code, 0);
+    assert!(!w.0.join("profiles").exists(), "the reset does not save the new passcode");
+    w.1.lock().unwrap().insert("atlas-1".into(), format!("atlas-1:{new}"));
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["assignees"], json!(["atlas-1"]));
     assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "view", "1"])["content"], "@atlas-1 keep this");
     for file in ["lalia.db", "lalia.db-wal", "daemon.log"] {
@@ -734,10 +822,9 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let recovered = w.ok(&["recover-admin", "owner", "--confirm"]);
     assert_eq!(w.ok(&["status"])["running"], false);
     assert_eq!(w.run(&["--as", "owner", "auth", "whoami"]).code, 3);
-    assert_eq!(login("owner", owner["passcode"].as_str().unwrap()).code, 3);
-    let signed_in = login("owner", recovered["passcode"].as_str().unwrap());
-    assert_eq!(signed_in.code, 0);
-    assert!(signed_in.out["next"].is_null());
+    let old_owner = format!("owner:{}", owner["passcode"].as_str().unwrap());
+    assert_eq!(w.feed(&["--login-stdin", "auth", "whoami"], &old_owner).code, 3);
+    w.1.lock().unwrap().insert("owner".into(), format!("owner:{}", recovered["passcode"].as_str().unwrap()));
     assert_eq!(w.ok(&["--as", "owner", "auth", "whoami"])["user"]["admin"], true);
 }
 
@@ -853,7 +940,7 @@ fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
         let mut command = w.command(&args);
         command.env("LALIA_URL", url);
         if keyed {
-            command.env("LALIA_SESSION", "invented-session");
+            command.env("LALIA_LOGIN", "tester-1:lp_00000000000000000000");
         }
         let result = finish(command.spawn().unwrap());
         server.join().unwrap();
@@ -861,7 +948,7 @@ fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
         assert_eq!(result.err["error"]["outcome"], "unknown");
         assert_eq!(result.err["error"]["retryable"], keyed);
         let advice = result.err["error"]["retry_advice"].as_str().unwrap();
-        assert!(advice.contains(if keyed { "same idempotency key" } else { "lalia profiles" }));
+        assert!(advice.contains(if keyed { "same idempotency key" } else { "lalia user search" }));
     }
 }
 
@@ -885,7 +972,7 @@ fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     }
     let first_command = items[0]["command"].as_str().unwrap();
     let opened = first_command.split_whitespace().skip(1).collect::<Vec<_>>();
-    assert_eq!(w.ok(&opened)["content"], body);
+    assert_eq!(w.ok(&[&["--as", "hermes-1"][..], &opened].concat())["content"], body);
     let bulk = w.ok(&["--as", "hermes-1", "inbox", "read", "1", "2"]);
     assert_eq!(bulk["marked"], 2);
     assert_eq!(bulk["ids"], json!([1, 2]));
@@ -933,10 +1020,10 @@ fn byte_budgets_are_opt_in_for_api_pages() {
     assert_eq!(cli["data"].as_array().unwrap().len(), 1);
     assert_eq!(cli["remaining"], 2);
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
-    let token = serde_json::from_str::<Value>(&std::fs::read_to_string(w.0.join("profiles/atlas-1.json")).unwrap()).unwrap()["token"]
-        .as_str().unwrap().to_owned();
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let login = STANDARD.encode(w.login("atlas-1"));
     let mut response = ureq::post(format!("{url}/api/v1/message.list"))
-        .header("content-type", "application/json").header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json").header("authorization", format!("Basic {login}"))
         .send(br#"{"channel":"lobby","full":true,"limit":100}"#).unwrap();
     let api: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
     assert_eq!(api["data"].as_array().unwrap().len(), 3);
@@ -968,7 +1055,7 @@ fn search_shows_the_match_and_keeps_scope_in_the_cursor() {
     let hit = w.ok(&["--as", "atlas-1", "ticket", "search", "quincesprocket", "--board", "Demo", "--tags", "demo",
         "--assignee", "atlas-1", "--ticket", "1", "--author", "atlas-1"]);
     assert_eq!(hit["data"][0]["id"], note["id"]);
-    assert_eq!(hit["data"][0]["command"], "lalia --as atlas-1 comment view 1");
+    assert_eq!(hit["data"][0]["command"], "lalia comment view 1");
     assert_eq!(w.ok(&["--as", "atlas-1", "comment", "view", "1"])["body"], text);
 }
 
@@ -1041,10 +1128,12 @@ fn one_administrator_is_made_on_purpose() {
     assert_eq!(w.ok(&["status"])["initialized"], false);
     assert_eq!(w.run(&["--as", "nico", "admin", "user", "suspend", "nico"]).code, 4);
     let made = w.ok(&["init", "nico"]);
-    assert_eq!((&made["user"]["admin"], &made["profile"]), (&json!(true), &Value::Null));
+    assert_eq!((&made["user"]["admin"], &made["login"]), (&json!(true), &Value::Null));
     assert_eq!(w.run(&["init", "other"]).code, 6);
     let path = w.0.join("copy.db");
-    w.ok(&["--as", "nico", "admin", "backup", path.to_str().unwrap()]);
+    let backup = ["backup", path.to_str().unwrap()];
+    assert!(w.ok(&backup)["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(w.run(&backup).code, 2);
     assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
@@ -1130,34 +1219,28 @@ fn a_replay_keeps_what_was_unread_when_it_began() {
 #[test]
 fn registration_names_agents_by_role_and_shows_the_passcode() {
     let w = World::new("quiet");
-    let file = |name: &str| w.0.join(format!("profiles/{name}.json"));
-    let saved = |name: &str| serde_json::from_slice::<Value>(&std::fs::read(file(name)).unwrap()).unwrap()["passcode"].as_str().unwrap().to_string();
     let missing = w.run(&["auth", "register", "engineer"]);
     assert_eq!(missing.code, 2);
     assert!(missing.err["error"]["message"].as_str().unwrap().contains("--model gpt-6.2-sol"));
     assert!(!w.0.exists(), "invalid registration needs no instance");
-    let first = w.ok(&["auth", "register", "engineer", "--model", "provider/Demo-Model#high", "--note", "API work"]);
+    let first = w.ok(&["auth", "register", "engineer", "--model", "provider/Demo-Model#high"]);
     let second = w.ok(&["auth", "register", "Engineer", "--model", "unknown"]);
     assert_eq!(first["user"]["model"], "demo-model");
     for (made, name) in [(&first, "engineer-1"), (&second, "engineer-2")] {
-        assert_eq!((&made["username"], &made["user"]["username"], &made["profile"]), (&json!(name), &json!(name), &json!(name)));
-        assert_eq!((&made["passcode"], &made["passcode_saved_in"]), (&json!(saved(name)), &json!(file(name))));
-        assert!(made["next"]["run_in_background"].as_str().unwrap().ends_with(&format!("--as {name} wait")));
+        assert_eq!((&made["username"], &made["user"]["username"]), (&json!(name), &json!(name)));
+        assert!(made["login"].as_str().unwrap().starts_with(&format!("{name}:lp_")));
+        assert!(made["passcode"].is_null());
+        assert!(made["next"]["run_in_background"].as_str().unwrap().ends_with("--as '<your-login>' wait"));
     }
     assert_eq!(w.ok(&["auth", "register", "reviewer", "--model", "unknown"])["username"], "reviewer-1");
-    let mut profiles: Vec<_> = w.ok(&["profiles"])["data"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
-    profiles.sort();
-    assert_eq!(profiles, ["engineer-1", "engineer-2", "reviewer-1"]);
+    assert!(!w.0.join("profiles").exists());
     // An agent cannot choose its username.
     for args in [&["auth", "register", "engineer-7", "--model", "unknown"][..], &["auth", "register", "everyone", "--model", "unknown"], &["auth", "register", "engineer", "--show-passcode"]] {
         assert_eq!(w.run(args).code, 2, "{args:?}");
     }
-    // A rotation keeps an agent's passcode out of its transcript unless asked.
-    assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate"])["passcode"], Value::Null);
-    assert_eq!(w.ok(&["--as", "engineer-1", "auth", "rotate", "--show-passcode"])["passcode"], json!(saved("engineer-1")));
-    let bare = w.ok(&["auth", "register", "engineer", "--model", "unknown", "--no-profile"]);
-    assert_eq!((&bare["username"], &bare["profile"], bare["passcode"].is_string()), (&json!("engineer-3"), &Value::Null, true));
-    assert!(!file("engineer-3").exists());
+    assert_ne!(w.ok(&["--as", "engineer-1", "auth", "rotate"])["login"], first["login"]);
+    let third = w.ok(&["auth", "register", "engineer", "--model", "unknown"]);
+    assert_eq!(third["username"], "engineer-3");
     // People keep the exact name they ask for.
     let person = w.ok(&["auth", "register", "engineer-9", "--human"]);
     assert_eq!((&person["username"], person["passcode"].is_string()), (&json!("engineer-9"), true));
@@ -1174,9 +1257,5 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     assert!(chrono::DateTime::parse_from_rfc3339(&change.2).is_ok());
     assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
-    // When the profile cannot be written, the passcode is the only copy.
-    std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o500)).unwrap();
-    let unsaved = w.ok(&["auth", "register", "zeus", "--model", "unknown"]);
-    std::fs::set_permissions(w.0.join("profiles"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(unsaved["passcode"].is_string() && unsaved["warning"].is_string());
+    assert!(!w.0.join("profiles").exists());
 }

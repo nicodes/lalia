@@ -99,7 +99,7 @@ impl Sessions {
         }
         let args = registry::validate(command, input)?.args;
         if op == "session.around" {
-            return self.around(store, &actor.name, &args);
+            return self.around(store, &args);
         }
         let username = args.str("username").trim_start_matches('@');
         let user: i64 = store.db().query_row("SELECT id FROM users WHERE name = ?1 AND kind = 'agent'", [username], |r| r.get(0))
@@ -138,7 +138,7 @@ impl Sessions {
         }
         let link = link.ok_or_else(changed)?;
         let mut file = self.home.as_ref().and_then(|home| link.location.open(home).ok()).ok_or_else(|| not_found("Transcript"))?;
-        let outline = Outline { args: &args, viewer: &actor.name, username, link_id: &link.id };
+        let outline = Outline { args: &args, username, link_id: &link.id };
         let answer = match op {
             "session.read" => transcripts::read(&mut file, &outline),
             "session.entry" => transcripts::entry(&mut file, &outline),
@@ -150,7 +150,7 @@ impl Sessions {
         Ok(answer)
     }
 
-    fn around(&self, store: &Store, viewer: &str, args: &Args) -> Res<Value> {
+    fn around(&self, store: &Store, args: &Args) -> Res<Value> {
         let moment = activity::moment(store, args)?;
         let reply = |state: &str, reason: Option<&str>, link: Option<&Link>, page: Option<Value>, candidates: Vec<Value>, next: Option<&str>| {
             json!({ "username": moment.username, "at": stamp(moment.at), "state": state, "reason": reason,
@@ -197,7 +197,7 @@ impl Sessions {
         let selected = unique_match.or_else(|| (covering.len() == 1 && !unavailable).then(|| &covering[0]));
         if let Some((link, anchor)) = selected {
             let mut file = link.location.open(home).map_err(|_| not_found("Transcript"))?;
-            let outline = Outline { args, viewer, username: &moment.username, link_id: &link.id };
+            let outline = Outline { args, username: &moment.username, link_id: &link.id };
             let page = transcripts::around(&mut file, *anchor, &outline)?;
             if load(store, moment.user, Some(&link.id))?.is_none() {
                 return Err(changed());

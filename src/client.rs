@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid};
@@ -117,7 +118,7 @@ impl Client {
         let log = files::open_private(&self.home.log(), true)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("serve").current_dir(&self.home.0).env("LALIA_HOME", &self.home.0);
-        for name in ["LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
+        for name in ["LALIA_LOGIN", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
             command.env_remove(name);
         }
         command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -135,7 +136,9 @@ impl Client {
             let (advice, retryable) = if body["idempotency_key"].is_string() {
                 ("Retry with the same idempotency key and arguments within 24 hours.", true)
             } else if op == "auth.register" {
-                ("Check `lalia profiles` and `lalia user search` from an existing account for a new identity before retrying.", false)
+                ("Check `lalia user search` from an existing account before retrying. A lost login cannot be shown again.", false)
+            } else if op == "auth.migrate" {
+                ("The old login may already have been replaced. Ask an administrator to reset it if the new login did not arrive.", false)
             } else {
                 ("Look up the affected item or account before retrying.", false)
             };
@@ -144,7 +147,12 @@ impl Client {
         };
         let mut request = self.agent.post(url).header("content-type", "application/json");
         if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+            let authorization = if token.contains(':') {
+                format!("Basic {}", STANDARD.encode(token))
+            } else {
+                format!("Bearer {token}")
+            };
+            request = request.header("authorization", authorization);
         }
         let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| interrupted(format!("The daemon did not answer: {e}")))?;
         let status = response.status();
@@ -178,13 +186,13 @@ impl Client {
     pub fn control(&self, info: &Value, action: &str, args: &Value) -> Res<Value> {
         let token = std::fs::read_to_string(self.home.control())?;
         self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout,
-            matches!(action, "init" | "stop").then_some(action))
+            matches!(action, "init" | "stop" | "backup").then_some(action))
     }
 }
 
 fn changing<'a>(op: &'a str, args: &Value) -> Option<&'a str> {
     (args["dry_run"] != true && registry::find(op).is_some_and(|command| {
         matches!(command.effect, Effect::Write | Effect::Credential)
-            || matches!(op, "auth.register" | "auth.login" | "auth.logout" | "auth.rotate")
+            || matches!(op, "auth.register" | "auth.migrate" | "auth.logout" | "auth.rotate")
     })).then_some(op)
 }
