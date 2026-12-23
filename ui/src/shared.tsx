@@ -1,6 +1,6 @@
 /** Pieces used on every page. */
 import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, type User } from "./api";
+import { ApiError, type AgentState, type User } from "./api";
 import { render } from "./markdown";
 
 export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>> }
@@ -49,14 +49,14 @@ export function Passcode(props: { value: string; children?: JSX.Element }) {
 
 // People
 
-/** Online people first, each group by name. */
-export const byPresence = (users: User[]) => users.toSorted((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+export const STATES: AgentState[] = ["working", "waiting", "idle", "offline"];
+export const stateOf = (u: User): AgentState => u.state ?? (u.online ? "idle" : "offline");
+/** The state in words, with what a waiting agent waits for. */
+export const sayState = (u: User) => `${stateOf(u)}${stateOf(u) === "waiting" && u.waiting_for ? ` for ${u.waiting_for}` : ""}${u.state_is_guess ? " (a guess)" : ""}`;
 
-/** A filled green dot or a hollow grey ring, so that the shape says it too. */
-export function Status(props: { user: User; hidden?: boolean }) {
-  const text = () => props.user.online ? "online" : `offline${props.user.last_seen_at ? `, last seen ${new Date(props.user.last_seen_at).toLocaleString()}` : ""}`;
-  return <i class="dot" classList={{ online: props.user.online }} role="img" aria-hidden={props.hidden} aria-label={props.user.online ? "online" : "offline"} title={`${props.user.username} is ${text()}`} />;
-}
+/** The colour of a state. Idle is a ring and offline is smaller, so that the shape says it too. */
+export const Dot = (props: { state: AgentState }) => <i class={`dot ${props.state}`} aria-hidden="true" />;
+export const AgentDot = (props: { user: User }) => <i class={`dot ${stateOf(props.user)}`} role="img" aria-label={stateOf(props.user)} title={`${props.user.username} is ${sayState(props.user)}`} />;
 
 const hue = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 8;
 
@@ -67,7 +67,7 @@ export function Avatar(props: { name: string; large?: boolean }) {
   return (
     <span class={`avatar hue-${hue(props.name)}`} classList={{ human: user()?.kind === "human", large: props.large }}>
       <span aria-hidden="true">{props.name.replace(/[-_]/g, "").slice(0, 2)}</span>
-      <Show when={user()}>{(u) => <Status user={u()} />}</Show>
+      <Show when={user()?.kind === "agent" && user()}>{(u) => <AgentDot user={u()} />}</Show>
     </span>
   );
 }

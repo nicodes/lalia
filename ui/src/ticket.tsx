@@ -74,7 +74,7 @@ export function TicketPage() {
               </dd>
               <dt>Assignee</dt>
               <dd>
-                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/agents/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
+                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/a/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
               </dd>
               <Show when={t().tags.length}>
                 <dt>Tags</dt>
@@ -86,7 +86,7 @@ export function TicketPage() {
                 <WorkFacts ticket={t().id} />
               </Show>
               <dt>Created by</dt>
-              <dd><A class="person" href={`/agents/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
+              <dd><A class="person" href={`/a/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
             </dl>
             <h2>History</h2>
             <ol class="history">

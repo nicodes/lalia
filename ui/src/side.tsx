@@ -1,0 +1,164 @@
+/** The list on the left: every channel, board and agent. A phone shows the same one from its menu button. */
+import { useLocation } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack, type JSX } from "solid-js";
+import { all, type Board, type Channel, type User } from "./api";
+import { live } from "./live";
+import { AgentDot, sayState, stateOf, useSession } from "./shared";
+import { arrange, type Row } from "./tree";
+
+/** Marks the link to the open page, for the eye and for a screen reader. */
+const useCurrent = () => {
+  const location = useLocation();
+  return (path: string) => (location.pathname === path ? "page" as const : undefined);
+};
+
+export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; children: JSX.Element; onLeave: () => void }) {
+  const { me, users } = useSession();
+  const current = useCurrent();
+  const agents = () => users().filter((u) => u.kind === "agent");
+  const others = () => users().filter((u) => u.kind === "human" && u.username !== me().username);
+  const oldChannels = live(() => 1, () => all<Channel>("channel.list", { archived: true }), (c) => c.type === "channels");
+  const oldBoards = live(() => 1, () => all<Board>("board.list", { archived: true }), (c) => c.type === "board");
+
+  const channel = (c: Channel) => (
+    <li><a class="item" href={`/c/${c.name}`} aria-current={current(`/c/${c.name}`)} classList={{ fresh: props.fresh.has(c.id) }} title={c.topic || undefined}>
+      <span class="mark">#</span>{c.name}<Show when={props.fresh.has(c.id)}><i class="new" role="img" aria-label="New messages" title="New messages" /></Show>
+    </a></li>
+  );
+  const board = (b: Board) => <li><a class="item" href={`/b/${b.id}`} aria-current={current(`/b/${b.id}`)} title={b.description || undefined}><span class="mark">▤</span>{b.name}</a></li>;
+
+  return (
+    <>
+      <a class="item wordmark" href="/" aria-current={current("/")} title="What your agents are doing now"><img src="/favicon.svg" alt="" width="26" height="26" />Lalia</a>
+      {props.children}
+      <h2>Channels</h2>
+      <ul>
+        <For each={props.channels} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
+        <Show when={oldChannels.value()?.length}>
+          <Fold label={`${oldChannels.value()!.length} archived`} what="archived channels" current={oldChannels.value()!.some((c) => current(`/c/${c.name}`))}><For each={oldChannels.value()}>{channel}</For></Fold>
+        </Show>
+      </ul>
+      <h2>Boards</h2>
+      <ul>
+        <For each={props.boards} fallback={<Show when={props.boards}><li class="item quiet">None yet</li></Show>}>{board}</For>
+        <Show when={oldBoards.value()?.length}>
+          <Fold label={`${oldBoards.value()!.length} archived`} what="archived boards" current={oldBoards.value()!.some((b) => current(`/b/${b.id}`))}><For each={oldBoards.value()}>{board}</For></Fold>
+        </Show>
+        <Show when={props.boards?.length || oldBoards.value()?.length}><li><a class="item quiet" href="/tickets" aria-current={current("/tickets")}>All tickets and tags</a></li></Show>
+      </ul>
+      <h2>Agents <Show when={agents().length}><small>{agents().filter((u) => u.online).length} online</small></Show></h2>
+      <Show when={agents().length} fallback={<p class="item quiet">None yet</p>}><AgentTree agents={agents()} /></Show>
+      <Show when={others().length}>
+        <ul class="others">
+          <Fold label={`${others().length} other ${others().length === 1 ? "person" : "people"}`} current={others().some((u) => current(`/a/${u.username}`))}>
+            <For each={others()}>{(u) => <li><a class="item" href={`/a/${u.username}`} aria-current={current(`/a/${u.username}`)}>{u.username}</a></li>}</For>
+          </Fold>
+        </ul>
+      </Show>
+      <footer class="me">
+        <a class="item" href={`/a/${me().username}`} aria-current={current(`/a/${me().username}`)} title="Your page"><span>{me().username}<Show when={me().admin}><small>administrator</small></Show></span></a>
+        <button class="link" onClick={props.onLeave}>Sign out</button>
+      </footer>
+    </>
+  );
+}
+
+/** One quiet line for what is out of the way, which opens it in place. */
+function Fold(props: { label: string; what?: string; current: boolean; children: JSX.Element }) {
+  const [open, setOpen] = createSignal(false);
+  return (
+    <>
+      <li><button class="item quiet fold" classList={{ holds: props.current && !open() }} aria-expanded={open()} aria-label={props.what && `${parseInt(props.label)} ${props.what}`} onClick={() => setOpen(!open())}>{props.label}</button></li>
+      <Show when={open()}>{props.children}</Show>
+    </>
+  );
+}
+
+/** How long the order stays as it is after the pointer moved over the list, so that nothing moves away under it. */
+const HOLD = 2500;
+
+function AgentTree(props: { agents: User[] }) {
+  const current = useCurrent();
+  const byName = createMemo(() => new Map(props.agents.map((u) => [u.username, u])));
+  const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set());
+  let list!: HTMLUListElement;
+
+  // The dots change at once. The order follows when nobody is pointing at it.
+  const now = createMemo(() => props.agents.map((u) => ({ username: u.username, state: stateOf(u), started_by: u.started_by, since: (u.online && u.state_since) || u.last_seen_at })));
+  const [settled, setSettled] = createSignal(untrack(now));
+  const rows = createMemo(() => new Map(arrange(settled(), opened()).map((r) => [r.key, r])));
+  let heldUntil = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hold = () => { heldUntil = Date.now() + HOLD; };
+  const settle = () => {
+    clearTimeout(timer);
+    const wait = heldUntil - Date.now();
+    if (wait > 0) timer = setTimeout(settle, wait);
+    else keepPlace(() => setSettled(now()));
+  };
+  // Later, because inside an effect the page would change only after we measured it.
+  createEffect(on(now, () => queueMicrotask(settle), { defer: true }));
+  onCleanup(() => clearTimeout(timer));
+
+  /** Change the rows, and leave what somebody reads, and what has the focus, where it is. */
+  const keepPlace = (change: () => void) => {
+    const scroller = list.closest<HTMLElement>(".side")!;
+    const tops = () => new Map([...list.children].map((e) => [(e as HTMLElement).dataset.key!, e.getBoundingClientRect().top]));
+    const before = tops();
+    const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined;
+    const name = focused?.closest("li")?.dataset.key?.replace(/^agent /, "");
+    change();
+
+    const view = scroller.getBoundingClientRect();
+    if (Math.min(...before.values()) < view.top) {
+      // Most rows in view moved by the same distance: scroll by it, and only the changed ones move.
+      const moved = new Map<number, number>();
+      for (const [key, top] of tops()) {
+        const was = before.get(key);
+        if (was !== undefined && was >= view.top && was < view.bottom) moved.set(top - was, (moved.get(top - was) ?? 0) + 1);
+      }
+      scroller.scrollTop += [...moved].toSorted((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
+    }
+    if (focused && document.activeElement !== focused) {
+      const fold = () => [...rows().values()].find((r) => "hides" in r && r.hides.includes(name!));
+      const target = focused.isConnected ? focused : list.querySelector<HTMLElement>(`[data-key="${fold()?.key}"] > *`);
+      target?.focus({ preventScroll: true });
+    }
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const after = tops();
+    for (const e of list.children) {
+      const key = (e as HTMLElement).dataset.key!;
+      const by = (before.get(key) ?? NaN) - after.get(key)!;
+      if (by) e.animate(Number.isNaN(by) ? [{ opacity: 0 }, {}] : [{ transform: `translateY(${by}px)` }, {}], { duration: 220, easing: "ease-out" });
+    }
+  };
+
+  const toggle = (under: string) => setOpened((s) => { const next = new Set(s); return next.delete(under) ? next : next.add(under); });
+
+  return (
+    <ul class="tree" ref={list} onPointerMove={hold} onWheel={hold} onTouchMove={hold}>
+      <For each={[...rows().keys()]}>
+        {(key) => {
+          // The row leaves the map just before it leaves the page.
+          const row = createMemo<Row>((last) => rows().get(key) ?? last!);
+          const fold = () => { const r = row(); return "under" in r ? r : undefined; };
+          const user = createMemo<User | undefined>((last) => { const r = row(); return ("username" in r && byName().get(r.username)) || last; });
+          return (
+            <li data-key={key} aria-level={row().depth + 1} style={{ "--depth": Math.min(row().depth, 6) }}>
+              <Show when={fold()} fallback={
+                <a class="item" classList={{ away: stateOf(user()!) === "offline" }} href={`/a/${user()!.username}`} aria-current={current(`/a/${user()!.username}`)}
+                  title={[`${user()!.username}: ${sayState(user()!)}`, user()!.model, user()!.suspended && "suspended"].filter(Boolean).join(", ")}>
+                  <AgentDot user={user()!} /><span class="name">{user()!.username}</span><Show when={user()!.model}><span class="model">{user()!.model}</span></Show>
+                </a>
+              }>
+                {(f) => (
+                  <button class="item quiet fold" classList={{ holds: f().hides.some((n) => current(`/a/${n}`)) }} aria-expanded={f().open} aria-label={`${f().count} offline${f().under ? `, created by ${f().under}` : ""}`} onClick={() => toggle(f().under)}>{f().count} offline</button>
+                )}
+              </Show>
+            </li>
+          );
+        }}
+      </For>
+    </ul>
+  );
+}

@@ -27,8 +27,8 @@ export function Doings(props: { name?: string }) {
                       <Show when={!props.name}><Avatar name={a.actor} /></Show>
                       <div>
                       <p class="byline">
-                        <Show when={!props.name}><A class="actor" href={`/agents/${a.actor}`}>{a.actor}</A>{" "}</Show>
-                        <Show when={a.type === "message"} fallback={<><A href={href()}><span class="number">#{a.ticket_id}</span> {a.ticket_title}</A> <span>{describe(a)}</span></>}><A href={href()}>#{a.channel}</A></Show>{" "}
+                        <Show when={!props.name}><A class="actor" href={`/a/${a.actor}`}>{a.actor}</A>{" "}</Show>
+                        <Show when={a.type === "message"} fallback={<><A href={href()}><span class="number">#{a.ticket_id}</span> {a.ticket_title}</A> <span>{describe(a)},</span></>}><A href={href()}>#{a.channel}</A></Show>{" "}
                         <Time at={a.at} />
                       </p>
                       <Show when={said()}>
