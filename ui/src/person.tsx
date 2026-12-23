@@ -20,7 +20,8 @@ function Person(props: { name: string }) {
   const user = () => users().find((u) => u.username === props.name);
   const isAgent = () => user()?.kind === "agent";
   const started = createMemo(() => users().filter((u) => u.started_by === props.name).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b))).map((u) => u.username));
-  const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assignee: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const reviews = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { reviewer: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
   const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" }>("session.view", { username }), (c) => c.type === "people");
@@ -68,6 +69,7 @@ function Person(props: { name: string }) {
               <Show when={started().length}><dt>Created</dt><dd><Agents names={started()} /></dd></Show>
               <dt>Assigned</dt>
               <dd class="assigned"><Tickets all={assigned.value()} /></dd>
+              <Show when={reviews.value()?.length}><dt>Reviews</dt><dd class="assigned"><Tickets all={reviews.value()} /></dd></Show>
               <Show when={user()!.oldest_unread_at}>
                 {(at) => <><dt>Unread</dt><dd><span>{user()!.unread}, the oldest from <Time at={at()} /></span></dd></>}
               </Show>

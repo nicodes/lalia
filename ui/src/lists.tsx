@@ -1,6 +1,7 @@
 import { A, useSearchParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
 import { all, call, type Board, type Hit, type Page, type Ticket } from "./api";
+import { Crews } from "./crew";
 import { toComment, toMessage } from "./links";
 import { live } from "./live";
 import { allTags, TagField, useTagFilter } from "./tags";
@@ -26,17 +27,17 @@ export async function some<T>(pages: number, op: string, args: object): Promise<
 /** Tickets on every board, narrowed by tags, board and assignee. */
 export function TicketsPage() {
   const { users } = useSession();
-  const [params, setParams] = useSearchParams<{ board?: string; assignee?: string; archived?: string }>();
+  const [params, setParams] = useSearchParams<{ board?: string; assignee?: string; reviewer?: string; open?: string; archived?: string }>();
   const filter = useTagFilter();
   const [pages, setPages] = createSignal(1);
   const boards = live(() => 1, async () => (await Promise.all([false, true].map((archived) => all<Board>("board.list", { archived })))).flat(), (c) => c.type === "board");
   const tags = allTags(() => params.board);
-  const tickets = live(() => JSON.stringify({ board: params.board, assignee: params.assignee, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
+  const tickets = live(() => JSON.stringify({ board: params.board, assignee: params.assignee, reviewer: params.reviewer, open: params.open, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
     some<Ticket>(pages(), "ticket.list", {
       board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
-      assign: params.assignee && params.assignee !== "-" ? params.assignee : null, unassigned: params.assignee === "-", archived: !!params.archived,
+      assignee: params.assignee && params.assignee !== "-" ? params.assignee : null, reviewer: params.reviewer ?? null, unassigned: params.assignee === "-" || null, archived: !!params.archived, finished: params.open ? false : null,
     }), (c) => c.type === "ticket" || c.type === "board" || c.type === "redacted");
-  createEffect(on([() => params.board, () => params.assignee, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
+  createEffect(on([() => params.board, () => params.assignee, () => params.reviewer, () => params.open, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
   return (
     <ListPage title="Tickets" about="On every board, by tag.">
       <div class="create">
@@ -48,9 +49,14 @@ export function TicketsPage() {
           <option value="">Any assignee</option><option value="-" selected={params.assignee === "-"}>Unassigned</option>
           <For each={users().filter((u) => u.kind === "agent")}>{(u) => <option value={u.username} selected={u.username === params.assignee}>Assigned to {u.username}</option>}</For>
         </select>
+        <select aria-label="Reviewer" onChange={(e) => setParams({ reviewer: e.currentTarget.value || undefined })}>
+          <option value="">Any reviewer</option>
+          <For each={users().filter((u) => u.kind === "agent")}>{(u) => <option value={u.username} selected={u.username === params.reviewer}>Reviewed by {u.username}</option>}</For>
+        </select>
         <div class="switch" role="group" aria-label="Show">
-          <button aria-pressed={!params.archived} onClick={() => setParams({ archived: undefined })}>Current</button>
-          <button aria-pressed={!!params.archived} onClick={() => setParams({ archived: "1" })}>Archived</button>
+          <button aria-pressed={!params.archived && !params.open} onClick={() => setParams({ archived: undefined, open: undefined })}>Current</button>
+          <button aria-pressed={!!params.open} title="Without the finished tickets" onClick={() => setParams({ archived: undefined, open: "1" })}>Open</button>
+          <button aria-pressed={!!params.archived} onClick={() => setParams({ archived: "1", open: undefined })}>Archived</button>
         </div>
       </div>
       <Show when={!filter.chosen().length && !params.archived && tags.value()?.length}>
@@ -68,7 +74,8 @@ export function TicketsPage() {
                   <li><A href={`/t/${t.id}`}>
                     <b><span class="number">#{t.id}</span> {t.title}</b>
                     <span class="tags"><For each={t.tags}>{(tag) => <span class="tag">{tag}</span>}</For></span>
-                    <small>{t.board}, {t.column}{t.assignee ? `, assigned to ${t.assignee}` : ""}</small>
+                    <small>{t.board}, {t.column}</small>
+                    <Crews ticket={t} named />
                   </A></li>
                 )}
               </For>

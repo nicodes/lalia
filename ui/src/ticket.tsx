@@ -1,6 +1,7 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
+import { People } from "./crew";
 import { toComment } from "./links";
 import { live } from "./live";
 import { WorkFacts } from "./work";
@@ -15,7 +16,7 @@ export function TicketPage() {
   const mine = (c: { type: string; id?: number }) => (c.type === "ticket" && c.id === id()) || c.type === "redacted";
   const ticket = live(id, (id) => call<Ticket>("ticket.view", { id }), (c) => mine(c) || c.type === "board");
   const comments = live(id, (id) => all<Comment>("ticket.comments", { id }), mine);
-  const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), mine);
+  const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), (c) => mine(c) || c.type === "board");
   const board = live(() => ticket.value()?.board_id, (id) => call<Board>("board.view", { board: String(id) }), (c) => c.type === "board");
 
   // Go to the comment of the address, wherever it is now.
@@ -48,10 +49,10 @@ export function TicketPage() {
           <span class="number">#{t().id}</span>
           <span class="spacer" />
           <CopyLink path={`/t/${t().id}`} />
-          <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignee && !fixed())}>
+          <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignees.length && !fixed())}>
             <Menu label="More actions">
-              <Show when={me().admin && !fixed() && t().assignee}>
-                <button onClick={() => { const reason = prompt(`Take this ticket away from ${t().assignee}? You can give a reason.`); if (reason !== null) void act("admin.release", { reason: reason.trim() || null }); }}>Force release</button>
+              <Show when={me().admin && !fixed()}>
+                <For each={t().assignees}>{(name) => <button onClick={() => { const reason = prompt(`Take this ticket away from ${name}? You can give a reason.`); if (reason !== null) void act("admin.release", { username: name, reason: reason.trim() || null }); }}>Take away from {name}</button>}</For>
               </Show>
               <Show when={mayRedact() && !t().redacted_at}><button class="danger" onClick={() => confirm(REDACT_WARNING) && act("admin.redact", { kind: "ticket" })}>Redact</button></Show>
             </Menu>
@@ -97,10 +98,12 @@ export function TicketPage() {
                   <For each={t().tags}>{(tag) => <A class="tag" href={`${t().archived_at ? `/tickets?archived=1&board=${t().board_id}&` : `/b/${t().board_id}?`}tags=${encodeURIComponent(tag)}`} title="Show tickets with this tag">{tag}</A>}</For>
                 </dd>
               </Show>
-              <dt>Assignee</dt>
-              <dd>
-                <Show when={t().assignee} fallback="Nobody">{(name) => <A class="person" href={`/a/${name()}`}><Avatar name={name()} />{name()}</A>}</Show>
-              </dd>
+              <dt>{t().assignees.length === 1 ? "Assignee" : "Assignees"}</dt>
+              <dd><Show when={t().assignees.length} fallback="Nobody"><People names={t().assignees} /></Show></dd>
+              <Show when={t().reviewers.length}>
+                <dt>{t().reviewers.length === 1 ? "Reviewer" : "Reviewers"}</dt>
+                <dd class="reviewers"><People names={t().reviewers} /></dd>
+              </Show>
               <Show when={!t().redacted_at}>
                 <WorkFacts ticket={t().id} />
               </Show>
@@ -109,7 +112,7 @@ export function TicketPage() {
             </dl>
             <h2>History</h2>
             <ol class="history">
-              <For each={history.value()}>{(e) => <li><b>{e.actor}</b> {describe(e)} <Time at={e.created_at} /></li>}</For>
+              <For each={history.value()}>{(e) => <li><b>{e.actor}</b> {describe(e)}, <Time at={e.created_at} /></li>}</For>
             </ol>
           </aside>
         </div>
@@ -118,10 +121,21 @@ export function TicketPage() {
   );
 }
 
-export function describe(e: Pick<TicketEvent, "type" | "data">): string {
+const names = (all: string[]) => (all.length > 1 ? `${all.slice(0, -1).join(", ")} and ${all.at(-1)}` : all[0] ?? "");
+/** Who came and who went. One that changes only itself needs no name. */
+const changed = (d: Record<string, string[]>, actor: string, add: string, remove: string, added = "", removed = "") => {
+  const [came, went] = [d.added ?? [], d.removed ?? []];
+  const itself = (list: string[]) => list.length === 1 && list[0] === actor;
+  return [
+    came.length && (itself(came) ? (added ? "will review it" : "took it") : `${add} ${names(came)}${added}`),
+    went.length && (itself(went) ? (removed ? "no longer reviews it" : "released it") : `${remove} ${names(went)}${removed}`),
+  ].filter(Boolean).join(" and ") || "changed nothing";
+};
+
+export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string }): string {
   const d = e.data as Record<string, string & string[]>;
   switch (e.type) {
-    case "created": return d.assignee ? `created it for ${d.assignee}` : "created it";
+    case "created": { const who = d.assignees ?? (d.assignee ? [d.assignee] : []); return ["created it", who.length && ` for ${names(who)}`, d.reviewers?.length && ` and asked ${names(d.reviewers)} to review it`].filter(Boolean).join(""); }
     case "updated": return `edited the ${d.fields!.join(" and ")}`;
     case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`;
     case "claimed": return "claimed it";
@@ -134,6 +148,11 @@ export function describe(e: Pick<TicketEvent, "type" | "data">): string {
     }
     case "work_set": return `linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`;
     case "work_cleared": return "removed the branch and PR";
+    case "assignees_changed":
+      // Its actor is the one who was removed.
+      if (d.automatic) return "is no longer an assignee, since people only read";
+      return changed(d, e.actor, "assigned", "took it from") + (d.reason ? `: ${d.reason}` : "");
+    case "reviewers_changed": return changed(d, e.actor, "asked", "removed", " to review it", " as a reviewer");
     case "archived": return "archived it";
     case "restored": return "restored it";
     case "commented": return "commented";
