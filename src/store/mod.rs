@@ -32,7 +32,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 12;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -256,8 +256,8 @@ impl Store {
         if version < 11 {
             tx.execute_batch(include_str!("migrations/0011_agent_states.sql"))?;
         }
-        if version < 13 {
-            tx.execute_batch(include_str!("migrations/0013_finished_columns.sql"))?;
+        if version < 12 {
+            tx.execute_batch(include_str!("migrations/0012_finished_columns.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
