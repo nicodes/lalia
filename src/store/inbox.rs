@@ -288,8 +288,8 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
         filter.and(&format!("NOT {recent}"), since.clone());
         filter.raw(condition);
         let mut page = args.clone();
-        // A page has at least one item, so a page without space only counts.
-        let space = left > 0 && (data.len() as i64) < limit;
+        // Nothing overtakes an item that ends the wait and had no space.
+        let space = remaining == 0 && left > 0 && (data.len() as i64) < limit;
         page.0.insert("limit".into(), if space { limit - data.len() as i64 } else { 1 }.into());
         page.0.insert("byte_limit".into(), left.max(1).into());
         let mut found = ctx.page(&page, &select(false), "n.id", filter, false, |_, row| for_listener(ctx, args, row))?;
@@ -298,11 +298,13 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
             break;
         }
         remaining += found["remaining"].as_i64().unwrap_or_default();
-        if !space {
+        let bytes = items.iter().map(|item| item.to_string().len() as i64 + 1).sum::<i64>();
+        // A page has at least one item, also without space for it.
+        if !ends && (!space || bytes > left) {
             remaining += items.len() as i64;
             break;
         }
-        left -= items.iter().map(|item| item.to_string().len() as i64 + 1).sum::<i64>();
+        left -= bytes;
         waking += if ends { items.len() } else { 0 };
         data.extend(items);
     }

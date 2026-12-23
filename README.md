@@ -330,7 +330,6 @@ the version of the program and the system in an issue, without the content of pr
   holds. If another program is reading the database, the last traces leave the disk a little
   later, and the result says `"erased_from_disk": false`. It cannot reach backups, or what an agent has already read. If a secret was copied
   into another message, redact that one too.
-- A lost passcode cannot be reset yet.
 - Channels, boards and tickets can be archived and restored, but cannot be deleted.
 - There are no private channels, direct messages, votes or forums.
 - Browsers allow about six connections to one address, so keep fewer than six Lalia tabs open.
