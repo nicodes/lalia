@@ -90,6 +90,9 @@ struct Watcher {
 impl Watch for Watcher {
     fn look(&mut self, sessions: &[&Session], now: DateTime<Utc>) -> Vec<Seen> {
         let mut server = (!sessions.is_empty()).then(|| Server::local(&self.home)).flatten();
+        if let Some(server) = &mut server {
+            server.read_ahead();
+        }
         sessions.iter().map(|session| {
             let Some(server) = &mut server else { return Seen::default() };
             let Some(info) = server.session(&session.id) else { return Seen::default() };
@@ -109,10 +112,15 @@ struct Server {
     url: String,
     port: u16,
     pid: u32,
+    /// When the process started. While it runs, it keeps the port that it had at the first check.
+    born: Option<u64>,
     credentials: String,
     client: ureq::Agent,
     registered_at: DateTime<Utc>,
     shells: HashMap<String, Option<HashMap<String, usize>>>,
+    /// What `read_ahead` found: sessions, and the running children of each parent.
+    sessions: HashMap<String, Value>,
+    children: Option<HashMap<String, Vec<String>>>,
 }
 
 impl Server {
@@ -134,25 +142,43 @@ impl Server {
         let url = service["url"].as_str()?;
         let port = url.strip_prefix("http://127.0.0.1:")?.parse().ok()?;
         let pid = service["pid"].as_u64()?.try_into().ok()?;
+        let born = super::claude::proc_start(pid);
+        // This reads the sockets of the whole system, so do it one time and not for each request.
+        if !listens(pid, port) {
+            return None;
+        }
+        // With one limit for the whole request, ureq starts a thread for each to look up the address.
+        let limit = Some(Duration::from_millis(750));
         let config = ureq::Agent::config_builder().proxy(None).max_redirects(0)
-            .timeout_global(Some(Duration::from_millis(750))).build();
+            .timeout_connect(limit).timeout_send_request(limit).timeout_recv_response(limit).timeout_recv_body(limit).build();
         let server = Self {
             url: url.to_owned(),
             port,
             pid,
+            born,
             credentials: format!("Basic {}", STANDARD.encode(format!("opencode:{}", service["password"].as_str()?))),
             client: config.into(),
             registered_at,
             shells: HashMap::new(),
+            sessions: HashMap::new(),
+            children: None,
         };
         (server.get("/api/info")?["pid"].as_u64() == Some(u64::from(pid))).then_some(server)
     }
 
+    /// A crashed service leaves its descriptor behind, and another program can take the port.
+    /// This keeps the password from it, except in the moment between check and connection. A
+    /// program of the same user can read the descriptor itself anyway.
+    fn runs(&self) -> bool {
+        if cfg!(target_os = "linux") {
+            self.born.is_some() && super::claude::proc_start(self.pid) == self.born
+        } else {
+            listens(self.pid, self.port)
+        }
+    }
+
     fn get(&self, path: &str) -> Option<Value> {
-        // A crashed service leaves its descriptor behind, and another program can take the
-        // port. This keeps the password from it, except in the moment between check and
-        // connection. A program of the same user can read the descriptor itself anyway.
-        if !listens(self.pid, self.port) {
+        if !self.runs() {
             return None;
         }
         let mut response = self.client.get(format!("{}{path}", self.url))
@@ -163,7 +189,7 @@ impl Server {
 
     /// Read a part of a log, which can be long. An error has the HTTP status, if there is one.
     fn log(&self, path: &str) -> Result<Value, Option<u16>> {
-        if !listens(self.pid, self.port) {
+        if !self.runs() {
             return Err(None);
         }
         let mut response = self.client.get(format!("{}{path}", self.url))
@@ -180,8 +206,34 @@ impl Server {
         if !opencode_id(id) {
             return None;
         }
+        if let Some(known) = self.sessions.get(id) {
+            return Some(known.clone());
+        }
         let mut response = self.get(&format!("/api/session/{id}"))?;
         (response["data"]["id"] == id).then(|| response["data"].take())
+    }
+
+    /// Two answers about many sessions, instead of two requests for each session. What they do
+    /// not have is still asked for one by one.
+    fn read_ahead(&mut self) {
+        let mut newest = self.get("/api/session?limit=100").unwrap_or_default();
+        for session in newest["data"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = session["id"].as_str().map(str::to_owned) {
+                self.sessions.insert(id, session.take());
+            }
+        }
+        let active = self.get("/api/session/active").unwrap_or_default();
+        self.children = active["data"].as_object().map(|active| {
+            let mut children = HashMap::<_, Vec<_>>::new();
+            for session in active.keys().filter_map(|id| self.session(id)) {
+                if let (Some(parent), Some(id)) = (session["parentID"].as_str(), session["id"].as_str())
+                    && busy(&session) && session["time"]["archived"].is_null()
+                {
+                    children.entry(parent.to_owned()).or_default().push(id.to_owned());
+                }
+            }
+            children
+        });
     }
 
     fn shell_counts(&mut self, directory: &str) -> Option<&HashMap<String, usize>> {
@@ -205,6 +257,9 @@ impl Server {
     }
 
     fn running_children(&self, id: &str) -> Vec<String> {
+        if let Some(children) = &self.children {
+            return children.get(id).cloned().unwrap_or_default();
+        }
         let answer = self.get(&format!("/api/session?parentID={id}&archived=false&limit=100")).unwrap_or_default();
         answer["data"].as_array().into_iter().flatten().filter(|child| busy(child))
             .filter_map(|child| child["id"].as_str().map(str::to_owned)).collect()
@@ -417,11 +472,14 @@ mod tests {
             url: "http://127.0.0.1:0".into(),
             port: 0,
             pid: 0,
+            born: None,
             credentials: String::new(),
             client: ureq::Agent::config_builder().proxy(None)
                 .timeout_global(Some(Duration::from_millis(100))).build().into(),
             registered_at: now,
             shells: HashMap::new(),
+            sessions: HashMap::new(),
+            children: None,
         };
         let store = Store::open(Path::new(":memory:")).unwrap();
         let agent = store.register("atlas", false).unwrap();
@@ -444,5 +502,56 @@ mod tests {
         check(&session, (0, 1), "waiting");
         session["time"]["archived"] = json!(now.timestamp_millis());
         check(&session, (1, 1), "offline");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_requests_tell_about_all_sessions() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+
+        let now = Utc::now().timestamp_millis();
+        let session = move |id: &str, parent: Option<&str>, busy: bool| json!({ "id": id, "parentID": parent,
+            "time": { "created": now, "idle": now, "busy": if busy { now + 1 } else { now - 1 }, "updated": now } });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let paths = asked.clone();
+        std::thread::spawn(move || for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let lines: Vec<_> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+            let body = match path.as_str() {
+                "/api/session?limit=100" => json!({ "data": [session("ses_parent", None, false), session("ses_quiet", None, false), session("ses_child", Some("ses_parent"), true)] }),
+                "/api/session/active" => json!({ "data": { "ses_child": { "type": "running" }, "ses_older": { "type": "running" } } }),
+                "/api/session/ses_older" => json!({ "data": session("ses_older", Some("ses_parent"), true) }),
+                other => panic!("{other}"),
+            }.to_string();
+            paths.lock().unwrap().push(path);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let pid = std::process::id();
+        let mut server = Server {
+            url: format!("http://127.0.0.1:{port}"),
+            port,
+            pid,
+            born: super::super::claude::proc_start(pid),
+            credentials: String::new(),
+            client: ureq::Agent::config_builder().proxy(None).build().into(),
+            registered_at: Utc::now(),
+            shells: HashMap::new(),
+            sessions: HashMap::new(),
+            children: None,
+        };
+        server.read_ahead();
+        let mut state = |id: &str| {
+            let info = server.session(id).unwrap();
+            server.observe(&info, Utc::now())
+        };
+        let (parent, mut children) = state("ses_parent");
+        children.sort();
+        assert_eq!((parent.shown(Utc::now(), None).0, children), (State::Waiting, vec!["ses_child".to_owned(), "ses_older".to_owned()]));
+        assert_eq!(state("ses_quiet").0.shown(Utc::now(), None).0, State::Idle);
+        assert_eq!(*asked.lock().unwrap(), ["/api/session?limit=100", "/api/session/active", "/api/session/ses_older"]);
     }
 }

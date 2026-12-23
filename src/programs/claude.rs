@@ -503,7 +503,7 @@ impl Watch for Watcher {
             });
             let log = self.logs.entry(session.clone()).or_default();
             let state = match owners.get(&location.main) {
-                Some(owner) if owner.alive() => {
+                Some(owner) if owner.alive => {
                     if !file.as_mut().is_some_and(|file| log.update(file, owner).is_ok()) {
                         *log = Replay::default();
                     }
@@ -530,18 +530,17 @@ impl Watch for Watcher {
 struct Owner {
     pid: u32,
     proc_start: u64,
+    /// At the start of this look. All sessions of one process ask, so it is read one time.
+    alive: bool,
     born: Option<DateTime<Utc>>,
     status: Option<String>,
     status_at: Option<DateTime<Utc>>,
 }
 
 impl Owner {
-    pub fn alive(&self) -> bool {
-        proc_start(self.pid) == Some(self.proc_start)
-    }
-
+    /// The process, after its record is gone.
     pub fn without_status(&self) -> Self {
-        Self { status: None, status_at: None, ..self.clone() }
+        Self { alive: proc_start(self.pid) == Some(self.proc_start), status: None, status_at: None, ..self.clone() }
     }
 
     fn fallback(&self, now: DateTime<Utc>) -> Observation {
@@ -583,11 +582,12 @@ fn owners(home: &Path) -> HashMap<String, Owner> {
         }
         let owner = Owner {
             pid, proc_start,
+            alive: self::proc_start(pid) == Some(proc_start),
             born: millis(&record["sessionSince"]).or_else(|| millis(&record["startedAt"])),
             status: record["status"].as_str().map(str::to_owned),
             status_at: millis(&record["statusUpdatedAt"]),
         };
-        let priority = |o: &Owner| (o.alive(), o.born);
+        let priority = |o: &Owner| (o.alive, o.born);
         if owners.get(session).is_none_or(|old| priority(&owner) > priority(old)) {
             owners.insert(session.to_owned(), owner);
         }
@@ -629,9 +629,6 @@ impl Replay {
     }
 
     pub fn observation(&self, owner: &Owner, child: bool, meta: Option<&(Value, DateTime<Utc>)>, now: DateTime<Utc>) -> Observation {
-        if !owner.alive() {
-            return Observation::new(State::Offline, now);
-        }
         if child && let Some((meta, at)) = meta && meta["finished"] == true && self.at.is_none_or(|last| last <= *at) {
             return Observation::closed_child(*at, self.commands.len(), self.agent_count);
         }
