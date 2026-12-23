@@ -43,6 +43,8 @@ pub(crate) struct Observation {
     while_listening: Option<Reading>,
     /// Idle OpenCode sessions can outlive the client that was using them.
     pub inactive_after: Option<DateTime<Utc>>,
+    commands: usize,
+    agents: usize,
 }
 
 impl Observation {
@@ -51,6 +53,8 @@ impl Observation {
             reading: Reading { state, since: at, waiting_for: None, is_guess: false },
             while_listening: None,
             inactive_after: None,
+            commands: 0,
+            agents: 0,
         }
     }
 
@@ -63,18 +67,43 @@ impl Observation {
         if commands == 0 && agents == 0 {
             return Self::new(State::Idle, at);
         }
-        let count = |n, one, many| (n != 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
         let mut observation = Self::new(State::Waiting, at);
-        observation.reading.waiting_for = Some([
-            count(commands, "background command", "background commands"),
-            count(agents, "subagent", "subagents"),
-        ].into_iter().flatten().collect::<Vec<_>>().join(", "));
+        (observation.commands, observation.agents) = (commands, agents);
+        observation.reading.waiting_for = Some(observation.waiting_for(None));
         observation
     }
 
+    fn waiting_for(&self, names: Option<&str>) -> String {
+        let count = |n, one, many| (n != 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+        let agents = count(self.agents, "subagent", "subagents")
+            .map(|text| names.map_or_else(|| text.clone(), |names| format!("{text} ({names})")));
+        [count(self.commands, "background command", "background commands"), agents]
+            .into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn works(&self) -> bool {
+        self.reading.state == State::Working || self.reading.state == State::Waiting
+    }
+
+    /// Name the subagents only when an account is known for each of them.
+    pub fn name_agents(&mut self, names: &[String]) {
+        if self.agents == 0 || names.len() != self.agents {
+            return;
+        }
+        let text = self.waiting_for(Some(&names.join(", ")));
+        for reading in [Some(&mut self.reading), self.while_listening.as_mut()].into_iter().flatten() {
+            if reading.state == State::Waiting {
+                reading.waiting_for = Some(text.clone());
+            }
+        }
+    }
+
     pub fn closed_child(at: DateTime<Utc>, commands: usize, agents: usize) -> Self {
+        let resting = Self::resting(at, commands, agents);
         Self {
-            while_listening: Some(Self::resting(at, commands, agents).reading),
+            while_listening: Some(resting.reading),
+            commands,
+            agents,
             ..Self::new(State::Offline, at)
         }
     }

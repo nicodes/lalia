@@ -87,12 +87,45 @@ pub(super) fn owners(home: &Path) -> HashMap<String, Owner> {
     owners
 }
 
+/// What an open tool call does to the turn that made it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Call {
+    Work,
+    /// A subagent does the work; its caller only waits for it.
+    Agent,
+    /// A Lalia listener. `only` means that the command does nothing else.
+    Listener { only: bool },
+}
+
+impl Call {
+    pub fn shell(command: &str) -> Self {
+        match listener(command) {
+            Some(only) => Self::Listener { only },
+            None => Self::Work,
+        }
+    }
+
+    /// The subagents that an open turn waits for, or none if any of its calls does work.
+    pub fn blocked_on(calls: impl Iterator<Item = Self>) -> Option<usize> {
+        let (mut open, mut agents) = (0, 0);
+        for call in calls {
+            match call {
+                Self::Agent => agents += 1,
+                Self::Listener { only: true } => {}
+                Self::Work | Self::Listener { only: false } => return None,
+            }
+            open += 1;
+        }
+        (open != 0).then_some(agents)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Log {
     offset: u64,
     epoch: Option<(u32, u64, Option<DateTime<Utc>>)>,
     turn: Option<(bool, DateTime<Utc>)>,
-    tools: HashMap<String, bool>, // tool use ID => Lalia listener
+    tools: HashMap<String, Call>, // by tool use ID
     /// Projection records can put a result before its tool call.
     results: HashSet<String>,
     commands: HashMap<String, Option<String>>, // task ID => tool use ID, if known
@@ -127,7 +160,10 @@ impl Log {
             return Observation::closed_child(*at, self.commands.len(), self.agent_count);
         }
         match self.turn.filter(|(_, at)| child || owner.born.is_none_or(|born| *at >= born)) {
-            Some((true, at)) => Observation::new(State::Working, at),
+            Some((true, at)) => match Call::blocked_on(self.tools.values().copied()) {
+                Some(agents) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count + agents),
+                None => Observation::new(State::Working, at),
+            },
             Some((false, at)) if child => Observation::closed_child(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             Some((false, at)) => Observation::resting(self.at.unwrap_or(at), self.commands.len(), self.agent_count),
             None if child => Observation::new(State::Offline, now).guess(),
@@ -183,12 +219,16 @@ impl Log {
                 let mut new_call = false;
                 for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                     let Some(id) = block["id"].as_str() else { continue };
-                    let listener = block["name"] == "Bash" && block["input"]["command"].as_str().is_some_and(lalia_listener);
-                    if listener {
+                    let kind = match block["name"].as_str() {
+                        Some("Agent" | "Task") => Call::Agent,
+                        Some("Bash") => block["input"]["command"].as_str().map_or(Call::Work, Call::shell),
+                        _ => Call::Work,
+                    };
+                    if matches!(kind, Call::Listener { .. }) {
                         self.commands.retain(|_, call| call.as_deref() != Some(id));
                     }
                     if !self.results.contains(id) {
-                        self.tools.insert(id.to_owned(), listener);
+                        self.tools.insert(id.to_owned(), kind);
                         new_call = true;
                     }
                 }
@@ -243,7 +283,7 @@ impl Log {
     fn result(&mut self, block: &Value) -> bool {
         let Some(id) = block["tool_use_id"].as_str() else { return false };
         self.results.insert(id.to_owned());
-        self.tools.remove(id).unwrap_or(false)
+        matches!(self.tools.remove(id), Some(Call::Listener { .. }))
     }
 
     fn background(&mut self, result: &Value, call: Option<&str>, listener: bool, at: DateTime<Utc>) {
@@ -292,6 +332,15 @@ fn terminal(status: Option<&str>) -> bool {
 }
 
 pub(super) fn lalia_listener(command: &str) -> bool {
+    listener(command).is_some()
+}
+
+/// Whether the last simple command listens for notifications, and if so, whether
+/// the commands before it only call Lalia too.
+fn listener(command: &str) -> Option<bool> {
+    static LALIA: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"^(?:exec[[:blank:]]+)?(?:[A-Za-z_][A-Za-z_0-9]*=[^[:space:];&|]+[[:blank:]]+)*(?:[^[:space:];&|]+/)?lalia(?:[[:blank:]]|$)"#,
+    ).expect("command pattern"));
     static LISTENER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r#"^[[:blank:]]*(?:exec[[:blank:]]+)?(?:[A-Za-z_][A-Za-z_0-9]*=[^[:space:];&|]+[[:blank:]]+)*(?:[^[:space:];&|]+/)?lalia(?:[[:blank:]]+--as(?:=|[[:blank:]]+)[^[:space:];&|]+)?[[:blank:]]+(?:wait|listen)(?:[[:blank:]]|$)"#,
     ).expect("listener pattern"));
@@ -301,6 +350,7 @@ pub(super) fn lalia_listener(command: &str) -> bool {
     let mut substitutions = Vec::new();
     let mut start = 0;
     let mut last = "";
+    let mut only = true;
     while let Some((index, byte)) = bytes.next() {
         match (quote, byte) {
             (Some(b'\''), b'\'') => quote = None,
@@ -319,6 +369,7 @@ pub(super) fn lalia_listener(command: &str) -> bool {
             (None, b';' | b'&' | b'|' | b'\n') if substitutions.is_empty() => {
                 let part = command[start..index].trim();
                 if !part.is_empty() {
+                    only &= LALIA.is_match(part);
                     last = part;
                 }
                 start = index + 1;
@@ -330,7 +381,7 @@ pub(super) fn lalia_listener(command: &str) -> bool {
     if !part.is_empty() {
         last = part;
     }
-    quote.is_none() && substitutions.is_empty() && LISTENER.is_match(last)
+    (quote.is_none() && substitutions.is_empty() && LISTENER.is_match(last)).then_some(only)
 }
 
 pub(super) fn parent(meta: &Value) -> Option<Option<String>> {
@@ -343,7 +394,18 @@ pub(super) fn parent(meta: &Value) -> Option<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::lalia_listener;
+    use super::{Call, lalia_listener};
+
+    #[test]
+    fn a_turn_waits_only_if_no_open_call_does_work() {
+        let blocked = |calls: &[Call]| Call::blocked_on(calls.iter().copied());
+        let listening = Call::shell("lalia --as atlas ticket view 4; lalia --as atlas wait");
+        assert_eq!(blocked(&[]), None, "the model writes");
+        assert_eq!(blocked(&[Call::Agent, listening, Call::Agent]), Some(2));
+        assert_eq!(blocked(&[listening]), Some(0));
+        assert_eq!(blocked(&[Call::Agent, Call::shell("make build")]), None);
+        assert_eq!(blocked(&[Call::shell("make build && lalia --as atlas wait")]), None, "the build comes first");
+    }
 
     #[test]
     fn counts_only_the_last_simple_command_when_excluding_a_listener() {

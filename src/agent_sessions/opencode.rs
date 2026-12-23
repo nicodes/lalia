@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
-use super::claude::{lalia_listener, millis};
+use super::claude::{Call, lalia_listener, millis};
 use crate::files::open_at_read;
 use crate::store::presence::{Observation, State};
 use crate::transcripts::{known_id, small_json};
@@ -95,6 +95,20 @@ impl Server {
         Some(answer["data"].as_array()?.iter().filter(|child| busy(child)).count())
     }
 
+    fn background(&mut self, session: &Value, projected: (usize, usize)) -> (usize, usize) {
+        let id = session["id"].as_str().expect("verified OpenCode session");
+        let commands = session["location"]["directory"].as_str()
+            .and_then(|dir| self.shell_counts(dir)).map_or(projected.0, |counts| counts.get(id).copied().unwrap_or(0).max(projected.0));
+        let children = self.running_children(id).map_or(projected.1, |count| count.max(projected.1));
+        (commands, children)
+    }
+
+    /// Since when an open turn only waits, and for how many subagent calls.
+    fn blocked_turn(&self, session: &Value) -> Option<(DateTime<Utc>, usize)> {
+        let id = session["id"].as_str()?;
+        blocked_step(&self.get(&format!("/api/session/{id}/message?type=assistant&order=desc&limit=1"))?["data"][0])
+    }
+
     pub fn observe(&mut self, session: &Value, projected: (usize, usize), now: DateTime<Utc>) -> Observation {
         let time = &session["time"];
         if let Some(at) = millis(&time["archived"]) {
@@ -105,13 +119,15 @@ impl Server {
             if at < self.registered_at - TimeDelta::seconds(5) {
                 return Observation::new(State::Offline, self.registered_at).guess();
             }
-            return Observation::new(State::Working, at);
+            let Some((since, called)) = self.blocked_turn(session) else {
+                return Observation::new(State::Working, at);
+            };
+            // A subagent call can return before its child ends, so count the children.
+            let (commands, children) = self.background(session, projected);
+            return Observation::resting(since.max(at), commands, children.max(called));
         }
         let at = millis(&time["idle"]).or_else(|| millis(&time["created"])).unwrap_or(now);
-        let id = session["id"].as_str().expect("verified OpenCode session");
-        let commands = session["location"]["directory"].as_str()
-            .and_then(|dir| self.shell_counts(dir)).map_or(projected.0, |counts| counts.get(id).copied().unwrap_or(0).max(projected.0));
-        let children = self.running_children(id).map_or(projected.1, |count| count.max(projected.1));
+        let (commands, children) = self.background(session, projected);
         if commands != 0 || children != 0 {
             return Observation::resting(at, commands, children);
         }
@@ -120,6 +136,28 @@ impl Server {
         idle.inactive_after = Some(updated.max(at) + TimeDelta::minutes(30));
         idle
     }
+}
+
+fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, usize)> {
+    // Before `streamed` the model still writes; after `completed` the next step starts.
+    if step["time"]["streamed"].is_null() || !step["time"]["completed"].is_null() {
+        return None;
+    }
+    let mut since = None;
+    let calls = step["content"].as_array()?.iter()
+        .filter(|part| part["type"] == "tool" && !matches!(part["state"]["status"].as_str(), Some("completed" | "error")))
+        .map(|part| {
+            since = since.max(millis(&part["time"]["created"]));
+            match part["name"].as_str() {
+                Some("subagent") => Call::Agent,
+                // It pauses until a background job of the session ends.
+                Some("wait") => Call::Listener { only: true },
+                Some("shell") => part["state"]["input"]["command"].as_str().map_or(Call::Work, Call::shell),
+                _ => Call::Work,
+            }
+        }).collect::<Vec<_>>();
+    let agents = Call::blocked_on(calls.into_iter())?;
+    Some((since?, agents))
 }
 
 fn busy(session: &Value) -> bool {
@@ -144,6 +182,25 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use serde_json::json;
+
+    #[test]
+    fn an_open_step_waits_only_while_its_calls_wait() {
+        let at = Utc::now().timestamp_millis();
+        let call = |name: &str, status: &str, input: Value| json!({ "type": "tool", "id": "call", "name": name,
+            "state": { "status": status, "input": input }, "time": { "created": at } });
+        let step = |time: Value, content: &[Value]| blocked_step(&json!({ "type": "assistant", "time": time, "content": content }))
+            .map(|(since, agents)| (since.timestamp_millis(), agents));
+        let open = json!({ "created": at, "streamed": at });
+        let child = call("subagent", "running", json!({ "agent": "reviewer" }));
+        let listen = call("shell", "running", json!({ "command": "lalia --as atlas wait" }));
+        let build = |status| call("shell", status, json!({ "command": "make build" }));
+        assert_eq!(step(open.clone(), &[child.clone(), build("completed")]), Some((at, 1)));
+        assert_eq!(step(open.clone(), &[listen, call("wait", "running", json!({}))]), Some((at, 0)));
+        assert_eq!(step(open.clone(), &[child.clone(), build("running")]), None);
+        assert_eq!(step(open, &[build("completed")]), None, "the results go back to the model");
+        assert_eq!(step(json!({ "created": at }), std::slice::from_ref(&child)), None, "the model still writes");
+        assert_eq!(step(json!({ "created": at, "streamed": at, "completed": at }), &[child]), None);
+    }
 
     #[test]
     fn an_opencode_child_stays_idle_until_inactive() {

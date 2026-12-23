@@ -113,12 +113,32 @@ impl Monitor {
         for (user, link, start, parent) in parents {
             changed |= resolve_parent(&db, user, link, &start, parent)?;
         }
+        name_children(&db, &mut observations)?;
+        drop(db);
         store.observe_harnesses(observations);
         if changed {
             store.emit(serde_json::json!({ "type": "people" }));
         }
         Ok(())
     }
+}
+
+fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>) -> Res<()> {
+    let mut query = db.prepare("SELECT p.parent_id, u.id, u.name FROM agent_parents p JOIN users u ON u.id = p.user_id
+        WHERE p.parent_id IS NOT NULL ORDER BY u.id")?;
+    let mut names = HashMap::<i64, Vec<String>>::new();
+    for row in query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
+        let (parent, child, name) = row?;
+        if observations.get(&child).is_some_and(Observation::works) {
+            names.entry(parent).or_default().push(name);
+        }
+    }
+    for (parent, names) in names {
+        if let Some(observation) = observations.get_mut(&parent) {
+            observation.name_agents(&names);
+        }
+    }
+    Ok(())
 }
 
 fn linked_accounts(db: &Connection) -> Res<HashMap<i64, Links>> {
@@ -297,12 +317,18 @@ mod tests {
         let observer = w.store.register("observer", false).unwrap();
         let at = w.now - Duration::hours(2);
         w.owner("busy", true);
+        w.append(None, tool(at, "build", "Bash", json!({ "command": "do-work" })));
         w.append(None, tool(at, "agent", "Agent", json!({})));
         w.link(&atlas, None, at);
         w.refresh();
         let working = w.view(&observer, "atlas");
         assert_eq!(working["state"], "working", "a long foreground tool has no time-to-live");
         assert_eq!(working["state_since"], stamp(at));
+        w.append(None, result(at, "build", json!({})));
+        w.refresh();
+        let blocked = w.view(&observer, "atlas");
+        assert_eq!((blocked["state"].as_str(), blocked["waiting_for"].as_str()), (Some("waiting"), Some("1 subagent")),
+            "only the foreground subagent works");
         w.append(None, result(at, "agent", json!({ "agentId": "child", "status": "async_launched", "isAsync": true })));
         let before = at - Duration::hours(2);
         w.append(None, tool(before, "old", "Bash", json!({ "command": "old-job" })));
@@ -373,6 +399,10 @@ mod tests {
         w.refresh();
         assert_eq!(w.view(&parent, "child")["started_by"], "atlas", "choose the account linked when the child started");
         assert_eq!(w.view(&parent, "nested")["started_by"], "child", "a parent can link after its child");
+        w.append(Some("agent-child"), result(at, "bash", json!({})));
+        w.append(Some("agent-child"), tool(at, "spawn", "Agent", json!({})));
+        w.refresh();
+        assert_eq!(w.view(&parent, "child")["waiting_for"], "1 subagent (nested)", "a linked child has a name");
         assert_eq!(w.view(&parent, "nested")["state"], "working");
         for (name, would_be_parent) in [("agent-direct-cycle", "child"), ("agent-indirect-cycle", "nested")] {
             w.append(Some(name), tool(now, "bash", "Bash", json!({})));
