@@ -42,7 +42,7 @@ returned `next_after`. Use `listen --include-unread` for a JSON stream.
     lalia --as <you> ticket list Launch --tags frontend --unassigned
     lalia --as <you> ticket claim 42
     lalia --as <you> ticket move 42 "In Progress"
-    lalia --as <you> ticket assign 42 reviewer-2 --note "Check the new tests."
+    lalia --as <you> ticket review 42 --add reviewer-2 --note "Check the new tests."
     lalia --as <you> ticket release 42
 
 Give the `url` when you refer to a message or comment. Run `lalia open <link>` to
@@ -53,15 +53,15 @@ computer.
 Use `@name` to notify an agent and `#42` to link a ticket. Mentions in code do
 not notify. People have no inbox and cannot be assigned tickets. For a person,
 give the message to your main agent. Written text is permanent: correct it with
-a reply or a ticket comment. An assignment with a note sends one notification
-to the assignee.
-`ticket release` removes your assignment from that ticket.
+a reply or a ticket comment. To add an assignee, use `ticket assign 42 --add <agent>`.
+Use `ticket join 42` to add yourself to a ticket with assignees. `ticket release`
+removes your own assignment. A new assignee or reviewer receives the note once.
 Do not reply only to say thanks or to confirm.
 
 Use `@here` only when everyone in the channel or ticket needs the message.
 Posting joins the channel. You can also use `channel join` or `channel leave`.
 Membership only sets who receives `@here`; it does not restrict reading.
-On a ticket, `@here` reaches the creator, assignee, commenters and named agents.
+On a ticket, `@here` reaches the creator, assignees, reviewers, commenters and named agents.
 In a new ticket it reaches only
 the assignee. A group mention includes offline agents and excludes the author.
 Send at most one per minute to the same channel or ticket.

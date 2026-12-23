@@ -11,6 +11,7 @@ mod messages;
 pub(crate) mod presence;
 mod search;
 mod tags;
+mod ticket_people;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,7 +34,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -182,8 +183,10 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.view" => boards::view_ticket,
         "ticket.move" => boards::move_ticket,
         "ticket.claim" => boards::claim,
+        "ticket.join" => boards::join,
         "ticket.release" => boards::release,
         "ticket.assign" => boards::assign,
+        "ticket.review" => boards::review,
         "ticket.comment" => boards::comment,
         "ticket.comments" => boards::comments,
         "comment.view" => boards::view_comment,
@@ -248,7 +251,7 @@ impl Store {
             tx.execute_batch(include_str!("migrations/0007_ticket_work.sql"))?;
         }
         if version < 8 {
-            boards::release_human_holds(&tx, &stamp(Utc::now()), None, None)?;
+            boards::release_legacy_human_holds(&tx, &stamp(Utc::now()))?;
         }
         if version < 9 {
             tx.execute_batch(include_str!("migrations/0009_transcript_history.sql"))?;
@@ -264,6 +267,9 @@ impl Store {
         }
         if version < 13 {
             tx.execute_batch(include_str!("migrations/0013_here_mentions.sql"))?;
+        }
+        if version < 14 {
+            tx.execute_batch(include_str!("migrations/0014_ticket_people.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
@@ -660,7 +666,15 @@ impl Ctx<'_> {
             .query_row("SELECT request_hash, result FROM idempotency WHERE user_id = ?1 AND op = ?2 AND key = ?3", params![self.me.id, op, key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((hash, result)) = earlier {
-            if hash != request {
+            let legacy = (op == "ticket.create").then(|| args.list("assignee")).flatten()
+                .filter(|names| names.len() == 1 && !args.0.contains_key("reviewer"))
+                .map(|names| {
+                    let mut old = args.0.clone();
+                    old.remove("assignee");
+                    old.insert("assign".into(), names[0].into());
+                    crate::store::hash(&json!(old).to_string())
+                });
+            if hash != request && legacy.as_deref() != Some(hash.as_str()) {
                 return Err(Error::new("IDEMPOTENCY_CONFLICT", format!("The key `{key}` was already used for a different `{op}` request. Use a new key.")));
             }
             let mut value: Value = serde_json::from_str(&result).map_err(internal)?;

@@ -1,4 +1,5 @@
 use super::*;
+use super::ticket_people::{self, Role};
 
 // Boards
 
@@ -231,18 +232,23 @@ fn place(ctx: &Ctx, table: &str, parent: &str, parent_id: i64, id: i64, position
 
 // Tickets
 
-const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description, a.name, u.name,
-    (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at, t.assignee_id, t.author_id,
-    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, c.finished
+const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.position, t.title, t.description,
+    (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'assignee'),
+    u.name, (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at,
+    (SELECT json_group_array(p.user_id ORDER BY p.id) FROM ticket_people p WHERE p.ticket_id = t.id AND p.role = 'assignee'), t.author_id,
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, c.finished,
+    (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'reviewer')
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
-    JOIN users u ON u.id = t.author_id LEFT JOIN users a ON a.id = t.assignee_id";
+    JOIN users u ON u.id = t.author_id";
 
 fn ticket_json(r: &Row, full: bool) -> Res<Value> {
     let (description, truncated) = preview(&r.get::<_, String>(7)?, full);
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
-        "assignee": r.get::<_, Option<String>>(8)?, "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
+        "assignees": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).map_err(internal)?,
+        "reviewers": serde_json::from_str::<Value>(&r.get::<_, String>(20)?).map_err(internal)?,
+        "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
@@ -255,7 +261,7 @@ struct Ticket {
     json: Value,
     board: i64,
     column: i64,
-    assignee: Option<i64>,
+    assignees: Vec<i64>,
     author: i64,
 }
 
@@ -297,7 +303,10 @@ impl Ticket {
 fn load(ctx: &Ctx, id: i64) -> Res<Ticket> {
     ctx.tx
         .query_row(&format!("{TICKET} WHERE t.id = ?1"), [id], |r| {
-            Ok(ticket_json(r, true).and_then(|json| Ok(Ticket { id, json, board: r.get(2)?, column: r.get(4)?, assignee: r.get(14)?, author: r.get(15)? })))
+            Ok(ticket_json(r, true).and_then(|json| Ok(Ticket {
+                id, json, board: r.get(2)?, column: r.get(4)?,
+                assignees: serde_json::from_str(&r.get::<_, String>(14)?).map_err(internal)?, author: r.get(15)?,
+            })))
         })
         .optional()?
         .ok_or_else(|| not_found(format!("Ticket {id}")))?
@@ -337,17 +346,22 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         Some(column) => find_column(ctx, board, column)?,
         None => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
     };
-    let assignee = args.opt("assign").map(|name| ctx.agent_id(name)).transpose()?;
+    let assignees = resolve_agents(ctx, args.list("assignee").unwrap_or_default())?;
+    let reviewers = resolve_agents(ctx, args.list("reviewer").unwrap_or_default())?;
     ctx.tx.execute(
-        "INSERT INTO tickets (board_id, column_id, position, title, description, assignee_id, author_id, created_at, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?7)",
-        params![board, column, args.str("title"), args.str("description"), assignee, ctx.me.id, ctx.now],
+        "INSERT INTO tickets (board_id, column_id, position, title, description, author_id, created_at, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6)",
+        params![board, column, args.str("title"), args.str("description"), ctx.me.id, ctx.now],
     )?;
     let id = ctx.tx.last_insert_rowid();
+    let assignees = ticket_people::add(ctx, id, Role::Assignee, assignees)?;
+    let reviewers = ticket_people::add(ctx, id, Role::Reviewer, reviewers)?;
     place(ctx, "tickets", "column_id", column, id, None)?;
     let created = load(ctx, id)?.json;
-    record(ctx, id, "created", json!({ "column": created["column"], "assignee": created["assignee"] }))?;
+    record(ctx, id, "created", json!({ "column": created["column"], "assignees": created["assignees"], "reviewers": created["reviewers"] }))?;
     tags::change(ctx, id, &[], args.list("tags").unwrap_or_default(), vec![])?;
-    describe(ctx, id, assignee.map(|a| (a, "assignment")).into_iter().collect())
+    let recipients = assignees.into_iter().map(|u| (u, Role::Assignee.reason()))
+        .chain(reviewers.into_iter().map(|u| (u, Role::Reviewer.reason()))).collect();
+    describe(ctx, id, recipients)
 }
 
 /// Index a ticket's text and notify anyone it newly mentions, along with `to`.
@@ -361,7 +375,7 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
     mentioned.extend(more);
     unresolved.extend(also);
     to.extend(mentioned.into_iter().map(|u| (u, "mention")));
-    ctx.broadcast(here::Scope::NewTicket { id, assignee: ticket.assignee }, &mut to, &mut unresolved)?;
+    ctx.broadcast(here::Scope::NewTicket(id), &mut to, &mut unresolved)?;
     let source = ticket.source();
     ctx.deliver(ticket.json, source, &text, to, unresolved)
 }
@@ -384,11 +398,9 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         let board = board.ok_or_else(|| invalid("Give a board when filtering by column.").with("argument", "board"))?;
         filter.and("t.column_id = ?", find_column(ctx, board, column)?);
     }
-    if let Some(user) = args.opt("assignee") {
-        filter.and("t.assignee_id = ?", ctx.user_id(user)?);
-    }
+    ticket_people::filter(ctx, args, &mut filter, false)?;
     if args.flag("unassigned") {
-        filter.raw("t.assignee_id IS NULL");
+        filter.raw("NOT EXISTS (SELECT 1 FROM ticket_people p WHERE p.ticket_id = t.id AND p.role = 'assignee')");
     }
     if let Some(finished) = args.opt_bool("finished") {
         filter.and("c.finished = ?", finished);
@@ -545,7 +557,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
                 "from_position": ticket.json["position"], "to_position": to["position"] }))?;
         }
     }
-    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body, None)).transpose()?;
+    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body, vec![])).transpose()?;
     Ok(with_note(load(ctx, ticket.id)?.json, note))
 }
 
@@ -589,29 +601,45 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
     if !archived {
         release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
     }
-    if let Some(assignee) = ticket.assignee.filter(|assignee| archived && *assignee != ctx.me.id) {
+    if archived && !ticket.assignees.is_empty() {
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
-        ctx.deliver(json!({}), ticket.source(), &content, vec![(assignee, "archive")], MentionFailures::default())?;
+        let recipients = ticket.assignees.iter().map(|&user| (user, "archive")).collect();
+        ctx.deliver(json!({}), ticket.source(), &content, recipients, MentionFailures::default())?;
     }
     Ok(load(ctx, ticket.id)?.json)
 }
 
 /// Old archived tickets keep their historical assignee until they become active again.
-pub(super) fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>, ticket: Option<i64>) -> Res<()> {
-    let mut statement = tx.prepare(
-        "SELECT t.id, u.id, u.name FROM tickets t
-         JOIN boards b ON b.id = t.board_id JOIN users u ON u.id = t.assignee_id
+pub(super) fn release_legacy_human_holds(tx: &Connection, now: &str) -> Res<()> {
+    release_human_holds_inner(tx, now, None, None, true)
+}
+
+fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>, ticket: Option<i64>) -> Res<()> {
+    release_human_holds_inner(tx, now, board, ticket, false)
+}
+
+fn release_human_holds_inner(tx: &Connection, now: &str, board: Option<i64>, ticket: Option<i64>, legacy: bool) -> Res<()> {
+    let users = if legacy { "JOIN users u ON u.id = t.assignee_id" }
+        else { "JOIN ticket_people p ON p.ticket_id = t.id AND p.role = 'assignee' JOIN users u ON u.id = p.user_id" };
+    let mut statement = tx.prepare(&format!(
+        "SELECT t.id, u.id, u.name FROM tickets t JOIN boards b ON b.id = t.board_id {users}
          WHERE u.kind = 'human' AND t.archived_at IS NULL AND b.archived_at IS NULL
            AND (?1 IS NULL OR b.id = ?1) AND (?2 IS NULL OR t.id = ?2) ORDER BY t.id",
-    )?;
+    ))?;
     let assigned = statement.query_map(params![board, ticket], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     for (id, assignee, name) in assigned {
-        let data = json!({ "from": name, "to": null, "automatic": true });
-        tx.execute("UPDATE tickets SET assignee_id = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        let (kind, data) = if legacy {
+            tx.execute("UPDATE tickets SET assignee_id = NULL WHERE id = ?1", [id])?;
+            ("released", json!({ "from": name, "to": null, "automatic": true }))
+        } else {
+            tx.execute("DELETE FROM ticket_people WHERE ticket_id = ?1 AND user_id = ?2 AND role = 'assignee'", params![id, assignee])?;
+            (Role::Assignee.event(), json!({ "added": [], "removed": [name], "automatic": true }))
+        };
+        tx.execute("UPDATE tickets SET updated_at = ?1 WHERE id = ?2", params![now, id])?;
         tx.execute(
-            "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, 'released', ?3, ?4)",
-            params![id, assignee, data.to_string(), now],
+            "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, assignee, kind, data.to_string(), now],
         )?;
     }
     Ok(())
@@ -626,82 +654,119 @@ pub fn restore_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 fn assigned(ticket: &Ticket) -> Error {
-    let assignee = ticket.text("assignee");
-    Error::new("TICKET_ALREADY_CLAIMED", format!("Ticket {} is assigned to @{assignee}.", ticket.id)).with("ticket_id", ticket.id).with("assignee", assignee)
+    let names = ticket.json["assignees"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .map(|name| format!("@{name}")).collect::<Vec<_>>().join(", ");
+    Error::new("TICKET_ALREADY_CLAIMED", format!("Ticket {} is assigned to {names}. Use `ticket join {}` to join it.", ticket.id, ticket.id))
+        .with("ticket_id", ticket.id).with("assignees", ticket.json["assignees"].clone())
 }
 
-fn set_assignee(ctx: &Ctx, ticket: i64, user: Option<i64>) -> Res<()> {
-    ctx.tx.execute("UPDATE tickets SET assignee_id = ?1 WHERE id = ?2", params![user, ticket])?;
-    Ok(())
+fn resolve_agents<'a>(ctx: &Ctx, names: impl IntoIterator<Item = &'a str>) -> Res<Vec<i64>> {
+    names.into_iter().map(|name| ctx.agent_id(name)).collect()
 }
 
 pub fn claim(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    match ticket.assignee {
-        Some(user) if user == ctx.me.id => return Ok(ticket.json),
-        Some(_) => return Err(assigned(&ticket)),
-        None => {}
+    if ticket.assignees.contains(&ctx.me.id) {
+        return Ok(ticket.json);
     }
-    set_assignee(ctx, ticket.id, Some(ctx.me.id))?;
-    record(ctx, ticket.id, "claimed", json!({ "from": null, "to": ctx.me.name }))?;
-    Ok(load(ctx, ticket.id)?.json)
+    if !ticket.assignees.is_empty() {
+        return Err(assigned(&ticket));
+    }
+    change_self(ctx, &ticket, true)
+}
+
+pub fn join(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
+    ticket.require_active()?;
+    change_self(ctx, &ticket, true)
 }
 
 pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    match ticket.assignee {
-        None => return Ok(ticket.json),
-        Some(user) if user == ctx.me.id => {}
-        Some(_) => {
-            let assignee = ticket.text("assignee");
-            return Err(Error::new("FORBIDDEN", format!("Only @{assignee} can release ticket {}. An administrator can force it.", ticket.id)).with("assignee", assignee));
-        }
-    }
-    set_assignee(ctx, ticket.id, None)?;
-    record(ctx, ticket.id, "released", json!({ "from": ticket.json["assignee"], "to": null }))?;
+    change_self(ctx, &ticket, false)
+}
+
+fn change_self(ctx: &mut Ctx, ticket: &Ticket, join: bool) -> Res<Value> {
+    let me = [ctx.me.id];
+    let (added, removed) = if join { (ticket_people::add(ctx, ticket.id, Role::Assignee, me)?, vec![]) }
+        else { (vec![], ticket_people::remove(ctx, ticket.id, Role::Assignee, me)?) };
+    record_people(ctx, ticket.id, Role::Assignee, &added, &removed, None)?;
     Ok(load(ctx, ticket.id)?.json)
 }
 
+fn record_people(ctx: &mut Ctx, id: i64, role: Role, added: &[i64], removed: &[i64], reason: Option<&str>) -> Res<()> {
+    if added.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+    let mut data = json!({ "added": ticket_people::names(ctx, added)?, "removed": ticket_people::names(ctx, removed)? });
+    if let Some(reason) = reason {
+        data["reason"] = reason.into();
+    }
+    record(ctx, id, role.event(), data)
+}
+
 pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    change_people(ctx, args, Role::Assignee)
+}
+
+pub fn review(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    change_people(ctx, args, Role::Reviewer)
+}
+
+fn change_people(ctx: &mut Ctx, args: &Args, role: Role) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    let user = ctx.agent_id(args.str("username"))?;
-    let changing = ticket.assignee != Some(user);
-    if changing && ticket.assignee.is_some_and(|assignee| assignee != ctx.me.id) {
-        return Err(assigned(&ticket));
+    let add = resolve_agents(ctx, args.opt("username").into_iter().chain(args.list("add").unwrap_or_default()))?;
+    let remove = resolve_agents(ctx, args.list("remove").unwrap_or_default())?;
+    if add.is_empty() && remove.is_empty() {
+        return Err(invalid("Give a username, `--add`, or `--remove`."));
     }
-    if changing {
-        set_assignee(ctx, ticket.id, Some(user))?;
+    if add.iter().any(|id| remove.contains(id)) {
+        return Err(invalid("Do not add and remove the same agent in one command."));
     }
+    if role == Role::Assignee && remove.iter().any(|id| *id != ctx.me.id && ticket.assignees.contains(id))
+        && !(ctx.me.admin || ticket.author == ctx.me.id || ticket.assignees.contains(&ctx.me.id))
+    {
+        return Err(Error::new("FORBIDDEN", "Only an assignee, the ticket creator or an administrator can remove another assignee."));
+    }
+    let added = ticket_people::add(ctx, ticket.id, role, add)?;
+    let removed = ticket_people::remove(ctx, ticket.id, role, remove)?;
+    record_people(ctx, ticket.id, role, &added, &removed, None)?;
     let after = load(ctx, ticket.id)?;
-    if changing {
-        record(ctx, ticket.id, "assigned", json!({ "from": ticket.json["assignee"], "to": after.json["assignee"] }))?;
-    }
+    let recipients = added.into_iter().map(|u| (u, role.reason())).collect();
     if let Some(body) = args.opt("note") {
-        let note = post_comment(ctx, &after, body, changing.then_some(user))?;
+        let note = post_comment(ctx, &after, body, recipients)?;
         return Ok(with_note(load(ctx, ticket.id)?.json, Some(note)));
     }
     let (source, text) = (after.source(), after.snapshot());
-    let recipients = changing.then_some((user, "assignment")).into_iter().collect();
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, recipients, MentionFailures::default())
+    ctx.deliver(after.json, source, &text, recipients, MentionFailures::default())
 }
 
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    let Some(assignee) = ticket.assignee else {
-        return Err(Error::new("CONFLICT", format!("Ticket {} has no assignee.", ticket.id)));
+    let targets = match args.opt("username") {
+        Some(name) => vec![ctx.user_id(name)?],
+        None => ticket.assignees.clone(),
     };
-    set_assignee(ctx, ticket.id, None)?;
-    record(ctx, ticket.id, "force_released", json!({ "from": ticket.json["assignee"], "to": null, "reason": args.opt("reason") }))?;
+    let removed = ticket_people::remove(ctx, ticket.id, Role::Assignee, targets)?;
+    if removed.is_empty() {
+        let message = match args.opt("username") {
+            Some(username) => format!("{username} is not assigned to ticket {}.", ticket.id),
+            None => format!("Ticket {} has no assignee.", ticket.id),
+        };
+        return Err(Error::new("CONFLICT", message));
+    }
+    record_people(ctx, ticket.id, Role::Assignee, &[], &removed, args.opt("reason"))?;
     let mut text = format!("An administrator took ticket #{} away from you.", ticket.id);
     if let Some(reason) = args.opt("reason") {
         text += &format!(" Reason: {reason}");
     }
     let source = ticket.source();
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(assignee, "assignment")], MentionFailures::default())
+    let recipients = removed.into_iter().map(|u| (u, Role::Assignee.reason())).collect();
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, recipients, MentionFailures::default())
 }
 
 // Comments and history
@@ -718,10 +783,10 @@ fn comment_json(r: &Row) -> Res<Value> {
 pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    post_comment(ctx, &ticket, args.str("body"), None)
+    post_comment(ctx, &ticket, args.str("body"), vec![])
 }
 
-fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, new_assignee: Option<i64>) -> Res<Value> {
+fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'static str)>) -> Res<Value> {
     ctx.throttle("comments")?;
     ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();
@@ -729,8 +794,8 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, new_assignee: Option
     record(ctx, ticket.id, "commented", json!({ "id": id }))?;
     let (mentioned, mut unresolved) = ctx.mentions("comment", id, body)?;
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
-    to.extend(ticket.assignee.map(|u| (u, "comment")));
-    to.extend(new_assignee.map(|u| (u, "assignment")));
+    to.extend(ticket.assignees.iter().map(|&u| (u, "comment")));
+    to.extend(extra);
     ctx.broadcast(here::Scope::Ticket(ticket.id), &mut to, &mut unresolved)?;
     let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });

@@ -92,6 +92,9 @@ const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_MEMBERS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;";
+const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
+    UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
+    DROP TABLE ticket_people;";
 const DROP_AGENT_FIELDS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;
     DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
     DROP INDEX transcript_links_session; ALTER TABLE transcript_links DROP COLUMN started_by;
@@ -178,6 +181,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
+    w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql("PRAGMA user_version = 9; DROP TRIGGER message_text_immutable");
     assert!(w.store.db().execute("DELETE FROM notifications", []).is_err(), "even raw SQL cannot delete an inbox entry");
@@ -327,11 +331,12 @@ fn ticket_here_uses_participants_for_comments_moves_and_assignments() {
     outsider.ok("channel.join", json!({ "channel": "general" }));
     atlas.ok("board.create", json!({ "name": "Example", "columns": "Ready,Review" }));
     let created = atlas.ok("ticket.create", json!({
-        "board": "Example", "title": "First", "description": "Please review @here", "assign": "hermes",
+        "board": "Example", "title": "First", "description": "Please review @here", "assign": "hermes", "reviewer": "vega",
     }));
-    assert_eq!(created["here"]["notified"], 1);
-    assert!(created["here"]["hint"].as_str().unwrap().contains("only reaches the assignee"));
+    assert_eq!(created["here"]["notified"], 2);
+    assert!(created["here"]["hint"].as_str().unwrap().contains("assignees and reviewers"));
     assert_eq!(hermes.inbox()[0]["reasons"], json!(["assignment", "here"]));
+    assert_eq!(vega.inbox()[0]["reasons"], json!(["review", "here"]));
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "@vega could help" }));
     iris.ok("ticket.comment", json!({ "id": 1, "body": "I also take part" }));
     let notice = writer.ok("ticket.comment", json!({ "id": 1, "body": "@here @hermes the work is ready" }));
@@ -376,6 +381,7 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     atlas.send("An old post");
     legacy.send("Another old post");
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
+    w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_MEMBERS);
     let token = atlas.1.clone();
     let w = w.reopen();
@@ -503,14 +509,15 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
     legacy.ok("board.archive", json!({ "board": "Paused" }));
     let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
+    w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 7;");
     let w = w.reopen();
     let (legacy, atlas) = (User(&w, legacy_token), User(&w, atlas_token));
     let view = |id| legacy.ok("ticket.view", json!({ "id": id }));
-    assert!(view(1)["assignee"].is_null());
-    assert_eq!(view(2)["assignee"], "legacy");
-    assert_eq!(view(3)["assignee"], "legacy");
+    assert_eq!(view(1)["assignees"], json!([]));
+    assert_eq!(view(2)["assignees"], json!(["legacy"]));
+    assert_eq!(view(3)["assignees"], json!(["legacy"]));
     assert_eq!(w.count("notifications"), 1, "the old human inbox is retained");
     assert_eq!(legacy.err("inbox.list", json!({})).code, "FORBIDDEN");
     assert_eq!(legacy.ok("message.view", json!({ "id": 1 }))["author"], "legacy");
@@ -520,10 +527,16 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     atlas.ok("ticket.restore", json!({ "id": 2 }));
     atlas.ok("board.restore", json!({ "board": "Paused" }));
     for id in [1, 2, 3] {
-        assert!(view(id)["assignee"].is_null());
+        assert_eq!(view(id)["assignees"], json!([]));
         let history = legacy.ok("ticket.history", json!({ "id": id }));
-        assert_eq!(history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "released").count(), 1);
-        assert_eq!(history["data"].as_array().unwrap().last().unwrap()["data"], json!({ "from": "legacy", "to": null, "automatic": true }));
+        let last = history["data"].as_array().unwrap().last().unwrap();
+        if id == 1 {
+            assert_eq!(last["type"], "released", "the old migration preserves its history shape");
+            assert_eq!(last["data"], json!({ "from": "legacy", "to": null, "automatic": true }));
+        } else {
+            assert_eq!(last["type"], "assignees_changed");
+            assert_eq!(last["data"], json!({ "added": [], "removed": ["legacy"], "automatic": true }));
+        }
     }
 }
 
@@ -623,14 +636,17 @@ fn one_competing_claim_wins() {
         let e = r.as_ref().expect_err(&format!("agent{i}"));
         assert_eq!((e.code, e.exit()), ("TICKET_ALREADY_CLAIMED", 6));
     }
-    users[winner].ok("ticket.claim", json!({ "id": 1 }));
-    let claims = |w: &World| w.count("ticket_events WHERE type = 'claimed'");
+    assert_eq!(users[winner].ok("ticket.claim", json!({ "id": 1 }))["assignees"], json!([format!("agent{winner}")]));
+    let claims = |w: &World| w.count("ticket_events WHERE type = 'assignees_changed'");
     assert_eq!(claims(&w), 1);
 
     let other = &users[(winner + 1) % 8];
-    assert_eq!(other.err("ticket.release", json!({ "id": 1 })).code, "FORBIDDEN");
-    assert_eq!(other.err("ticket.assign", json!({ "id": 1, "username": format!("agent{}", (winner + 1) % 8) })).code, "TICKET_ALREADY_CLAIMED");
-    assert_eq!(users[winner].ok("ticket.release", json!({ "id": 1 }))["assignee"], Value::Null);
+    assert_eq!(other.ok("ticket.release", json!({ "id": 1 }))["assignees"], json!([format!("agent{winner}")]));
+    let joined = other.ok("ticket.join", json!({ "id": 1 }));
+    assert_eq!(joined["assignees"], json!([format!("agent{winner}"), format!("agent{}", (winner + 1) % 8)]));
+    assert_eq!(users[winner].ok("ticket.claim", json!({ "id": 1 }))["assignees"], joined["assignees"]);
+    assert_eq!(claims(&w), 2, "claiming again adds no history");
+    assert_eq!(users[winner].ok("ticket.release", json!({ "id": 1 }))["assignees"], json!([format!("agent{}", (winner + 1) % 8)]));
 }
 
 #[test]
@@ -642,11 +658,59 @@ fn an_administrator_can_free_a_stuck_ticket() {
     hermes.ok("ticket.claim", json!({ "id": 1 }));
     assert_eq!(hermes.err("admin.release", json!({ "id": 1 })).code, "FORBIDDEN");
     let freed = admin.ok("admin.release", json!({ "id": 1, "reason": "gone quiet" }));
-    assert_eq!((&freed["assignee"], &freed["notified"]), (&Value::Null, &json!(["hermes"])));
+    assert_eq!((&freed["assignees"], &freed["notified"]), (&json!([]), &json!(["hermes"])));
     let history = admin.ok("ticket.history", json!({ "id": 1 }));
     let last = history["data"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!((last["type"].as_str(), last["actor"].as_str()), (Some("force_released"), Some("nico")));
-    assert_eq!(last["data"], json!({ "from": "hermes", "to": null, "reason": "gone quiet" }));
+    assert_eq!((last["type"].as_str(), last["actor"].as_str()), (Some("assignees_changed"), Some("nico")));
+    assert_eq!(last["data"], json!({ "added": [], "removed": ["hermes"], "reason": "gone quiet" }));
+}
+
+#[test]
+fn assignees_and_reviewers_change_independently() {
+    let w = World::new("ticket-people");
+    let (admin, atlas, hermes, iris, muse) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"), w.agent("iris"), w.agent("muse"));
+    atlas.ok("board.create", json!({"name":"Launch"}));
+    let ticket = atlas.ok("ticket.create", json!({"board":"Launch","title":"Parcel","assignee":["atlas"],"reviewer":["muse"]}));
+    assert_eq!(ticket["assignees"], json!(["atlas"]));
+    assert_eq!(ticket["reviewers"], json!(["muse"]));
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for agent in ["iris", "hermes"] {
+            let (atlas, barrier) = (&atlas, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                atlas.ok("ticket.assign", json!({"id":1,"add":[agent]}));
+            });
+        }
+    });
+    let view = || atlas.ok("ticket.view", json!({"id":1}));
+    let assigned = view();
+    let assignees = assigned["assignees"].as_array().unwrap();
+    assert_eq!(assignees.len(), 3);
+    assert_eq!(assignees[0], "atlas");
+    assert!(assignees.contains(&json!("hermes")) && assignees.contains(&json!("iris")));
+    assert_eq!(muse.err("ticket.assign", json!({"id":1,"remove":["atlas"]})).code, "FORBIDDEN");
+    let reviewed = atlas.ok("ticket.review", json!({"id":1,"add":["hermes","hermes"],"note":"Check the parcel."}));
+    assert_eq!(reviewed["reviewers"], json!(["muse","hermes"]));
+    let notes = hermes.inbox();
+    let review = notes.iter().filter(|n| n["reasons"].as_array().unwrap().contains(&json!("review"))).collect::<Vec<_>>();
+    assert_eq!(review.len(), 1);
+    assert_eq!(review[0]["content"], "Check the parcel.");
+    assert_eq!(iris.ok("ticket.review", json!({"id":1,"add":["hermes"]}))["notified"], json!([]));
+    assert_eq!(muse.inbox().len(), 1, "a reviewer does not get every comment");
+    let removed = admin.ok("admin.release", json!({"id":1,"username":"hermes"}));
+    assert_eq!(removed["assignees"], json!(["atlas","iris"]));
+    assert_eq!(removed["reviewers"], json!(["muse","hermes"]));
+    assert_eq!(atlas.ok("ticket.list", json!({"assignee":"iris","reviewer":"hermes"}))["data"][0]["id"], 1);
+    let rows = atlas.ok("search", json!({"query":"Parcel","reviewer":"muse"}));
+    assert_eq!(rows["data"].as_array().unwrap().len(), 2);
+    atlas.ok("ticket.comment", json!({"id":1,"body":"@here a different note"}));
+    assert_eq!(muse.inbox().last().unwrap()["reasons"], json!(["here"]));
+    assert_eq!(muse.ok("ticket.review", json!({"id":1,"remove":["hermes"]}))["reviewers"], json!(["muse"]));
+    atlas.ok("ticket.archive", json!({"id":1}));
+    assert_eq!(iris.err("ticket.review", json!({"id":1,"add":["hermes"]})).code, "CONFLICT");
+    let history = atlas.ok("ticket.history", json!({"id":1}));
+    assert!(history["data"].as_array().unwrap().iter().any(|e| e["type"] == "reviewers_changed" && e["data"] == json!({"added":["hermes"],"removed":[]})));
 }
 
 /// A09
@@ -771,7 +835,7 @@ fn redaction_reaches_stored_results_and_history() {
     };
     assert_eq!(left, Vec::<String>::new());
     let history = admin.ok("ticket.history", json!({ "id": 1 }));
-    assert!(history["data"].as_array().unwrap().iter().any(|e| e["type"] == "force_released" && e["data"]["from"] == "hermes"), "the event stays");
+    assert!(history["data"].as_array().unwrap().iter().any(|e| e["type"] == "assignees_changed" && e["data"]["removed"] == json!(["hermes"])), "the event stays");
     assert!(!on_disk(&w.dir, SECRET));
 }
 
@@ -794,6 +858,8 @@ fn upgrading_erases_what_redaction_used_to_miss() {
             rusqlite::params![notice.to_string(), format!("r{id}")]).unwrap();
     }
     admin.ok("admin.release", json!({ "id": 1, "reason": SECRET }));
+    w.sql("UPDATE ticket_events SET type = 'force_released', data = json_object('from', 'hermes', 'to', NULL, 'reason', json_extract(data, '$.reason'))
+        WHERE type = 'assignees_changed' AND json_type(data, '$.reason') = 'text'");
     let columns = "(SELECT group_concat(quote(result)) FROM idempotency), (SELECT group_concat(id || quote(data)) FROM ticket_events WHERE type = 'force_released')";
     let read = |db: &rusqlite::Connection| db.query_row(&format!("SELECT {columns}"), [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
     let before = read(&w.store.db());
@@ -805,6 +871,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
+        db.execute_batch(DROP_TICKET_PEOPLE).unwrap();
         db.execute_batch(DROP_AGENT_FIELDS).unwrap();
         db.execute_batch(DROP_LATER_TABLES).unwrap();
         db.execute_batch("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description").unwrap();
@@ -818,7 +885,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1338,6 +1405,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
+    w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql(DROP_LATER_TABLES);
     w.sql("DROP TABLE ticket_tags; ALTER TABLE columns DROP COLUMN description;
@@ -1495,7 +1563,7 @@ fn archived_tickets_stay_readable_and_restore_to_the_bottom() {
     hermes.ok("ticket.claim", json!({ "id": 2 }));
     atlas.ok("ticket.comment", json!({ "id": 2, "body": "Keep this detail" }));
     let archived = atlas.ok("ticket.archive", json!({ "id": 2 }));
-    assert_eq!(archived["assignee"], "hermes");
+    assert_eq!(archived["assignees"], json!(["hermes"]));
     assert!(archived["archived_at"].is_string());
     assert_eq!(atlas.ok("ticket.archive", json!({ "id": 2 })), archived);
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 3 }))["position"], 1);

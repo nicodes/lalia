@@ -21,7 +21,7 @@ pub const CODES: &[(&str, u16, i32, bool, &str)] = &[
     ("ACCOUNT_SUSPENDED", 403, 4, false, "An administrator suspended this account"),
     ("NOT_FOUND", 404, 5, false, "No such item, or it is not yours to see"),
     ("NAME_TAKEN", 409, 6, false, "That name is already in use"),
-    ("TICKET_ALREADY_CLAIMED", 409, 6, false, "The ticket is assigned to somebody else"),
+    ("TICKET_ALREADY_CLAIMED", 409, 6, false, "The ticket already has an assignee"),
     ("IDEMPOTENCY_CONFLICT", 409, 6, false, "The key was already used with different input"),
     ("CONFLICT", 409, 6, false, "The item's current state does not allow this"),
     ("TIMEOUT", 408, 7, true, "Nothing arrived in time"),

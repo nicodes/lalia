@@ -10,7 +10,7 @@ use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
 pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "comment", "archive", "here"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -218,6 +218,12 @@ fn finished_filter() -> Param {
     opt("finished", Kind::Bool, "Only finished tickets (true) or open tickets (false)")
 }
 
+fn people_change() -> Vec<Param> {
+    vec![pos("id", Kind::Id, "Ticket ID"), Param { required: false, ..name("username", "One agent to add") },
+        opt("add", Kind::Csv, "Comma-separated usernames to add"), opt("remove", Kind::Csv, "Comma-separated usernames to remove"),
+        opt("note", Kind::Text, "Post a comment and include it in the notification to new members")]
+}
+
 pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     use Auth::{Admin, None as Anyone, User};
     use Effect::*;
@@ -234,6 +240,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         opt("ticket", Id, "Only this ticket and its comments"),
         opt("column", Line(80), "Only tickets in this column (name or ID; requires a board)"),
         opt("assignee", Line(33), "Only tickets assigned to this user"),
+        opt("reviewer", Line(33), "Only tickets this user reviews"),
         opt("tags", Tags, "Only tickets with all of these tags"),
     ];
     let show_passcode = || opt("show_passcode", Flag, "Print the passcode even though the profile keeps it; otherwise an agent's is only saved");
@@ -353,12 +360,14 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         // Tickets
         cmd("ticket create", User, Write, vec![
             board(), need("title", Line(200), "Short summary"), opt("description", Text, "Markdown"),
-            opt("assign", Line(33), "Assign to this user"), opt("column", Line(80), "Column name or ID (default: the first)"),
+            opt("assignee", Csv, "Comma-separated assignees"), opt("reviewer", Csv, "Comma-separated reviewers"),
+            opt("column", Line(80), "Column name or ID (default: the first)"),
             opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
         ], "ticket & delivery", "Create a ticket"),
         cmd("ticket list", User, Read, ranged(vec![
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
             opt("assignee", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets with no assignee"),
+            opt("reviewer", Line(33), "Reviewed by this user"),
             opt("tags", Tags, "Only tickets with all of these tags"),
             opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
@@ -374,16 +383,17 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("note", Text, "Post this Markdown as a comment with the move"),
         ], "ticket & move_note", "Move a ticket to a column or position, optionally with a comment"),
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
-        cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Give up a ticket assigned to you"),
-        cmd("ticket assign", User, Write, vec![id("Ticket ID"), name("username", "The new assignee"),
-            opt("note", Text, "Post this Markdown with the assignment in one notification")], "ticket & move_note", "Assign or hand over a ticket, optionally with a comment"),
-        cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignee"),
+        cmd("ticket join", User, Write, vec![id("Ticket ID")], "ticket", "Add yourself as an assignee"),
+        cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Remove yourself from a ticket's assignees"),
+        cmd("ticket assign", User, Write, people_change(), "ticket & move_note", "Add or remove assignees, optionally with a comment"),
+        cmd("ticket review", User, Write, people_change(), "ticket & move_note", "Add or remove reviewers, optionally with a comment"),
+        cmd("ticket comment", User, Write, vec![id("Ticket ID"), pos("body", Text, "Markdown")], "comment & delivery", "Comment; notifies mentioned users and the assignees"),
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID"), author()]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("comment view", User, Read, vec![id("Comment ID")], "comment", "Show one ticket comment in full"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
         cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author(), finished_filter()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
-        cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify the assignee if it is someone else"),
+        cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify its other assignees"),
         cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
@@ -428,7 +438,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
         cmd("admin redact", Admin, Write, vec![pos("kind", Choice(sources), "message, ticket or comment"), id("Its ID")], "redaction",
             "Human administrator only: erase a record's text and copies in Lalia; the record stays. Text may remain in harness logs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
-        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("reason", Line(300), "Shown to the previous assignee and in the history")], "ticket & delivery", "Take a stuck ticket away from its assignee"),
+        cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee; omit to remove all assignees"),
+            opt("reason", Line(300), "Shown to the removed assignees and in the history")], "ticket & delivery", "Remove assignees as an administrator"),
         cmd("admin backup", Admin, Credential, vec![pos("path", Line(4096), "A new file")], "backup", "Write a consistent copy of the database"),
     ]
 });
@@ -475,18 +486,18 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer"), ("finished", "boolean")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"), ("finished", "boolean"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
-    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|commented|redacted|tagged|archived|restored|work_set|work_cleared"),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("pr", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?"), ("pr", "string?")]),
     ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|comment|archive|here]"), ("from", "string"), ("source", "source"),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here]"), ("from", "string"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"),
         ("current_channel", "string~"), ("command", "string~"), ("remaining", "integer~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer")]),
@@ -621,7 +632,7 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
         }
         let (key, value) = match (command.path, key.as_str()) {
             ("inbox read", "id") => ("ids".into(), json!([value])),
-            ("ticket list", "assign") => ("assignee".into(), value),
+            ("ticket list" | "ticket create", "assign") => ("assignee".into(), value),
             (_, "from") if command.param("author").is_some() => ("author".into(), value),
             _ => (key, value),
         };
