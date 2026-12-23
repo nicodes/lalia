@@ -30,7 +30,7 @@ pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         .execute("INSERT INTO channels (name, topic, created_by, created_at) VALUES (?1, ?2, ?3, ?4)", params![name, args.str("topic"), ctx.me.id, ctx.now])
         .map_err(taken("Channel", name))?;
     let id = ctx.tx.last_insert_rowid();
-    ctx.emit(json!({ "type": "channels" }));
+    join(ctx, id)?; // This also tells the open pages about the new channel.
     load_channel(ctx, id)
 }
 

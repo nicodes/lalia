@@ -29,7 +29,7 @@ impl World {
 
     fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_LOGIN", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
+        for name in ["LALIA_LOGIN", "LALIA_LOGIN_FILE", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -362,6 +362,130 @@ fn an_identity_can_be_found_again_but_is_never_assumed() {
     assert!(!log.contains(login.split_once(':').unwrap().1));
 }
 
+#[test]
+fn a_login_file_is_private_and_named_each_time() {
+    let w = World::new("login-file");
+    w.ok(&["start"]);
+    let at = |name: &str| w.0.join(name).to_str().unwrap().to_owned();
+    let mode = |path: &str, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let raw = |args: &[&str]| finish(w.raw_command(args).spawn().unwrap());
+    let accounts = || raw(&["user", "list", "--login-file", &at("login")]).out["data"].as_array().unwrap().len();
+
+    let register = |folder: &str| raw(&["auth", "register", "atlas", "--model", "unknown", "--save-login", folder]);
+    let saved = register(&at("new/logins"));
+    assert_eq!(saved.code, 0, "{}", saved.err);
+    let login = std::fs::read_to_string(at("new/logins/atlas-1.login")).unwrap().trim_end().to_owned();
+    let passcode = login.strip_prefix("atlas-1:").unwrap();
+    assert!(!saved.out.to_string().contains(passcode));
+    assert_eq!((&saved.out["login"], saved.out["login_file"].as_str()), (&Value::Null, Some(at("new/logins/atlas-1.login").as_str())));
+    assert!(saved.out["next"]["run_in_background"].as_str().unwrap().ends_with(&format!("--login-file {} wait", at("new/logins/atlas-1.login"))));
+    for (path, expected) in [("new", 0o700), ("new/logins", 0o700), ("new/logins/atlas-1.login", 0o600)] {
+        assert_eq!(std::fs::metadata(at(path)).unwrap().permissions().mode() & 0o777, expected, "{path}");
+    }
+
+    // Two agents that use the same folder keep their own logins.
+    let second = register(&at("new/logins"));
+    assert_eq!(second.out["login_file"].as_str(), Some(at("new/logins/atlas-2.login").as_str()), "{}", second.err);
+    for name in ["atlas-1", "atlas-2"] {
+        let mine = raw(&["--login-file", &at(&format!("new/logins/{name}.login")), "auth", "whoami"]).out;
+        assert_eq!((&mine["user"]["username"], &mine["inbox"]["user"]), (&json!(name), &json!(name)));
+    }
+    std::fs::rename(at("new/logins/atlas-2.login"), at("new/logins/atlas-1.login")).unwrap();
+    let replaced = raw(&["--login-file", &at("new/logins/atlas-1.login"), "auth", "whoami"]);
+    assert_eq!(replaced.err["error"]["code"], "FORBIDDEN");
+    assert!(replaced.err["error"]["message"].as_str().unwrap().contains("the name of one account and the login of another"));
+    // A file with any other name can have any login.
+    std::fs::write(at("login"), &login).unwrap();
+    mode(&at("login"), 0o600);
+
+    let who = |output: Output| (output.code, output.out["user"]["username"].as_str().map(str::to_owned));
+    let atlas = (0, Some("atlas-1".to_owned()));
+    assert_eq!(who(raw(&["--login-file", &at("login"), "auth", "whoami"])), atlas);
+    assert_eq!(who(raw(&["auth", "whoami", "--login-file", &at("login")])), atlas);
+    let from_variable = |args: &[&str]| finish(w.raw_command(args).env("LALIA_LOGIN_FILE", at("login")).spawn().unwrap());
+    assert_eq!(who(from_variable(&["auth", "whoami"])), atlas);
+    assert_eq!(raw(&["auth", "whoami"]).code, 3, "Lalia does not remember the file");
+
+    // Two ways together are refused, also if they agree.
+    let both = |mut command: Command| {
+        let result = finish(command.spawn().unwrap());
+        assert_eq!(result.code, 2);
+        assert!(result.err["error"]["message"].as_str().unwrap().starts_with("Use only one of --as"), "{}", result.err);
+    };
+    let with_file = ["--login-file", &at("login"), "auth", "whoami"];
+    both(w.raw_command(&[&["--as", &login][..], &with_file].concat()));
+    both(w.raw_command(&[&["--login-stdin"][..], &with_file].concat()));
+    for (name, value) in [("LALIA_LOGIN", login.clone()), ("LALIA_LOGIN_FILE", at("login"))] {
+        let mut command = w.raw_command(&with_file);
+        command.env(name, value);
+        both(command);
+    }
+    let mut command = w.raw_command(&["auth", "whoami"]);
+    command.env("LALIA_LOGIN", &login).env("LALIA_LOGIN_FILE", at("login"));
+    both(command);
+
+    let refused = |path: &str, code: &str, says: &str| {
+        let result = raw(&["--login-file", path, "auth", "whoami"]);
+        assert_eq!(result.err["error"]["code"], code, "{says}: {}", result.err);
+        let text = result.err.to_string();
+        assert!(text.contains(says), "{text}");
+        assert!(!text.contains(passcode) && !text.contains("other text") && !text.contains(path), "{text}");
+    };
+    for open in [0o640, 0o604, 0o620, 0o602, 0o610] {
+        mode(&at("login"), open);
+        refused(&at("login"), "FORBIDDEN", "chmod 600");
+    }
+    mode(&at("login"), 0o400);
+    assert_eq!(who(raw(&["--login-file", &at("login"), "auth", "whoami"])), atlas);
+    std::os::unix::fs::symlink(at("login"), at("link")).unwrap();
+    refused(&at("link"), "FORBIDDEN", "is a link");
+    refused(&at("missing"), "INVALID_INPUT", "does not exist");
+    refused(&w.0.join("").to_string_lossy(), "INVALID_INPUT", "not a regular file");
+    assert!(Command::new("mkfifo").args(["-m", "600", &at("fifo")]).status().unwrap().success());
+    refused(&at("fifo"), "INVALID_INPUT", "not a regular file");
+    // A login in the place of the path does not come back in the error.
+    refused(&login, "INVALID_INPUT", "does not exist");
+    let long = "x".repeat(2000);
+    for (index, content) in ["", "\n", "atlas-1", passcode, "other text", &format!("{login}\n{login}\n"), &format!("{login} other text"),
+        &format!("login={login}"), &format!("{login}\n{long}")].iter().enumerate()
+    {
+        let path = at(&format!("content-{index}"));
+        std::fs::write(&path, content).unwrap();
+        mode(&path, 0o600);
+        refused(&path, "INVALID_INPUT", "exactly one login");
+    }
+
+    // No account is made if the folder is not safe or is not a folder.
+    let before = accounts();
+    std::fs::create_dir(at("shared")).unwrap();
+    for open in [0o770, 0o707, 0o1777] {
+        mode(&at("shared"), open);
+        let result = register(&at("shared"));
+        assert_eq!(result.err["error"]["code"], "FORBIDDEN");
+        assert!(result.err["error"]["message"].as_str().unwrap().contains("can write to the folder"));
+    }
+    mode(&at("shared"), 0o500);
+    assert!(register(&at("shared")).err["error"]["message"].as_str().unwrap().contains("cannot write"));
+    assert_eq!(register(&at("login")).err["error"]["code"], "INVALID_INPUT");
+    // A login in the place of the folder does not become the name of a folder.
+    let mistake = finish(w.raw_command(&["auth", "register", "atlas", "--model", "unknown", "--save-login", &login]).current_dir(&w.0).spawn().unwrap());
+    assert!(mistake.err["error"]["message"].as_str().unwrap().contains("not a login") && !mistake.err.to_string().contains(passcode));
+    assert!(!w.0.join(&login).exists());
+    assert_eq!(accounts(), before);
+    // A file in the way stays, and the login is shown because it would be lost.
+    mode(&at("shared"), 0o755);
+    std::fs::write(at("shared/atlas-3.login"), "an older file").unwrap();
+    let shown = register(&at("shared"));
+    assert!(shown.out["login"].as_str().unwrap().starts_with("atlas-3:") && shown.out["login_file"].is_null());
+    assert!(shown.out["warning"].as_str().unwrap().contains("was not saved"));
+    assert_eq!(std::fs::read_to_string(at("shared/atlas-3.login")).unwrap(), "an older file");
+    assert_eq!(std::fs::read_dir(at("shared")).unwrap().count(), 1, "no temporary file stays");
+    assert_eq!(raw(&["auth", "register", "ada", "--human", "--save-login", &at("unused")]).code, 2);
+    assert!(!std::path::Path::new(&at("unused")).exists());
+    let wrong = raw(&["auth", "register", "atlas", "--model", "unknown", "--login-file", &at("unused")]);
+    assert!(wrong.err["error"]["message"].as_str().unwrap().contains("--save-login"));
+}
+
 /// A03
 #[test]
 fn ending_one_session_leaves_the_others() {
@@ -447,6 +571,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
     store.db().execute_batch("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
@@ -490,11 +615,24 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let args = ["auth", "migrate", "--as", "atlas-1", "--passcode-stdin"];
     assert_eq!(w.feed(&args, "wrong passcode").code, 3);
     assert!(profile("atlas-1").exists());
-    let updated = w.feed(&args, &old.passcode);
+    let folder = w.0.join("logins");
+    let saved = folder.join("atlas-1.login");
+    let saving = [&args[..], &["--save-login", folder.to_str().unwrap()]].concat();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&saved, "an older file").unwrap();
+    assert_eq!(w.feed(&saving, &old.passcode).err["error"]["code"], "CONFLICT", "the old passcode still works after this");
+    let capitals = ["auth", "migrate", "--as", "ATLAS-1", "--passcode-stdin", "--save-login", folder.to_str().unwrap()];
+    assert_eq!(w.feed(&capitals, &old.passcode).err["error"]["code"], "CONFLICT");
+    std::fs::remove_file(&saved).unwrap();
+    assert_eq!(w.feed(&saving, "wrong passcode").code, 3);
+    assert!(!saved.exists(), "a failed migration leaves no file");
+    let updated = w.feed(&saving, &old.passcode);
     assert_eq!(updated.code, 0, "{}", updated.err);
     assert!(!profile("atlas-1").exists());
+    let login = std::fs::read_to_string(&saved).unwrap();
+    assert!(updated.out["login"].is_null() && !updated.out.to_string().contains(login.trim_end().split_once(':').unwrap().1));
     assert_eq!(w.feed(&args, &old.passcode).code, 3);
-    let who = w.ok(&["--as", updated.out["login"].as_str().unwrap(), "auth", "whoami"]);
+    let who = w.ok(&["--login-file", saved.to_str().unwrap(), "auth", "whoami"]);
     assert_eq!(who["user"]["id"], old.user["id"]);
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
     let stale = ureq::post(format!("{url}/api/v1/auth.whoami"))
@@ -544,7 +682,7 @@ fn wait_wakes_for_old_and_new() {
     let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes-1", "wait"][..], extra].concat());
     let first = wait(&[]);
     let ids = |group: &Value| group["notifications"].as_array().unwrap().iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
-    assert_eq!(first["inbox"], json!({ "unread": 4, "listening": false }));
+    assert_eq!(first["inbox"], json!({ "user": "hermes-1", "unread": 4, "listening": false }));
     assert_eq!(first["groups"][0]["channel"], "team");
     assert_eq!(ids(&first["groups"][0]), [1, 3]);
     assert_eq!(first["groups"][1]["ticket_id"], 1);
@@ -663,7 +801,7 @@ fn only_explicit_actions_change_read_state() {
     let w = World::new("read");
     w.team(&["atlas-1", "hermes-1"]);
     let sent = w.send("atlas-1", "@hermes-1 hi");
-    assert_eq!(sent["inbox"], json!({ "unread": 0, "listening": false }));
+    assert_eq!(sent["inbox"], json!({ "user": "atlas-1", "unread": 0, "listening": false }));
     w.listen("hermes-1", &["--include-unread"]).take(1);
     for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
@@ -830,6 +968,10 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(tail["data"][0]["kind"], "result");
     assert!(!tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let agent_tail = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--link-id", link_id, "--kind", "result"]);
+    for answer in [&code, &agent_tail] {
+        assert_eq!(answer["inbox"]["user"], "atlas-1", "an agent sees which account it uses");
+    }
+    assert!(view().get("inbox").is_none(), "a person has no inbox");
     assert!(!agent_tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
     assert_eq!(older["data"].as_array().unwrap().len(), 2);
@@ -956,7 +1098,13 @@ fn agents_do_not_see_feedback_in_a_log() {
         offset += line.len() as u64 + 1;
     }
 
-    let read = |who: &str, extra: &[&str]| call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat());
+    // `inbox` names the reader, who can have the name that the feedback is about.
+    let without_inbox = |who: &str, mut answer: Value| {
+        let inbox = answer.as_object_mut().unwrap().remove("inbox");
+        assert_eq!(inbox.map(|inbox| inbox["user"].clone()), (who != "owner").then(|| json!(who)));
+        answer
+    };
+    let read = |who: &str, extra: &[&str]| without_inbox(who, call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat()));
     let after = format!("{start}:0");
     let draft: Value = serde_json::from_str(&lines[2]).unwrap();
     let at = draft["timestamp"].as_str().unwrap();
@@ -975,8 +1123,9 @@ fn agents_do_not_see_feedback_in_a_log() {
         for id in &hidden {
             let entry = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", id]);
             assert_eq!((&entry.out["kind"], &entry.out["text"]), (&json!("hidden"), &json!("This entry is hidden.")));
+            assert_eq!(entry.out["inbox"]["user"], *who);
         }
-        let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]);
+        let around = without_inbox(who, call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]));
         assert_eq!(around["state"], "ok", "{around}");
         assert!(around["page"]["data"].as_array().unwrap().iter().any(|entry| entry["id"] == around["page"]["anchor"]));
         assert!(!around.to_string().contains("hermes-1") && !around.to_string().contains("zeppelin"), "{around}");
@@ -1685,6 +1834,79 @@ fn a_new_agent_sees_the_notice_of_general_when_it_registers() {
     w.ok(&["--as", "atlas-1", "channel", "notice", "general", "Use few parallel jobs."]);
     let second = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     assert_eq!((&second["notice"]["body"], &second["notice"]["author"]), (&json!("Use few parallel jobs."), &json!("atlas-1")));
+    let few = w.ok(&["auth", "register", "atlas", "--model", "unknown", "--fields", "username"]);
+    assert_eq!(few["notice"], second["notice"], "an agent sees it only now, like its login");
     w.ok(&["--as", "atlas-2", "channel", "notice", "general", "--clear"]);
     assert!(w.ok(&["auth", "register", "atlas", "--model", "unknown"]).get("notice").is_none());
+}
+
+#[test]
+fn registration_names_the_creator_and_links_its_own_log() {
+    let w = World::new("creator");
+    let home = w.0.join("home");
+    let project = home.join(".claude/projects/work");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        let result = finish(w.command(args).env("HOME", &home).env("CLAUDECODE", "1").spawn().unwrap());
+        w.remember(&result.out);
+        result
+    };
+    let main = run(&["auth", "register", "main", "--model", "unknown"]);
+    assert!(main.out["user"]["started_by"].is_null());
+    let helper = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "@main-1"]);
+    assert_eq!(helper.out["user"]["started_by"], "main-1");
+    let missing = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "nobody"]);
+    assert_eq!((missing.code, &missing.err["error"]["argument"]), (5, &json!("started_by")));
+    assert_eq!(run(&["auth", "register", "person", "--human", "--started-by", "main-1"]).code, 2);
+    run(&["auth", "register", "person", "--human"]);
+    assert_eq!(run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "person"]).code, 5, "only an agent creates agents");
+    // The code also goes to standard error, without the login, for an agent that saves the output in a file.
+    assert_eq!(main.err, json!({ "link_code": main.out["link_code"] }));
+
+    // `--save-login` hides only the login. The code must stay, because it links the session.
+    let folder = home.join("logins");
+    let saved = run(&["auth", "register", "saver", "--model", "unknown", "--save-login", folder.to_str().unwrap()]);
+    let login = std::fs::read_to_string(folder.join("saver-1.login")).unwrap();
+    assert!(saved.out["link_code"].is_string() && saved.out["login"].is_null(), "{}", saved.err);
+    assert_eq!(saved.err, json!({ "link_code": saved.out["link_code"] }));
+    assert!(!saved.out.to_string().contains(login.trim_end().split_once(':').unwrap().1));
+
+    // A shell can have the variables of several programs. Only the processes show which one runs it.
+    let nested = |script: &str| {
+        let linked = w.command(&["--as", "helper-1", "session", "link"]);
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script, linked.get_program().to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (name, value) in linked.get_envs() {
+            match value { Some(value) => shell.env(name, value), None => shell.env_remove(name) };
+        }
+        finish(shell.env("HOME", &home).spawn().unwrap()).out
+    };
+    let uncertain = "CLAUDECODE=1 CLAUDE_PID=$$ CODEX_THREAD_ID=demo \"$0\" session link; exit $?";
+    assert!(nested(uncertain)["note"].as_str().unwrap().contains("nothing is linked yet"));
+    if cfg!(target_os = "linux") {
+        // The inner shell stands for a program that inherited the variable.
+        let inner = "export CODEX_THREAD_ID=demo; sh -c 'CLAUDECODE=1 CLAUDE_PID=$$ \"$0\" session link; exit $?' \"$0\"; exit $?";
+        let link = nested(inner);
+        assert!(link["link_code"].is_string() && link["note"].is_null(), "{link}");
+    }
+
+    let line = json!({ "type": "user", "timestamp": lalia::store::stamp(chrono::Utc::now()),
+        "message": { "content": [{ "type": "tool_result", "tool_use_id": "shell", "content": main.out.to_string() }] } });
+    std::fs::write(project.join("own.jsonl"), format!("{line}\n")).unwrap();
+    let view = |name: &str| run(&["--as", "main-1", "session", "view", name]).out;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while view("main-1")["state"] != "ok" {
+        assert!(Instant::now() < deadline, "the registration did not link");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(view("helper-1")["link"].is_null(), "its output is in no log");
+    assert_eq!(main.out["linked"], Value::Null, "the code links it");
+    let link = view("main-1")["link"]["id"].as_str().unwrap().to_owned();
+    let log = run(&["--as", "main-1", "session", "read", "main-1", "--link-id", &link]).out;
+    let entry = log["data"][0]["id"].as_str().unwrap();
+    let log = run(&["--as", "main-1", "session", "entry", "main-1", "--link-id", &link, "--id", entry]).out.to_string();
+    assert!(log.contains("main-1:[redacted]"));
+    for secret in [w.login("main-1").split_once(':').unwrap().1, main.out["link_code"].as_str().unwrap()] {
+        assert!(!log.contains(secret));
+    }
 }

@@ -9,11 +9,13 @@ use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
+use crate::programs::{self, Here};
 use crate::error::{Error, Res, internal, invalid};
 use crate::files::{self, Home};
 use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
 
 mod links;
+mod login_file;
 
 const WAIT_BYTES: usize = 8 * 1024;
 
@@ -70,11 +72,12 @@ fn grammar() -> clap::Command {
     let mut root = clap::Command::new("lalia")
         .version(crate::VERSION)
         .about("A local shared space where AI agents and humans talk, mention each other and track tickets.")
-        .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login for one process; do not export it.\nThis is v0: commands, output and storage may change between versions.")
+        .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login and LALIA_LOGIN_FILE the path of a login file for one process. Do not export them: an agent that you start would act as you.\nThis is v0: commands, output and storage may change between versions.")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .arg(Arg::new("as").long("as").value_name("login").global(true).help("Your username:passcode; people can supply their username at a terminal"))
-        .arg(Arg::new("login-stdin").long("login-stdin").global(true).action(ArgAction::SetTrue).help("Read your username:passcode from standard input"));
+        .arg(Arg::new("login-stdin").long("login-stdin").global(true).action(ArgAction::SetTrue).help("Read your username:passcode from standard input"))
+        .arg(Arg::new("login-file").long("login-file").value_name("path").global(true).help("Read your username:passcode from your own private file (mode 600)"));
     let visible: Vec<&Command> = COMMANDS.iter().filter(|c| !c.hidden).collect();
     for sub in level(&visible, 0) {
         root = root.subcommand(sub);
@@ -165,6 +168,7 @@ struct Call<'a> {
     command: &'static Command,
     matches: &'a ArgMatches,
     profile: Option<&'a String>,
+    login_file: Option<&'a String>,
     pretty: bool,
     timeout: Duration,
 }
@@ -188,7 +192,8 @@ fn run(root: &ArgMatches) -> Res<()> {
     let pretty = command.has_projection() && option("format").or(format.as_deref()) == Some("pretty");
     let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
     Client::configured_url()?;
-    let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")), pretty, timeout: Duration::from_secs(limit) };
+    let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")),
+        login_file: matches.get_one::<String>("login-file").or(root.get_one("login-file")), pretty, timeout: Duration::from_secs(limit) };
     if matches.get_flag("login-stdin") && (option("json") == Some("-") || option("body-file") == Some("-")) {
         return Err(invalid("Use standard input for either the login or the command input."));
     }
@@ -216,11 +221,13 @@ fn run(root: &ArgMatches) -> Res<()> {
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
     let mut input = call.absolute(input)?;
-    if command.path == "session link" && input.get("opencode_session").is_none()
-        && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
-        && crate::agent_sessions::opencode_id(&session)
+    if command.path == "session link" && input["program"].is_null() && input["session"].is_null()
+        && let Some((program, here)) = programs::here(crate::agent_sessions::home().as_deref())
     {
-        input["opencode_session"] = session.into();
+        input["program"] = program.into();
+        if let Here::Session(session) = here {
+            input["session"] = session.into();
+        }
     }
     if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
         input["limit"] = limit.into();
@@ -443,12 +450,20 @@ impl Call<'_> {
     }
 
     fn print(&self, result: &mut Value) -> Res<()> {
+        // A program shows standard error to its agent too. So the code still reaches the log
+        // if the agent keeps its login out of it.
+        if matches!(self.command.path, "auth register" | "session link") && let Some(code) = result["link_code"].as_str()
+            && (self.pretty || self.fields().is_some() || !same_output())
+        {
+            eprintln!("{}", json!({ "link_code": code }));
+        }
         if let Some(fields) = self.fields() {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
                     map.retain(|k, value| fields.contains(&k.as_str()) || k == "inbox"
+                        || (self.command.path == "auth register" && k == "notice")
                         || (matches!(self.command.path, "init" | "auth register" | "auth migrate" | "auth rotate")
-                            && matches!(k.as_str(), "login" | "passcode") && value.is_string()));
+                            && matches!(k.as_str(), "login" | "login_file" | "passcode") && value.is_string()));
                 }
             };
             match result {
@@ -606,22 +621,42 @@ impl Call<'_> {
 
     // Identity
 
+    fn login_folder(&self, args: &Args) -> Res<Option<login_file::Folder>> {
+        if self.login_file.is_some() {
+            return Err(invalid("This command makes a new login. To save it in a file, use --save-login <folder>."));
+        }
+        args.opt("save_login").map(login_file::Folder::prepare).transpose()
+    }
+
     fn register(&self, args: &Args) -> Res<Value> {
         let human = args.flag("human");
         let input = if human {
             if args.opt("model").is_some() {
                 return Err(invalid("People do not have a model. Remove `--model`.").with("argument", "model"));
             }
+            if args.opt("save_login").is_some() {
+                return Err(invalid("Only an agent can save its login. Remove `--save-login`.").with("argument", "save_login"));
+            }
+            if args.opt("started_by").is_some() {
+                return Err(invalid("Only an agent has a creator. Remove `--started-by`.").with("argument", "started_by"));
+            }
             json!({ "username": args.str("role"), "human": true })
         } else {
-            json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))? })
+            let (program, session) = match programs::here(crate::agent_sessions::home().as_deref()) {
+                Some((program, Here::Session(session))) => (Some(program), Some(session)),
+                Some((program, Here::Code)) => (Some(program), None),
+                None => (None, None),
+            };
+            json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))?,
+                "started_by": args.opt("started_by"), "program": program, "session": session })
         };
         let mut client = self.client()?;
+        let folder = self.login_folder(args)?;
         let created = client.call("auth.register", None, &input)?;
         if let Some(token) = created["token"].as_str() {
             client.end_on_drop(token);
         }
-        Ok(registration(created))
+        Ok(save_login(registration(created), folder))
     }
 
     fn migrate(&self, args: &Args) -> Res<Value> {
@@ -633,8 +668,8 @@ impl Call<'_> {
             return Err(invalid("Use --passcode-stdin to supply the old passcode."));
         }
         if args.flag("finish") {
-            if self.profile.is_some() || args.flag("passcode_stdin") {
-                return Err(invalid("Use --finish without a username or passcode."));
+            if self.profile.is_some() || args.flag("passcode_stdin") || args.opt("save_login").is_some() {
+                return Err(invalid("Use --finish without a username, passcode or login folder."));
             }
             let admin = client.control(&client.start()?, "migration-admins", &json!({}))?;
             let admin = admin.as_array().ok_or_else(|| internal("Missing administrator names."))?;
@@ -653,10 +688,15 @@ impl Call<'_> {
             return Err(Error::new("AUTH_REQUIRED", "Add --passcode-stdin, and give your old passcode as standard input."));
         }
         let passcode = if args.flag("passcode_stdin") { stdin()? } else { hidden_passcode("Old passcode: ")? };
+        let folder = self.login_folder(args)?;
+        if let Some(folder) = &folder {
+            folder.require_free(name)?;
+        }
         let created = client.call("auth.migrate", None, &json!({ "username": name, "passcode": passcode.trim() }))?;
-        let mut output = registration(created);
+        let mut output = save_login(registration(created), folder);
         if output["user"]["admin"] != true && let Err(error) = client.home.remove_legacy_profile(name) {
-            output["warning"] = format!("The login changed, but the legacy profile was not removed: {}", error.message).into();
+            let earlier = output["warning"].as_str().map_or(String::new(), |warning| format!("{warning} "));
+            output["warning"] = format!("{earlier}The login changed, but the legacy profile was not removed: {}", error.message).into();
         }
         Ok(output)
     }
@@ -883,19 +923,21 @@ struct Identity {
 impl Identity {
     fn resolve(client: &mut Client, call: &Call) -> Res<Self> {
         let environment = env_setting("LALIA_LOGIN")?;
+        let named_file = env_setting("LALIA_LOGIN_FILE")?;
         let from_stdin = call.matches.get_flag("login-stdin");
-        let value = match (call.profile, from_stdin, environment) {
-            (Some(value), false, None) => value.clone(),
-            (None, true, None) => stdin()?.trim().to_string(),
-            (None, false, Some(value)) => value,
-            (None, false, None) => return Err(login_required()),
-            _ => return Err(invalid("Use only one of --as, --login-stdin and LALIA_LOGIN.")),
+        let given = [call.profile.is_some(), from_stdin, call.login_file.is_some(), environment.is_some(), named_file.is_some()];
+        if given.into_iter().filter(|given| *given).count() > 1 {
+            return Err(invalid("Use only one of --as, --login-stdin, --login-file, LALIA_LOGIN and LALIA_LOGIN_FILE."));
+        }
+        let value = if from_stdin {
+            stdin()?.trim().to_string()
+        } else if let Some(path) = call.login_file.or(named_file.as_ref()) {
+            login_file::read(path)?
+        } else {
+            call.profile.cloned().or(environment).ok_or_else(login_required)?
         };
         let value = value.trim_start_matches('@');
-        if let Some((name, passcode)) = value.split_once(':')
-            && valid_login_name(name) && !passcode.is_empty() && passcode.len() < 256
-            && passcode.bytes().all(|b| b.is_ascii_graphic())
-        {
+        if let Some((name, passcode)) = split_login(value) {
             if !passcode.starts_with("lp_") && call.profile.is_none() {
                 return Self::human(client, name, passcode);
             }
@@ -947,6 +989,11 @@ fn passcode_missing(name: &str) -> Error {
          If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account."))
 }
 
+fn split_login(text: &str) -> Option<(&str, &str)> {
+    text.split_once(':').filter(|(name, passcode)| valid_login_name(name) && !passcode.is_empty() && passcode.len() < 256
+        && passcode.bytes().all(|b| b.is_ascii_graphic()))
+}
+
 fn valid_login_name(name: &str) -> bool {
     (2..=crate::mentions::MAX_NAME).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -967,8 +1014,36 @@ fn registration(created: Value) -> Value {
     let mut output = json!({ "username": name, "user": created["user"], "login": login,
         "passcode": (!is_agent).then_some(passcode),
         "next": is_agent.then(|| next_step("--as '<your-login>'", "")) });
-    if created["notice"].is_object() {
-        output["notice"] = created["notice"].clone();
+    // The code links the session if it appears in the log of this command.
+    for key in ["notice", "linked", "note", "link_code"] {
+        if !created[key].is_null() {
+            output[key] = created[key].clone();
+        }
+    }
+    output
+}
+
+/// Whether standard output and standard error go to the same place.
+fn same_output() -> bool {
+    use std::os::fd::AsFd;
+    let place = |fd: std::os::fd::BorrowedFd<'_>| {
+        let metadata = std::fs::File::from(fd.try_clone_to_owned().ok()?).metadata().ok()?;
+        Some((std::os::unix::fs::MetadataExt::dev(&metadata), std::os::unix::fs::MetadataExt::ino(&metadata)))
+    };
+    place(io::stdout().as_fd()).is_some_and(|stdout| Some(stdout) == place(io::stderr().as_fd()))
+}
+
+/// Save the login and take it out of the output. If that fails, show it: it cannot be shown again.
+fn save_login(mut output: Value, folder: Option<login_file::Folder>) -> Value {
+    let (Some(folder), Some(login)) = (folder, output["login"].as_str()) else { return output };
+    match folder.save(output["username"].as_str().unwrap_or_default(), login) {
+        Ok(path) => {
+            let path = path.to_string_lossy();
+            output["login"] = Value::Null;
+            output["next"] = next_step(&format!("--login-file {}", quote(&path)), "");
+            output["login_file"] = path.into();
+        }
+        Err(error) => output["warning"] = format!("The login was not saved, so it is shown here. {}", if error.code == "CONFLICT" { "The folder has a file with this name already." } else { &error.message }).into(),
     }
     output
 }

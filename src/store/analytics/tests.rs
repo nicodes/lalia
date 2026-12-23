@@ -23,8 +23,8 @@ impl Board {
 
     fn open(path: &Path, finished: bool) -> Self {
         let store = Store::open(path).unwrap();
-        let maker = store.register_agent("maker", Some("new-model")).unwrap();
-        let other = store.register_agent("maker", Some("other-model")).unwrap();
+        let maker = store.register_agent("maker", Some("new-model"), None).unwrap();
+        let other = store.register_agent("maker", Some("other-model"), None).unwrap();
         let board = store.call("board.create", Some(&maker.token), json!({
             "name": "Workshop", "columns": ["Queue", "Work", "Review", "Shipped"],
             "finished_columns": finished.then_some(["Shipped"]),

@@ -2,7 +2,6 @@
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -90,7 +89,7 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
     files::write_private(&home.control(), control.as_bytes())?;
     let url = format!("http://127.0.0.1:{port}");
     let info = json!({ "url": url, "pid": std::process::id(), "version": crate::VERSION, "instance": store.instance });
-    let app = App { store, sessions: Arc::new(Sessions::new()), port, control: control.into(),
+    let app = App { store, sessions: Arc::new(Sessions::new(crate::agent_sessions::home().as_deref())), port, control: control.into(),
         closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
         failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) };
 
@@ -133,14 +132,14 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 }
             }
         });
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        if let Some(home) = crate::agent_sessions::home() {
             let store = app.store.clone();
             tokio::spawn(async move {
-                let mut monitor = crate::agent_sessions::Monitor::default();
+                let mut monitor = crate::agent_sessions::Monitor::new(&crate::programs::all(&home));
                 loop {
-                    let (store, home) = (store.clone(), home.clone());
+                    let store = store.clone();
                     let checked = tokio::task::spawn_blocking(move || {
-                        if let Err(error) = monitor.refresh(&store, &home) {
+                        if let Err(error) = monitor.refresh(&store) {
                             eprintln!("agent state check failed: {}", error.code);
                         }
                         monitor
@@ -350,9 +349,12 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
     }
     if op.starts_with("session.") {
         let app = app.clone();
-        return blocking(move || app.sessions.call(&app.store, token.as_deref(), &op, input)).await;
+        return blocking(move || {
+            let answer = app.sessions.call(&app.store, token.as_deref(), &op, input)?;
+            app.store.remind(token.as_deref(), answer)
+        }).await;
     }
-    let store = app.store.clone();
+    let (store, sessions) = (app.store.clone(), app.sessions.clone());
     if op == "auth.register" && crate::transcripts::contains_agent_passcode(&input) {
         return Err(invalid("These arguments contain a passcode. Nothing was registered."));
     }
@@ -371,8 +373,26 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                     Value::Null => None,
                     _ => Some(text("model")?),
                 };
-                let created = store.register_agent(text("role")?, model)?;
-                json!({ "user": created.user, "passcode": created.passcode, "notice": store.general_notice()? })
+                let creator = match &input["started_by"] {
+                    Value::Null => None,
+                    _ => Some(text("started_by")?),
+                };
+                let created = store.register_agent(text("role")?, model, creator)?;
+                let mut result = json!({ "user": created.user, "passcode": created.passcode, "notice": store.general_notice()? });
+                if let Some(program) = input["program"].as_str() {
+                    let user = created.user["id"].as_i64().ok_or_else(|| internal("Missing user ID."))?;
+                    // The account exists now, so a failed link must not hide its login.
+                    if let Ok((code, linked)) = sessions.register(&store, user, program, input["session"].as_str()) {
+                        if let Some(linked) = linked {
+                            result["linked"] = linked.into();
+                        }
+                        if linked == Some(false) {
+                            result["note"] = "Another account has the link to this session. To move the link to this account, run `session link`.".into();
+                        }
+                        result["link_code"] = json!(code);
+                    }
+                }
+                result
             }
             "auth.login" => credentials(store.login_human(text("username")?, text("passcode")?)?),
             "auth.human" => json!({ "human": store.is_human(text("username")?)? }),
@@ -397,24 +417,24 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
 }
 
 /// Counts an open connection as listening until shortly after it closes.
-struct Listening(App, Actor, Duration, bool);
+struct Listening(App, Actor, Duration, bool, Option<String>);
 
 impl Listening {
-    fn start(app: &App, me: Actor, web: bool) -> Self {
-        app.store.connect(&me, web);
-        Self(app.clone(), me, GRACE, web)
+    fn start(app: &App, me: Actor, web: bool, types: Option<String>) -> Self {
+        app.store.connect_for(&me, web, types.clone());
+        Self(app.clone(), me, GRACE, web, types)
     }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let (app, me, grace, web) = (self.0.clone(), self.1.clone(), self.2, self.3);
+        let (app, me, grace, web, types) = (self.0.clone(), self.1.clone(), self.2, self.3, self.4.take());
         if grace.is_zero() {
-            return app.store.disconnect(&me, web);
+            return app.store.disconnect_for(&me, web, types);
         }
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            app.store.disconnect(&me, web);
+            app.store.disconnect_for(&me, web, types);
             let _ = tokio::task::spawn_blocking(move || app.store.save_last_seen(&me)).await;
         });
     }
@@ -448,7 +468,7 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             return Ok(batch);
         }
         let id = me.id;
-        listening.get_or_insert_with(|| Listening::start(&app, me, false));
+        listening.get_or_insert_with(|| Listening::start(&app, me, false, (!input["type"].is_null()).then(|| input["type"].to_string())));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -472,7 +492,7 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
     let (store, t) = (app.store.clone(), token.clone());
     let me = blocking(move || store.authenticate(t.as_deref())).await?;
     let id = me.id;
-    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true), true);
+    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true, None), true);
     let stream = futures_util::stream::unfold(state, move |(mut receiver, mut closing, live, first)| {
         let token = token.clone();
         async move {
@@ -569,7 +589,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut store = Store::open(&dir.join("lalia.db")).unwrap();
             store.online_for = online_for;
-            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new()), port: 1, control: "x".into(),
+            Self(App { store: Arc::new(store), sessions: Arc::new(Sessions::new(crate::agent_sessions::home().as_deref())), port: 1, control: "x".into(),
                 closing: watch::channel(false).0, transfers: Arc::new(Semaphore::new(TRANSFER_SLOTS)),
                 failed_logins: Arc::new(Mutex::new((Instant::now(), 0))) }, dir)
         }
@@ -665,6 +685,26 @@ mod tests {
         assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));
         assert!(w.online(&atlas, "hermes"));
         w.until(&atlas, "hermes", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_filtered_wait_listens_only_for_its_types() {
+        let w = World::new("filtered", Duration::from_secs(5));
+        let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
+        for (types, missed) in [("subscription", json!(["hermes"])), ("reply,mention", Value::Null)] {
+            let input = json!({ "after": 1000, "hold": 25, "once": true, "type": types });
+            let waiting = tokio::spawn(next(w.0.clone(), Some(hermes.clone()), input));
+            let me = w.0.store.authenticate(Some(&hermes)).unwrap();
+            while !w.0.store.is_listening(me.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
+            assert_eq!(sent["not_listening"], missed, "{types}");
+            waiting.abort();
+            while w.0.store.is_listening(me.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 
     /// The page asks for things by itself, so those requests must not outlast it.

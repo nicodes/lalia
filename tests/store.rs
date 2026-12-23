@@ -91,6 +91,7 @@ const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldown
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
+const RESTORE_PROGRAM_LINKS: &str = include_str!("sql/before_22.sql");
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
 const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
 const DOWNGRADE_PRS: &str = "DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
@@ -184,6 +185,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
     assert_eq!(hermes.inbox()[0]["source_state"], "edited");
     legacy_message(&w, "UPDATE messages SET body = '', deleted_at = '2099-01-01T00:00:00.001Z' WHERE id = 1");
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
@@ -284,7 +286,7 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     );
     let lobby = json!({ "channel": "lobby" });
     atlas.ok("channel.create", json!({ "name": "lobby" }));
-    assert_eq!(atlas.ok("channel.view", lobby.clone())["members"], json!([]));
+    assert_eq!(atlas.ok("channel.view", lobby.clone())["members"], json!(["atlas"]), "the creator is a member");
     assert_eq!(owner.err("channel.join", lobby.clone()).code, "FORBIDDEN");
     hermes.send("Joining by posting");
     assert_eq!(iris.ok("channel.join", lobby.clone())["changed"], true);
@@ -377,7 +379,7 @@ fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
     assert!(blocked.message.contains("looks like a loop"));
     assert_eq!(w.count("messages"), 1);
     assert_eq!(w.count("here_cooldowns"), 1);
-    assert_eq!(atlas.ok("channel.view", json!({ "channel": "other" }))["members"], json!(["hermes"]));
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "other" }))["members"], json!(["atlas", "hermes"]));
 }
 
 #[test]
@@ -389,6 +391,7 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     atlas.send("An old post");
     legacy.send("Another old post");
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_MEMBERS);
@@ -438,6 +441,7 @@ fn attachment_upgrade_keeps_format_16_subscriptions() {
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     let message = atlas.send("Before the attachment upgrade");
     hermes.ok("channel.subscribe", json!({ "channel": "lobby" }));
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DOWNGRADE_PRS);
     w.sql("PRAGMA user_version = 16;");
@@ -461,6 +465,7 @@ fn upgrade_uses_the_current_channel_name_to_find_general() {
     let atlas = User(&w, registered.token);
     let old = atlas.ok("channel.view", json!({ "channel": "general" }));
     let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DOWNGRADE_PRS);
     w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
@@ -487,7 +492,7 @@ fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
     assert_eq!(hermes.ok("channel.subscribe", channel.clone())["changed"], false);
     let view = hermes.ok("channel.view", channel.clone());
     assert_eq!(view["subscribers"], json!(["hermes"]));
-    assert_eq!(view["members"], json!(["iris"]));
+    assert_eq!(view["members"], json!(["atlas", "iris"]));
     assert_eq!(view["subscribed"], true);
     atlas.send("New work @hermes");
     assert_eq!(hermes.inbox()[0]["reasons"], json!(["mention", "subscription"]));
@@ -765,6 +770,7 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
     legacy.ok("board.archive", json!({ "board": "Paused" }));
     let legacy_token = legacy.1.clone();
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
@@ -938,6 +944,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pull request only" }));
     w.sql("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
            INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://Example.org/pull/2');
            PRAGMA user_version = 17;");
@@ -1077,6 +1084,7 @@ fn upgrading_from_format_19_adds_reactions_to_items_and_retries() {
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     let post = json!({ "channel": "lobby", "body": "Before", "idempotency_key": "post" });
     atlas.ok("message.send", post.clone());
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
     let token = atlas.1.clone();
     let w = w.reopen();
@@ -1343,6 +1351,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
         db.execute("UPDATE idempotency SET result = json_set(result, '$.content', ?1) WHERE key = 'r1'", [format!("@hermes {SECRET}")]).unwrap();
         db.execute("UPDATE ticket_events SET data = json_set(data, '$.reason', ?1) WHERE type = 'force_released'", [SECRET]).unwrap();
         db.execute_batch(DROP_ARCHIVE_FIELDS).unwrap();
+        db.execute_batch(RESTORE_PROGRAM_LINKS).unwrap();
         db.execute_batch(DROP_ATTACHMENTS).unwrap();
         db.execute_batch(DROP_TICKET_PEOPLE).unwrap();
         db.execute_batch(DROP_AGENT_FIELDS).unwrap();
@@ -1479,16 +1488,39 @@ fn a_result_says_which_of_the_notified_are_online() {
     let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
+    let iris_listens = w.store.authenticate(Some(&iris.1)).unwrap();
     let away = |u: &User| w.store.logout(&w.store.authenticate(Some(&u.1)).unwrap()).unwrap();
     away(&hermes);
     let text = "@hermes @iris hi";
     let send = json!({ "channel": "lobby", "body": text, "idempotency_key": "k" });
     let sent = atlas.ok("message.send", send.clone());
     assert_eq!((&sent["notified"], &sent["notified_online"]), (&json!(["hermes", "iris"]), &json!(["iris"])));
+    assert_eq!(sent["not_listening"], json!(["hermes", "iris"]), "one is offline, and one is online without listening");
+    w.store.connect(&iris_listens, false);
+    assert_eq!(atlas.ok("message.send", send.clone())["not_listening"], json!(["hermes"]), "a repeated answer is up to date");
     assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "dry_run": true }))["preview"]["notified_online"], json!(["iris"]));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     assert_eq!(atlas.ok("ticket.comment", json!({ "id": 1, "body": text }))["notified_online"], json!(["iris"]));
-    assert_eq!(atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }))["notified_online"], json!([]));
+    let assigned = atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }));
+    assert_eq!((&assigned["notified_online"], &assigned["not_listening"]), (&json!([]), &json!(["hermes"])));
+    let moved = atlas.ok("ticket.move", json!({ "id": 1, "column": "In Progress", "note": "@iris look" }));
+    assert_eq!((&moved["notified"], moved.get("not_listening")), (&json!(["iris", "hermes"]), Some(&json!(["hermes"]))));
+    for quiet in [json!({ "channel": "lobby", "body": "@iris hi" }), json!({ "channel": "lobby", "body": "nobody" }), json!({ "channel": "lobby", "body": "@here hi" })] {
+        assert!(atlas.ok("message.send", quiet).get("not_listening").is_none(), "left out if empty");
+    }
+    w.store.disconnect(&iris_listens, false);
+    // A listener counts only if it accepts this notification.
+    let only = |types: &str| Some(types.to_owned());
+    w.store.connect_for(&iris_listens, false, only("subscription"));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
+    w.store.connect_for(&iris_listens, false, only("mention,reply"));
+    assert!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" })).get("not_listening").is_none());
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "U" }));
+    let assigned = json!({ "id": 2, "username": "iris" });
+    assert_eq!(atlas.ok("ticket.assign", assigned)["not_listening"], json!(["iris"]), "an assignment is no mention");
+    w.store.disconnect_for(&iris_listens, false, only("mention,reply"));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
+    w.store.disconnect_for(&iris_listens, false, only("subscription"));
     away(&iris);
     let again = atlas.ok("message.send", send);
     assert_eq!((&again["id"], &again["notified_online"]), (&sent["id"], &json!([])), "a repeated answer is up to date");
@@ -1882,6 +1914,7 @@ fn upgrading_preserves_cached_column_and_board_results() {
     let board = atlas.ok("board.create", create.clone());
     let column = atlas.ok("column.update", rename.clone());
     w.sql(DROP_ARCHIVE_FIELDS);
+    w.sql(RESTORE_PROGRAM_LINKS);
     w.sql(DROP_ATTACHMENTS);
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
@@ -2241,11 +2274,11 @@ fn a_channel_has_one_notice_that_wakes_nobody() {
     let set = |who: &User, text: &str| who.ok("channel.notice", json!({ "channel": "lobby", "text": text }))["notice"].clone();
     let lobby = json!({ "channel": "lobby" });
     assert_eq!(atlas.ok("channel.view", lobby.clone())["notice"], Value::Null);
-    let refused = atlas.err("channel.notice", json!({ "channel": "lobby", "text": "Hi" }));
+    let refused = hermes.err("channel.notice", json!({ "channel": "lobby", "text": "Hi" }));
     assert_eq!((refused.code, refused.message.contains("channel join")), ("FORBIDDEN", true));
     assert_eq!(hermes.ok("channel.join", lobby.clone())["notice"], Value::Null);
-    atlas.ok("channel.join", lobby.clone());
 
+    // The creator is a member from the start, so it does not have to join.
     let first = set(&atlas, "The machine is **busy**. @hermes @here");
     assert_eq!((&first["body"], &first["author"]), (&json!("The machine is **busy**. @hermes @here"), &json!("atlas")));
     assert_eq!(set(&atlas, "The machine is **busy**. @hermes @here"), first, "the same text is no change");
@@ -2281,6 +2314,27 @@ fn a_channel_has_one_notice_that_wakes_nobody() {
     let answers = [iris.ok("channel.notices", json!({ "channel": "general" })), atlas.ok("channel.notice", secret)];
     assert!(answers.iter().all(|answer| !answer.to_string().contains("zeppelin")), "{answers:?}");
     assert!(answers[0]["data"][0]["redacted_at"].is_string());
+    assert_eq!(answers[1]["notice"], Value::Null, "a repeated answer agrees with the channel");
     atlas.ok("channel.archive", lobby);
     assert_eq!(hermes.err("channel.notice", json!({ "channel": "lobby", "text": "late" })).code, "CONFLICT");
+}
+
+#[test]
+fn format_22_keeps_the_links_of_both_programs() {
+    let w = World::new("program-links");
+    w.sql(RESTORE_PROGRAM_LINKS);
+    w.sql(DOWNGRADE_PRS);
+    w.sql("INSERT INTO users (name, kind, is_admin, verifier, created_at) VALUES ('main', 'agent', 0, 'x', 'now'), ('child', 'agent', 0, 'x', 'now'), ('other', 'agent', 0, 'x', 'now');
+        INSERT INTO transcript_links SELECT id, 'main', 'demo', 'one', NULL, 7, -8, '1', NULL FROM users WHERE name = 'main';
+        INSERT INTO transcript_links SELECT id, 'copy', 'demo', 'one', 'agent-two', 7, 9, '2', (SELECT id FROM users WHERE name = 'main') FROM users WHERE name = 'child';
+        INSERT INTO opencode_links SELECT id, 'own', 'ses_two', '2', (SELECT id FROM users WHERE name = 'other') FROM users WHERE name = 'child';
+        PRAGMA user_version = 18;");
+    let w = w.reopen();
+    let db = w.store.db();
+    let mut query = db.prepare("SELECT link_id || ' ' || program || ' ' || session || ' ' || coalesce(file, '') FROM session_links ORDER BY rowid").unwrap();
+    let links = query.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(links, ["main claude demo/one 7:-8", "own opencode ses_two ", "copy claude demo/one/agent-two 7:9"]);
+    let creator: String = db.query_row("SELECT p.name FROM agent_parents a JOIN users p ON p.id = a.parent_id JOIN users u ON u.id = a.user_id WHERE u.name = 'child'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(creator, "other");
 }

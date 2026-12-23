@@ -111,7 +111,8 @@ struct Live {
     user: i64,
     /// Held long polls and event streams.
     connections: usize,
-    listeners: usize,
+    /// The notification types that each open `wait` or `listen` accepts; none means all.
+    listeners: Vec<Option<String>>,
     /// When the newest listener connected.
     listened_at: Option<DateTime<Utc>>,
     web: bool,
@@ -120,14 +121,14 @@ struct Live {
 
 impl Live {
     fn listening_since(&self) -> Option<DateTime<Utc>> {
-        self.listened_at.filter(|_| self.listeners > 0)
+        self.listened_at.filter(|_| !self.listeners.is_empty())
     }
 }
 
 #[derive(Default)]
 struct Presence {
     sessions: HashMap<i64, Live>,
-    harness: HashMap<i64, Observation>,
+    programs: HashMap<i64, Observation>,
     announced: HashMap<i64, Reading>,
 }
 
@@ -322,6 +323,9 @@ impl Store {
         if version < 21 {
             tx.execute_batch(include_str!("migrations/0021_feedback.sql"))?;
         }
+        if version < 22 {
+            tx.execute_batch(include_str!("migrations/0022_session_links.sql"))?;
+        }
         if version < 23 {
             tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
         }
@@ -424,7 +428,7 @@ impl Store {
 
         if request.dry_run {
             let mut preview = ctx.execute(&request.args, run)?;
-            self.add_online(&tx, &mut preview)?;
+            self.add_online(&tx, &ctx.me, &mut preview)?;
             let notice = ctx.notice()?;
             // Dropping the transaction undoes everything the preview did.
             return Ok(with_notice(json!({ "dry_run": true, "preview": preview }), notice));
@@ -434,7 +438,7 @@ impl Store {
             Some(key) => ctx.once(op, key, &request.args, run)?,
             None => (ctx.execute(&request.args, run)?, false),
         };
-        self.add_online(&tx, &mut result)?;
+        self.add_online(&tx, &ctx.me, &mut result)?;
         if polling && request.args.flag("once") && result["data"].as_array().is_some_and(|d| !d.is_empty()) {
             // `wait` ends here, and its user has something to do.
             self.note_command(&tx, &ctx.me, time)?;
@@ -466,6 +470,21 @@ impl Store {
 
     pub(crate) fn authenticate_command(&self, token: Option<&str>) -> Res<Actor> {
         self.authenticate_as(token, true)
+    }
+
+    fn notice(&self, db: &Connection, me: &Actor) -> Res<Value> {
+        if me.human {
+            return Ok(Value::Null);
+        }
+        let unread: i64 = db.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [me.id], |r| r.get(0))?;
+        Ok(json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) }))
+    }
+
+    /// Add the reminder to an answer that was made outside the store.
+    pub(crate) fn remind(&self, token: Option<&str>, answer: Value) -> Res<Value> {
+        let me = self.authenticate(token)?;
+        let notice = self.notice(&self.db(), &me)?;
+        Ok(with_notice(answer, notice))
     }
 
     fn authenticate_as(&self, token: Option<&str>, command: bool) -> Res<Actor> {
@@ -502,23 +521,34 @@ impl Store {
     /// Count a live connection. `web` marks the session as the web app's: its requests go on
     /// by themselves, so only the connection says whether anybody is there.
     pub fn connect(&self, me: &Actor, web: bool) {
+        self.connect_for(me, web, None);
+    }
+
+    /// Like `connect`, for a listener that accepts only some notification types.
+    pub fn connect_for(&self, me: &Actor, web: bool, types: Option<String>) {
         let mut live = self.live();
         let entry = live.sessions.entry(me.session).or_default();
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
         if !web {
-            entry.listeners += 1;
+            entry.listeners.push(types);
             entry.listened_at = Some(Utc::now());
         }
         self.announce(&mut live);
     }
 
     pub fn disconnect(&self, me: &Actor, web: bool) {
+        self.disconnect_for(me, web, None);
+    }
+
+    pub fn disconnect_for(&self, me: &Actor, web: bool, types: Option<String>) {
         let mut live = self.live();
         if let Some(entry) = live.sessions.get_mut(&me.session) {
             entry.connections = entry.connections.saturating_sub(1);
-            entry.listeners = entry.listeners.saturating_sub(usize::from(!web));
+            if !web && let Some(index) = entry.listeners.iter().position(|open| *open == types) {
+                entry.listeners.swap_remove(index);
+            }
         }
         self.announce(&mut live);
     }
@@ -539,6 +569,12 @@ impl Store {
         self.live().sessions.values().any(|l| l.user == user && l.connections > 0)
     }
 
+    /// Whether an open `wait` or `listen` of this agent accepts a notification with these reasons.
+    fn accepts(&self, user: i64, reasons: &[String]) -> bool {
+        self.live().sessions.values().filter(|l| l.user == user).flat_map(|l| &l.listeners)
+            .any(|types| types.as_ref().is_none_or(|types| reasons.iter().any(|reason| types.contains(reason.as_str()))))
+    }
+
     fn session_listening(&self, session: i64) -> bool {
         self.live().sessions.get(&session).is_some_and(|l| l.connections > 0)
     }
@@ -549,21 +585,32 @@ impl Store {
         self.announce(&mut live);
     }
 
-    /// Say which of the people a result says were notified are online. Worked out for every
-    /// answer, so a replayed one is right too.
-    fn add_online(&self, tx: &Connection, result: &mut Value) -> Res<()> {
+    /// Say which of the agents a result says were notified are online, and which do not listen.
+    /// Worked out for every answer, so a replayed one is right too.
+    fn add_online(&self, tx: &Connection, me: &Actor, result: &mut Value) -> Res<()> {
         let Some(names) = result["notified"].as_array() else { return Ok(()) };
-        let mut online = Vec::new();
+        let (mut online, mut not_listening) = (Vec::new(), Vec::new());
         for name in names {
-            let id = tx.query_row(
+            let id: Option<i64> = tx.query_row(
                 "SELECT id FROM users WHERE name = ?1 AND suspended_at IS NULL AND EXISTS
                      (SELECT 1 FROM sessions WHERE user_id = users.id AND revoked_at IS NULL)",
                 [name.as_str()], |r| r.get(0)).optional()?;
-            if id.and_then(|id| self.reading(id)).is_some_and(|reading| reading.state.online()) {
+            let is_online = id.and_then(|id| self.reading(id)).is_some_and(|reading| reading.state.online());
+            if is_online {
                 online.push(name.clone());
+            }
+            let reasons: Option<String> = tx.query_row(
+                "SELECT reasons FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_id IN (?3, ?4) ORDER BY id DESC LIMIT 1",
+                params![id, me.id, result["id"].as_i64(), result["comment_id"].as_i64()], |r| r.get(0)).optional()?;
+            let reasons: Vec<String> = reasons.and_then(|reasons| serde_json::from_str(&reasons).ok()).unwrap_or_default();
+            if !is_online || !id.is_some_and(|id| self.accepts(id, &reasons)) {
+                not_listening.push(name.clone());
             }
         }
         result["notified_online"] = online.into();
+        if !not_listening.is_empty() {
+            result["not_listening"] = not_listening.into();
+        }
         if result["here"]["notified"].as_u64().unwrap_or_default() > 0 {
             let (kind, id) = if let Some(id) = result["comment_id"].as_i64() {
                 ("comment", id)
@@ -726,11 +773,7 @@ impl Ctx<'_> {
 
     /// The reminder added to every authenticated result.
     fn notice(&self) -> Res<Value> {
-        if self.me.human {
-            return Ok(Value::Null);
-        }
-        let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
-        Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
+        self.store.notice(self.tx, &self.me)
     }
 
     /// Run a mutation at most once per key, replaying the first result to later retries.

@@ -205,7 +205,7 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
         return true;
     }
     if kind == "notice" && holds == "channel" && result["notice"]["id"] == id {
-        result["notice"]["body"] = ERASED.into();
+        result["notice"] = Value::Null;
         return true;
     }
     if holds != kind {
