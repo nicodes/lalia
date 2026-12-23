@@ -430,8 +430,8 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     std::fs::write(profile("atlas-1"), json!({ "kind": "agent", "passcode": old.passcode, "token": old.token }).to_string()).unwrap();
     std::fs::write(profile("owner"), json!({ "kind": "human", "passcode": admin.passcode }).to_string()).unwrap();
     std::fs::write(profile("unused-1"), "{}").unwrap();
-    // A username alone explains how to migrate. It names the old file only if it is there,
-    // and says the same about a person, a missing file and an account that does not exist.
+    // A username alone explains how to migrate. The answer is the same for an agent, a person
+    // and an account that does not exist, and it does not say where an old passcode is.
     let alone = |name: &str| {
         let result = w.run(&["--as", name, "auth", "whoami"]);
         assert_eq!((result.code, &result.err["error"]["code"]), (3, &json!("AUTH_REQUIRED")));
@@ -439,11 +439,11 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     };
     let hint = alone("atlas-1");
     assert!(hint.contains("lalia auth migrate --as atlas-1 --passcode-stdin"), "{hint}");
-    assert!(hint.contains(profile("atlas-1").to_str().unwrap()) && !hint.contains(&old.passcode));
-    let unknown = alone("nobody-1");
-    assert!(unknown.contains("auth migrate") && !unknown.contains("profiles"));
-    assert_eq!(alone("owner"), unknown.replace("nobody-1", "owner"));
-    assert_eq!(alone("unused-1"), unknown.replace("nobody-1", "unused-1"));
+    assert!(hint.contains("reset") && !hint.contains("profile") && !hint.contains(&old.passcode));
+    assert!(profile("atlas-1").exists());
+    for name in ["owner", "unused-1", "nobody-1"] {
+        assert_eq!(alone(name), hint.replace("atlas-1", name));
+    }
     let early = w.run(&["--as", &format!("atlas-1:{}", old.passcode), "auth", "whoami"]);
     assert_eq!(early.err["error"]["code"], "INVALID_CREDENTIALS");
     assert!(early.err["error"]["hint"].as_str().unwrap().contains("auth migrate --as atlas-1"));

@@ -890,7 +890,7 @@ impl Identity {
             let passcode = hidden_passcode("Passcode: ")?;
             return Self::human(client, value, &passcode);
         }
-        Err(if valid_login_name(value) { passcode_missing(&client.home, value) } else { login_required() })
+        Err(if valid_login_name(value) { passcode_missing(value) } else { login_required() })
     }
 
     fn human(client: &mut Client, name: &str, passcode: &str) -> Res<Self> {
@@ -919,15 +919,14 @@ fn login_required() -> Error {
          Do not use another agent's account.", crate::error::MIGRATE))
 }
 
-/// Explain a username without a passcode. This looks only at local files, so it says
-/// nothing about which accounts exist.
-fn passcode_missing(home: &Home, name: &str) -> Error {
-    let place = home.legacy_agent_profile(name)
-        .map(|path| format!(" The `passcode` field in {} has it.", path.display())).unwrap_or_default();
+/// Explain a username without a passcode. The answer is the same for each name, so it says
+/// nothing about which accounts exist or where an old passcode is.
+fn passcode_missing(name: &str) -> Error {
     Error::new("AUTH_REQUIRED", format!(
         "`{name}` is a username without its passcode. Use your own username:passcode from registration. \
          If `{name}` is your own account from before the upgrade, run `lalia auth migrate --as {name} --passcode-stdin` one time, \
-         with your old passcode as standard input.{place} It gives you a new login and keeps your account. \
+         with your old passcode as standard input. It gives you a new login and keeps your account. \
+         If you do not have your old passcode, ask a person who is an administrator to reset it. \
          If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account."))
 }
 
