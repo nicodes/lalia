@@ -546,6 +546,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("unread_at", Time, ""),
             // For `wait`: without what it delivered a short time ago, and with whole texts.
             opt("fresh", Flag, ""), opt("direct", Flag, ""), opt("whole", Flag, ""), opt("collect", Int(0, 300), ""), opt("within", Int(0, i64::MAX), ""),
+            // When this `wait` first looked. What another one delivered since then is new to it.
+            opt("started", Time, ""),
         ], "batch", "Long poll behind `listen` and `wait`").hide(),
         cmd("listen", User, Local, vec![
             opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),

@@ -276,7 +276,10 @@ fn fill(ctx: &Ctx, args: &Args, items: Option<&mut Vec<Value>>) -> Res<()> {
 /// `wakes` says, so the rest is left out first if there is no space.
 fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
     let since = stamp(ctx.time - REPEAT_AFTER);
-    let recent = "EXISTS (SELECT 1 FROM deliveries d WHERE d.notification_id = n.id AND d.delivered_at > ?)";
+    // Another `wait` of this account can deliver an item before this one looks. That does not count here.
+    let started = args.opt("started").unwrap_or("9999").to_owned();
+    let period = || [since.clone(), started.clone()].map(|time| Box::new(time) as Box<dyn ToSql>);
+    let recent = "EXISTS (SELECT 1 FROM deliveries d, (SELECT ? AS since, ? AS started) WHERE d.notification_id = n.id AND d.delivered_at > since AND d.delivered_at < started)";
     let direct = DIRECT.iter().map(|reason| format!("n.reasons LIKE '%\"{reason}\"%'")).collect::<Vec<_>>().join(" OR ");
     let wakes = format!("(json_extract(n.source, '$.fyi') IS NULL{})", if args.flag("direct") { format!(" AND ({direct})") } else { String::new() });
     let mut data = Vec::new();
@@ -285,7 +288,8 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
     let mut left = args.opt_int("byte_limit").unwrap_or(i64::MAX);
     for (condition, ends) in [(wakes.clone(), true), (format!("NOT {wakes}"), false)] {
         let mut filter = filter(ctx, args)?;
-        filter.and(&format!("NOT {recent}"), since.clone());
+        filter.raw(format!("NOT {recent}"));
+        filter.values.extend(period());
         filter.raw(condition);
         let mut page = args.clone();
         // Nothing overtakes an item that ends the wait and had no space.
@@ -310,7 +314,8 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
     }
     fill(ctx, args, Some(&mut data))?;
     let mut filter = filter(ctx, args)?;
-    filter.and(recent, since);
+    filter.raw(recent);
+    filter.values.extend(period());
     let mut query = ctx.tx.prepare(&format!("SELECT n.id FROM notifications n WHERE {} ORDER BY n.id LIMIT 50", filter.clauses.join(" AND ")))?;
     let unhandled = query.query_map(rusqlite::params_from_iter(filter.values.iter()), |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(json!({ "data": data, "high_water": high_water, "now": ctx.now, "remaining": remaining, "wakes": waking, "unhandled": unhandled }))
