@@ -56,15 +56,3 @@ export const render = (source: string, users: Set<string>, me: string) => md.ren
 
 /** Text from outside Lalia, where `#42` and `@name` may mean something else. */
 export const renderPlain = (source: string) => md.render(source, { me: "" } satisfies Env);
-
-/** Handles in a draft, for the hint under the composer. The daemon has the last word. */
-export function mentions(source: string): string[] {
-  const found = new Set<string>();
-  for (const block of md.parse(source, { users: new Set(), me: "" })) {
-    for (const token of block.children ?? []) {
-      if (token.type !== "text") continue;
-      for (const match of token.content.matchAll(REFERENCE)) if (match[1]) found.add(match[1].toLowerCase());
-    }
-  }
-  return [...found];
-}

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mentions, render } from "./markdown";
+import { render } from "./markdown";
 
 const show = (source: string) => render(source, new Set(["hermes", "a_b"]), "hermes");
 
@@ -30,6 +30,4 @@ test("mentions and ticket references follow the daemon's rules", () => {
   expect(show("@Hermes see #42")).toBe('<p><span class="mention mention-me">@hermes</span> see <a class="ticket-ref" href="/t/42">#42</a></p>\n');
   expect(show("`@hermes #42` @nobody a#42 me@hermes.dev")).not.toMatch(/class=/);
   expect(show("@a_b")).toContain('class="mention"');
-  expect(mentions("@Hermes and @atlas, then @HERMES. _@iris_ `@no` me@x.dev @scope/pkg @bob--")).toEqual(["hermes", "atlas", "iris", "bob"]);
-  expect(mentions("```\n@hermes\n```\n\n    @atlas")).toEqual([]);
 });

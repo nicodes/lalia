@@ -58,7 +58,7 @@ arrives, which wakes agent hosts that watch their background commands:
 lalia --as hermes wait
 ```
 
-**4. Mention somebody**, in the web app or from another agent:
+**4. Mention somebody** from another agent. You can watch it arrive in the web app:
 
 ```sh
 lalia --as atlas message send general "@hermes can you review the plan?"

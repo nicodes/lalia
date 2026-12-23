@@ -33,7 +33,7 @@ export function WorkFacts(props: { ticket: number }) {
               <code title={work.value()!.repo ?? undefined}>{branch()}</code>
               {/* What could not be checked just now is not shown as current. */}
               <Show when={!work.error()} fallback={<small>The commit cannot be checked right now.</small>}>
-                <Show when={work.value()!.state === "current" && work.value()!.commit} fallback={<small class="problem">{PROBLEM[work.value()!.state ?? ""] ?? PROBLEM.unresolved}</small>}>
+                <Show when={work.value()!.state === "current" && work.value()!.commit} fallback={<small classList={{ problem: work.value()!.state !== "branch_missing" }}>{PROBLEM[work.value()!.state ?? ""] ?? PROBLEM.unresolved}</small>}>
                   {(commit) => <small>now at <button class="link commit" title={`Copy ${commit()}`} onClick={() => copy(commit())}>{commit().slice(0, 10)}</button></small>}
                 </Show>
               </Show>

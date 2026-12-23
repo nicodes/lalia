@@ -6,10 +6,7 @@ import { onChange } from "./live";
 const build = (page: Document) => [...page.querySelectorAll('script[src^="/assets/"], link[rel=stylesheet][href^="/assets/"]')].map((e) => e.getAttribute("src") ?? e.getAttribute("href")).sort().join();
 const mine = build(document);
 
-/** Something written or cleared here that a refresh would lose. What is typed in a search box is no loss. */
-const unsent = () => [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("textarea, input:not([type=search])")].some((e) => e.value !== e.defaultValue.replace(/\r\n?/g, "\n"));
-
-/** Only ever offers: the page may hold a draft, so when to refresh is up to whoever is using it. */
+/** Only ever offers: when to lose their place is up to whoever is reading. */
 export function UpgradeNotice() {
   const [outdated, setOutdated] = createSignal(false);
   // An upgrade restarts the daemon, and every page then connects again.
@@ -20,15 +17,12 @@ export function UpgradeNotice() {
     const served = build(new DOMParser().parseFromString(await response.text().catch(() => ""), "text/html"));
     if (served) setOutdated(served !== mine);
   });
-  const refresh = () => {
-    if (!unsent() || confirm("Refresh now? What you have written here but not sent will be lost.")) location.reload();
-  };
   return (
     <div role="status">
       <Show when={outdated()}>
         <div class="upgraded">
           <p><strong>Lalia was upgraded.</strong> Refresh to get the new version.</p>
-          <button onClick={refresh}>Refresh</button>
+          <button onClick={() => location.reload()}>Refresh</button>
           <button class="link" onClick={() => setOutdated(false)}>Not now</button>
         </div>
       </Show>
