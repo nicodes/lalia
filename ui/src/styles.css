@@ -381,6 +381,9 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .done a:hover, .agent-links a:hover { text-decoration: underline; }
 .agents .assigned { margin-top: 0.15rem; }
 .agents .assigned li { line-height: 1.5; overflow-wrap: anywhere; }
+.feedback { max-width: 78ch; }
+.feedback .byline { overflow-wrap: anywhere; }
+.feedback .byline a:hover { text-decoration: underline; }
 .doings li { display: flex; gap: 0.75rem; }
 .doings li > div { min-width: 0; }
 .doings .actor { margin-right: 0.3rem; }
@@ -559,6 +562,8 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .bar:has(.state) { flex-wrap: wrap; row-gap: 0.25rem; }
   .bar:has(.state) h1 { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .bar p.state { order: 1; flex-basis: 100%; white-space: normal; }
+  .bar .switch:has(> :nth-child(3)) { order: 2; flex-basis: 100%; }
+  .bar .switch > button { flex: 1; }
   .scroll, .board, .filter-bar, .upgraded { padding-inline: 1rem; }
   .members .menu summary span { display: none; }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
