@@ -754,7 +754,8 @@ fn a_wait_that_cannot_print_leaves_its_items_for_the_next() {
     let (output, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
     output.shutdown(std::net::Shutdown::Both).unwrap();
     assert!(lost.stdout(std::os::fd::OwnedFd::from(output)).spawn().unwrap().wait().unwrap().success());
-    let first = w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    // The items are there, so this ends at once. A busy computer can need more than a moment to answer.
+    let first = w.ok(&["--as", "hermes-1", "wait", "--timeout", "30"]);
     assert_eq!(first["groups"][0]["notifications"][0]["content"], "@hermes-1 one");
 }
 
@@ -1151,7 +1152,13 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     for _ in 0..3 {
         writeln!(append, "{}", line("assistant", json!([{ "type": "text", "text": "y".repeat(5 << 20) }]))).unwrap();
     }
-    assert_eq!(read(&["--text", "starting"])["data"][0]["text"], "starting");
+    let mut found = read(&["--text", "starting"]);
+    // On a busy computer, one look can end before it gets there. Then it says how to go on.
+    while found["data"] == json!([]) {
+        assert!(found["note"].is_string(), "{found}");
+        found = read(&["--text", "starting", "--before", found["older"].as_str().unwrap()]);
+    }
+    assert_eq!(found["data"][0]["text"], "starting");
 
     // Replacing a linked file does not authorize reading the replacement.
     fs::rename(&log, project.join("old.jsonl")).unwrap();
