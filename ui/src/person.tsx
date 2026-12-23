@@ -244,9 +244,21 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
   });
 
   // A call and its result can arrive far apart, so they are matched here.
-  const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call").map((e) => e.tool_id)));
+  const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call" || e.kind === "command").map((e) => e.tool_id)));
   const results = createMemo(() => new Map((entries() ?? []).filter((e) => e.kind === "result").map((e) => [e.tool_id, e])));
-  const rows = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
+  const listed = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
+  /** Commands that follow each other share the row of the first one. */
+  const commands = createMemo(() => {
+    const groups = new Map<string, Entry[]>();
+    let group: Entry[] | undefined;
+    for (const e of listed()) {
+      if (e.kind !== "command") group = undefined;
+      else if (group) group.push(e);
+      else groups.set(e.id, group = [e]);
+    }
+    return groups;
+  });
+  const rows = createMemo(() => listed().filter((e) => e.kind !== "command" || commands().has(e.id)));
   /** What an agent was started with: the first prompt of a subagent, once the start of the log is here. */
   const birth = createMemo(() => (props.started && !older() ? entries()?.find((e) => e.kind === "prompt") : undefined));
   const full = async (id: string) => {
@@ -268,9 +280,11 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
           <ol class="transcript">
             <For each={rows()} fallback={<Empty title="Nothing in this session yet" />}>
               {(e) => (
-                <li class={`entry ${e.kind}`}>
+                <li class={`entry ${e.kind === "notice" ? "event" : e.kind}`}>
                   <Switch>
                     <Match when={e.kind === "prompt"}><p class="byline"><b>{e === birth() ? (props.by ? `${props.by} created ${props.name}` : `Created ${props.name}`) : `Message to ${props.name}`}</b> <Show when={e.at}>{(at) => <Time at={at()} />}</Show></p><Clip entry={e} lines={8} full={full} /></Match>
+                    <Match when={e.kind === "command"}><Commands all={commands().get(e.id) ?? [e]} results={results()} full={full} /></Match>
+                    <Match when={e.kind === "notice"}><Notice entry={e} full={full} /></Match>
                     <Match when={e.kind === "text"}><Written entry={e} full={full} /></Match>
                     <Match when={e.kind === "thinking"}><details><summary>Thinking</summary><Clip entry={e} lines={40} full={full} /></details></Match>
                     <Match when={e.kind === "call"}><Tool call={e} result={results().get(e.tool_id)} full={full} /></Match>
@@ -331,6 +345,35 @@ function gist(text: string) {
     if (input && typeof input === "object") return String(Object.values(input).find((v) => typeof v === "string") ?? "").split("\n")[0]!;
   } catch { /* a bare command */ }
   return text.trim().split("\n")[0]!;
+}
+
+/** What a person told the program and not the agent. A click shows what the program answered. */
+function Commands(props: { all: Entry[]; results: Map<string | null, Entry>; full: (id: string) => Promise<string> }) {
+  const [open, setOpen] = createSignal<string>();
+  const output = () => props.all.filter((e) => e.id === open()).map((e) => props.results.get(e.tool_id)).find(Boolean);
+  return (
+    <>
+      <p>
+        <For each={props.all}>{(e) => (
+          <Show when={props.results.get(e.tool_id)} fallback={<code>{e.text}</code>}>
+            <button aria-expanded={open() === e.id} title={open() === e.id ? "Hide the output" : "Show the output"} onClick={() => setOpen(open() === e.id ? undefined : e.id)}><code>{e.text}</code></button>
+          </Show>
+        )}</For>
+      </p>
+      <Show when={output()} keyed>{(r) => <div class="result"><Clip entry={r} lines={12} full={props.full} /></div>}</Show>
+    </>
+  );
+}
+
+/** What the program did by itself: one line, and the details for who wants them. */
+function Notice(props: { entry: Entry; full: (id: string) => Promise<string> }) {
+  const title = () => props.entry.text.split("\n")[0]!;
+  const details = () => ({ ...props.entry, text: props.entry.text.slice(title().length + 1) });
+  return (
+    <Show when={props.entry.truncated || details().text.trim()} fallback={<p>{title()}</p>}>
+      <details><summary>{title()}</summary><Clip entry={details()} lines={12} full={props.full} /></details>
+    </Show>
+  );
 }
 
 function Tool(props: { call: Entry; result?: Entry; full: (id: string) => Promise<string> }) {

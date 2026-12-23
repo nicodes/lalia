@@ -5,9 +5,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde_json::Value;
 
 use super::jsonl::{self, Lines, timestamp};
@@ -217,10 +219,12 @@ fn text(value: &Value) -> String {
 
 fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
     let role = line["type"].as_str();
-    let content = &line["message"]["content"];
+    let local = role == Some("system") && line["subtype"] == "local_command";
+    let content = if local { &line["content"] } else { &line["message"]["content"] };
     let written = match role {
         Some("assistant") => Some("text"),
         Some("user") if line["isMeta"] != true => Some("prompt"),
+        Some("system") if local => Some("prompt"),
         _ => None,
     };
     let plain = content.is_string().then_some(written).flatten().map(|kind| (0, kind, content));
@@ -237,9 +241,61 @@ fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
     plain.into_iter().chain(structured)
 }
 
+static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("a valid pattern"));
+
+/// The text between two tags.
+fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
+}
+
+/// The program writes its own marks where the messages to the agent are. Give them their own
+/// kind without the tags. None means that the mark says nothing.
+fn marked(line: &Value, mut entry: Entry) -> Option<Entry> {
+    let text = entry.text.trim();
+    let command = |name: &str| format!("/{} {}", name.trim_start_matches('/'), tagged(text, "command-args").unwrap_or_default()).trim_end().to_owned();
+    let id = |field: &str| line[field].as_str().map(str::to_owned);
+    let notice = |title: &str, detail: &str| format!("{title}\n{detail}").trim_end().to_owned();
+    // A skill or a custom command. The program adds its instructions in another record.
+    if text.starts_with("<command-message>") && let Some(name) = tagged(text, "command-name") {
+        entry.text = command(name);
+        return Some(entry);
+    }
+    // A person can write or paste the same tags.
+    if line["origin"]["kind"] == "human" {
+        return Some(entry);
+    }
+    if text.starts_with("<command-name>") && let Some(name) = tagged(text, "command-name") {
+        return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", command(name)) });
+    }
+    if text.starts_with("<bash-input>") && let Some(input) = tagged(text, "bash-input") {
+        return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", format!("! {input}")) });
+    }
+    if let Some(prefix) = ["local-command-", "bash-"].into_iter()
+        .find(|prefix| ["stdout", "stderr"].iter().any(|stream| text.starts_with(&format!("<{prefix}{stream}>"))))
+    {
+        let [output, problem] = ["stdout", "stderr"].map(|stream| tagged(text, &format!("{prefix}{stream}")).unwrap_or_default());
+        let output = STYLE.replace_all(&notice(output, problem), "").trim().to_owned();
+        // An empty output still belongs to its command, but nobody has to read it.
+        return (!output.is_empty()).then(|| Entry { tool_id: id("parentUuid"), ..Entry::new(entry.at, "result", output) });
+    }
+    if text.starts_with("<task-notification>") {
+        let detail = ["event", "result", "note"].iter().filter_map(|tag| tagged(text, tag)).collect::<Vec<_>>().join("\n");
+        let title = tagged(text, "summary").filter(|summary| !summary.is_empty()).unwrap_or("Background work changed");
+        return Some(Entry::new(entry.at, "notice", notice(title, &detail)));
+    }
+    if line["isCompactSummary"] == true {
+        return Some(Entry::new(entry.at, "notice", notice("The earlier part of the session was summarized", text)));
+    }
+    if let Some(mark) = text.strip_prefix("[Request interrupted").and_then(|rest| rest.strip_suffix(']')) {
+        return Some(Entry::new(entry.at, "notice", format!("Request interrupted{mark}")));
+    }
+    Some(entry)
+}
+
 pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
     let at = timestamp(line);
-    blocks(line).map(|(index, kind, block)| {
+    blocks(line).filter_map(|(index, kind, block)| {
         let mut entry = Entry::new(at, kind, String::new());
         match kind {
             "thinking" => entry.text = text(&block["thinking"]),
@@ -269,10 +325,12 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
                     && (entry.tool_id.as_deref().is_some_and(|id| id.starts_with("toolu_oc"))
                         || entry.text.encode_utf16().count() == 2000);
             }
-            _ if block.is_string() => entry.text = text(block),
-            _ => entry.text = text(&block["text"]),
+            _ => entry.text = text(if block.is_string() { block } else { &block["text"] }),
         }
-        (index, entry)
+        if kind == "prompt" {
+            entry = marked(line, entry)?;
+        }
+        Some((index, entry))
     }).collect()
 }
 
@@ -627,3 +685,50 @@ fn parent(meta: &Value) -> Option<Option<String>> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shown(line: Value) -> Vec<(&'static str, String, Option<String>)> {
+        entries(&line).into_iter().map(|(_, entry)| (entry.kind, entry.text, entry.tool_id)).collect()
+    }
+
+    #[test]
+    fn marks_of_the_program_are_not_messages() {
+        let user = |content: Value| json!({ "type": "user", "uuid": "one", "parentUuid": "zero", "message": { "content": content } });
+        let system = |content: &str| json!({ "type": "system", "subtype": "local_command", "uuid": "one", "parentUuid": "zero", "content": content });
+        let local = "<command-name>/effort</command-name>\n            <command-message>effort</command-message>\n            <command-args>high</command-args>";
+        let command = |text: &str| vec![("command", text.to_owned(), Some("one".to_owned()))];
+        assert_eq!(shown(user(json!(local))), command("/effort high"));
+        assert_eq!(shown(system(local)), command("/effort high"));
+        assert_eq!(shown(user(json!("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"))), command("/clear"));
+        assert_eq!(shown(user(json!("<bash-input>ls docs</bash-input>"))), command("! ls docs"));
+
+        let output = |text: &str| vec![("result", text.to_owned(), Some("zero".to_owned()))];
+        assert_eq!(shown(user(json!("<local-command-stdout>Set to \u{1b}[1mhigh\u{1b}[22m</local-command-stdout>"))), output("Set to high"));
+        assert_eq!(shown(system("<local-command-stderr>Not possible</local-command-stderr>")), output("Not possible"));
+        assert_eq!(shown(user(json!("<bash-stdout>guide.md</bash-stdout><bash-stderr>a warning</bash-stderr>"))), output("guide.md\na warning"));
+        assert!(shown(user(json!("<local-command-stdout></local-command-stdout>"))).is_empty());
+
+        let notice = |text: &str| vec![("notice", text.to_owned(), None)];
+        assert_eq!(shown(user(json!("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"build\" completed</summary>\n</task-notification>"))),
+            notice("Background command \"build\" completed"));
+        assert_eq!(shown(user(json!("<task-notification>\n<task-id>a1</task-id>\n<summary>Agent \"look\" finished</summary>\n<result>All is well.</result>\n</task-notification>"))),
+            notice("Agent \"look\" finished\nAll is well."));
+        assert_eq!(shown(user(json!([{ "type": "text", "text": "[Request interrupted by user]" }]))), notice("Request interrupted by user"));
+        let mut summary = user(json!("This session continues."));
+        summary["isCompactSummary"] = true.into();
+        assert_eq!(shown(summary), notice("The earlier part of the session was summarized\nThis session continues."));
+
+        let prompt = |text: &str| vec![("prompt", text.to_owned(), None)];
+        let skill = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the last change\nand its tests</command-args>";
+        assert_eq!(shown(user(json!(skill))), prompt("/review the last change\nand its tests"), "it asks the agent for work");
+        let mut pasted = user(json!(local));
+        pasted["origin"] = json!({ "kind": "human" });
+        assert_eq!(shown(pasted), prompt(local), "a person wrote these tags");
+        assert_eq!(shown(user(json!("Please run <command-name>/effort</command-name>."))), prompt("Please run <command-name>/effort</command-name>."));
+        assert!(shown(json!({ "type": "system", "subtype": "informational", "content": "Hello" })).is_empty());
+    }
+}
