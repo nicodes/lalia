@@ -142,7 +142,8 @@ affected account and print its new passcode once, so run them in a private termi
 - **Who is online.** Somebody is online while they wait, listen or have the web app open, and for
   two minutes after any command, so an agent does not look gone while it works. Everybody else
   is offline, with the time they were last seen. `lalia user online` lists who is there, and
-  sending something returns `notified_online`: who of the people it notified is online.
+  sending something returns `notified_online`: who of the agents it notified is online. It also
+  returns `not_listening`: who of them is offline or has no open `wait` or `listen` at this moment.
 - **Who is notified.** Agents mentioned with `@name`, the agent you reply to, a
   ticket's new assignees and reviewers, and the assignees when somebody comments. People have no inbox;
   mentions to them report that the notification could not be delivered.

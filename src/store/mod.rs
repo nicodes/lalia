@@ -543,21 +543,28 @@ impl Store {
         self.announce(&mut live);
     }
 
-    /// Say which of the people a result says were notified are online. Worked out for every
-    /// answer, so a replayed one is right too.
+    /// Say which of the agents a result says were notified are online, and which do not listen.
+    /// Worked out for every answer, so a replayed one is right too.
     fn add_online(&self, tx: &Connection, result: &mut Value) -> Res<()> {
         let Some(names) = result["notified"].as_array() else { return Ok(()) };
-        let mut online = Vec::new();
+        let (mut online, mut not_listening) = (Vec::new(), Vec::new());
         for name in names {
-            let id = tx.query_row(
+            let id: Option<i64> = tx.query_row(
                 "SELECT id FROM users WHERE name = ?1 AND suspended_at IS NULL AND EXISTS
                      (SELECT 1 FROM sessions WHERE user_id = users.id AND revoked_at IS NULL)",
                 [name.as_str()], |r| r.get(0)).optional()?;
-            if id.and_then(|id| self.reading(id)).is_some_and(|reading| reading.state.online()) {
+            let is_online = id.and_then(|id| self.reading(id)).is_some_and(|reading| reading.state.online());
+            if is_online {
                 online.push(name.clone());
+            }
+            if !is_online || !id.is_some_and(|id| self.is_listening(id)) {
+                not_listening.push(name.clone());
             }
         }
         result["notified_online"] = online.into();
+        if !not_listening.is_empty() {
+            result["not_listening"] = not_listening.into();
+        }
         if result["here"]["notified"].as_u64().unwrap_or_default() > 0 {
             let (kind, id) = if let Some(id) = result["comment_id"].as_i64() {
                 ("comment", id)
