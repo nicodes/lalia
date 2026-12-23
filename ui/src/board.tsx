@@ -5,9 +5,9 @@ import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { Crews } from "./crew";
 import { ArchivedNote, Failure, Menu } from "./shared";
-import { short } from "./address";
+import { shorts } from "./address";
 
-const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${prs.map(short).join(", ")}`;
+const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${shorts(prs).join(", ")}`;
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
 const Check = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" /></svg>;
 const said = (comments: number) => `${comments} ${comments === 1 ? "comment" : "comments"}`;

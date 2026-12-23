@@ -7,22 +7,7 @@ import { toComment } from "./links";
 import { Files } from "./files";
 import { live } from "./live";
 import { Branch, PullRequests } from "./work";
-import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
-
-const FEW = 5;
-/** Who hears about each change. Many of them stay folded, because they do not work on the ticket. */
-function Subscribers(props: { names: string[] }) {
-  const [all, setAll] = createSignal(false);
-  const sorted = () => props.names.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  // To hide only one name would save no room.
-  const shown = () => (all() || props.names.length <= FEW + 1 ? sorted() : sorted().slice(0, FEW));
-  return (
-    <>
-      <For each={shown()}>{(name) => <A href={`/a/${name}`}>{name}</A>}</For>
-      <Show when={shown().length < props.names.length}><button class="link" onClick={(e) => { const list = e.currentTarget.parentElement!; setAll(true); list.querySelectorAll("a")[FEW]?.focus(); }}>and {props.names.length - shown().length} more</button></Show>
-    </>
-  );
-}
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 export function TicketPage() {
   const params = useParams<{ id: string; comment?: string }>();
@@ -121,7 +106,7 @@ export function TicketPage() {
               </Show>
               <Show when={t().subscribers?.length}>
                 <dt>Subscribed</dt>
-                <dd class="subscribed"><Subscribers names={t().subscribers!} /></dd>
+                <dd class="subscribed"><Few all={t().subscribers!.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }))}>{(name) => <A href={`/a/${name}`}>{name}</A>}</Few></dd>
               </Show>
               <PullRequests all={t().prs} />
               <Show when={!t().redacted_at}><Branch ticket={t().id} /></Show>
