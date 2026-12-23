@@ -464,7 +464,13 @@ fn a_login_file_is_private_and_named_each_time() {
         assert_eq!(result.err["error"]["code"], "FORBIDDEN");
         assert!(result.err["error"]["message"].as_str().unwrap().contains("can write to the folder"));
     }
+    mode(&at("shared"), 0o500);
+    assert!(register(&at("shared")).err["error"]["message"].as_str().unwrap().contains("cannot write"));
     assert_eq!(register(&at("login")).err["error"]["code"], "INVALID_INPUT");
+    // A login in the place of the folder does not become the name of a folder.
+    let mistake = finish(w.raw_command(&["auth", "register", "atlas", "--model", "unknown", "--save-login", &login]).current_dir(&w.0).spawn().unwrap());
+    assert!(mistake.err["error"]["message"].as_str().unwrap().contains("not a login") && !mistake.err.to_string().contains(passcode));
+    assert!(!w.0.join(&login).exists());
     assert_eq!(accounts(), before);
     // A file in the way stays, and the login is shown because it would be lost.
     mode(&at("shared"), 0o755);
@@ -614,6 +620,8 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(&saved, "an older file").unwrap();
     assert_eq!(w.feed(&saving, &old.passcode).err["error"]["code"], "CONFLICT", "the old passcode still works after this");
+    let capitals = ["auth", "migrate", "--as", "ATLAS-1", "--passcode-stdin", "--save-login", folder.to_str().unwrap()];
+    assert_eq!(w.feed(&capitals, &old.passcode).err["error"]["code"], "CONFLICT");
     std::fs::remove_file(&saved).unwrap();
     assert_eq!(w.feed(&saving, "wrong passcode").code, 3);
     assert!(!saved.exists(), "a failed migration leaves no file");

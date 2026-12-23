@@ -59,28 +59,35 @@ pub(super) struct Folder(PathBuf);
 impl Folder {
     /// Check the folder before the login exists, because a login that cannot be saved must be shown.
     pub fn prepare(path: &str) -> Res<Self> {
+        if super::split_login(path).is_some() {
+            return Err(invalid("`--save-login` needs a folder, not a login. Nothing changed."));
+        }
         let path = std::path::absolute(path)?;
         crate::files::private_dir(&path).and_then(|()| std::fs::metadata(&path)).map_err(|e| {
             invalid(format!("Cannot use the folder for the login: {e}. Nothing changed. Give a private folder of your own."))
-        }).and_then(|folder| if own(&folder) && folder.mode() & 0o022 == 0 { Ok(Self(path)) } else {
-            Err(forbidden("Other users of this computer can write to the folder for the login. Nothing changed. \
-                           Give a private folder of your own, or a new path, and Lalia makes the folder."))
+        }).and_then(|folder| {
+            if !own(&folder) || folder.mode() & 0o022 != 0 {
+                return Err(forbidden("Other users of this computer can write to the folder for the login. Nothing changed. \
+                                      Give a private folder of your own, or a new path, and Lalia makes the folder."));
+            }
+            if folder.mode() & 0o300 != 0o300 {
+                return Err(forbidden("You cannot write to the folder for the login. Nothing changed. Run `chmod 700` on it, or give a different folder."));
+            }
+            Ok(Self(path))
         })
     }
 
-    fn file(&self, username: &str) -> PathBuf {
-        self.0.join(format!("{username}{EXTENSION}"))
-    }
-
+    /// The agent can write its username with capital letters, but the file has the exact name.
     pub fn require_free(&self, username: &str) -> Res<()> {
-        if self.file(username).symlink_metadata().is_ok() {
+        let taken = format!("{username}{EXTENSION}");
+        if std::fs::read_dir(&self.0)?.flatten().any(|entry| entry.file_name().eq_ignore_ascii_case(&taken)) {
             return Err(Error::new("CONFLICT", format!("The folder has a file for the login of {username} already, and Lalia does not replace it. Nothing changed. Give a different folder.")));
         }
         Ok(())
     }
 
     pub fn save(&self, username: &str, login: &str) -> Res<PathBuf> {
-        let path = self.file(username);
+        let path = self.0.join(format!("{username}{EXTENSION}"));
         crate::attachments::save(&path, format!("{login}\n").as_bytes(), false)?;
         Ok(path)
     }
