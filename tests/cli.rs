@@ -210,6 +210,8 @@ fn subscription_limit_gives_a_working_catch_up_command_for_messages_and_comments
         let content = notices[0]["content"].as_str().unwrap();
         let command = content.split('`').nth(1).unwrap();
         let arguments: Vec<_> = command.split_whitespace().skip(1).collect();
+        assert!(!arguments.contains(&"--as"));
+        let arguments = [&["--as", "hermes-1"][..], &arguments].concat();
         let caught_up = w.ok(&arguments);
         let items = caught_up["data"].as_array().unwrap();
         assert_eq!(items.len(), 5);

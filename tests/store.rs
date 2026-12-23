@@ -174,8 +174,9 @@ fn a_full_disk_rejects_the_write_whole() {
 #[test]
 fn snapshots_survive_edits_deletion_and_restart() {
     let w = World::new("permanent");
-    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
-    let hermes_token = hermes.1.clone();
+    let atlas = w.agent("atlas");
+    let legacy = w.store.register("hermes", false).unwrap();
+    let hermes = User(&w, legacy.token);
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     let id = atlas.send("@hermes review the zeppelin proposal")["id"].clone();
     legacy_message(&w, "UPDATE messages SET body = 'never mind', edited_at = '2099-01-01T00:00:00.000Z' WHERE id = 1");
@@ -187,7 +188,7 @@ fn snapshots_survive_edits_deletion_and_restart() {
     assert!(w.store.db().execute("DELETE FROM notifications", []).is_err(), "even raw SQL cannot delete an inbox entry");
 
     let w = w.reopen();
-    let hermes = User(&w, hermes_token);
+    let hermes = User(&w, w.store.login("hermes", &legacy.passcode).unwrap().token);
     let n = hermes.inbox()[0].clone();
     assert_eq!((n["content"].as_str(), n["source_state"].as_str()), (Some("@hermes review the zeppelin proposal"), Some("deleted")));
     hermes.ok("inbox.read", json!({ "id": n["id"] }));
@@ -378,16 +379,16 @@ fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
 #[test]
 fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     let w = World::new("here-upgrade");
-    let (atlas, legacy) = (w.agent("atlas"), w.agent("legacy"));
+    let registered = w.store.register("atlas", false).unwrap();
+    let (atlas, legacy) = (User(&w, registered.token), w.agent("legacy"));
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("An old post");
     legacy.send("Another old post");
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 12;");
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_MEMBERS);
-    let token = atlas.1.clone();
     let w = w.reopen();
-    let atlas = User(&w, token);
+    let atlas = User(&w, w.store.login("atlas", &registered.passcode).unwrap().token);
     assert_eq!(atlas.ok("channel.view", json!({ "channel": "lobby" }))["members"], json!(["atlas"]));
     assert_eq!(atlas.ok("channel.list", json!({ "member": "legacy" }))["data"], json!([]));
 }
@@ -426,14 +427,14 @@ fn general_is_builtin_and_only_broadcasts_when_asked() {
 #[test]
 fn upgrade_uses_the_current_channel_name_to_find_general() {
     let w = World::new("renamed-general");
-    let atlas = w.agent("atlas");
+    let registered = w.store.register("atlas", false).unwrap();
+    let atlas = User(&w, registered.token);
     let old = atlas.ok("channel.view", json!({ "channel": "general" }));
     let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
     w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
            WHERE name = 'general'; DROP TABLE subscriptions; DROP TABLE subscription_batches; PRAGMA user_version = 14;");
-    let token = atlas.1.clone();
     let w = w.reopen();
-    let atlas = User(&w, token);
+    let atlas = User(&w, w.store.login("atlas", &registered.passcode).unwrap().token);
     let lobby = atlas.ok("channel.view", json!({ "channel": "lobby" }));
     assert_eq!(lobby["id"], old["id"]);
     assert_eq!(lobby["built_in"], false);
@@ -700,7 +701,8 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
 #[test]
 fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     let w = World::new("legacy-human");
-    let (legacy, atlas) = (w.agent("legacy"), w.agent("atlas"));
+    let registered = w.store.register("atlas", false).unwrap();
+    let (legacy, atlas) = (w.agent("legacy"), User(&w, registered.token));
     legacy.ok("channel.create", json!({ "name": "lobby" }));
     legacy.ok("board.create", json!({ "name": "Launch" }));
     legacy.send("historical message");
@@ -712,12 +714,12 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("board.create", json!({ "name": "Paused" }));
     legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
     legacy.ok("board.archive", json!({ "board": "Paused" }));
-    let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
+    let legacy_token = legacy.1.clone();
     w.sql(DROP_TICKET_PEOPLE);
     w.sql(DROP_AGENT_FIELDS);
     w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 7;");
     let w = w.reopen();
-    let (legacy, atlas) = (User(&w, legacy_token), User(&w, atlas_token));
+    let (legacy, atlas) = (User(&w, legacy_token), User(&w, w.store.login("atlas", &registered.passcode).unwrap().token));
     let view = |id| legacy.ok("ticket.view", json!({ "id": id }));
     assert_eq!(view(1)["assignees"], json!([]));
     assert_eq!(view(2)["assignees"], json!(["legacy"]));
@@ -1611,7 +1613,8 @@ fn column_descriptions_and_deletion() {
 #[test]
 fn upgrading_preserves_cached_column_and_board_results() {
     let w = World::new("upgrade-columns");
-    let atlas = w.agent("atlas");
+    let registered = w.store.register("atlas", false).unwrap();
+    let atlas = User(&w, registered.token);
     let create = json!({ "name": "Launch", "columns": ["Ready", "Doing"], "idempotency_key": "create" });
     let rename = json!({ "id": 1, "name": "Triage", "idempotency_key": "rename" });
     let board = atlas.ok("board.create", create.clone());
@@ -1624,9 +1627,8 @@ fn upgrading_preserves_cached_column_and_board_results() {
         UPDATE idempotency SET result = json_remove(result, '$.archived_at', '$.columns[0].description', '$.columns[1].description', '$.columns[0].archived_count', '$.columns[1].archived_count') WHERE op = 'board.create';
         UPDATE idempotency SET result = json_remove(result, '$.description', '$.archived_count') WHERE op = 'column.update';
         PRAGMA user_version = 2;");
-    let token = atlas.1.clone();
     let w = w.reopen();
-    let atlas = User(&w, token);
+    let atlas = User(&w, w.store.login("atlas", &registered.passcode).unwrap().token);
     atlas.ok("column.update", json!({ "id": 1, "name": "Check", "description": "Current description" }));
     assert_eq!(atlas.ok("board.create", create), board);
     assert_eq!(atlas.ok("column.update", rename), column);
