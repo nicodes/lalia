@@ -183,6 +183,9 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .message-body { flex: 1; min-width: 0; }
 .byline { color: var(--soft); font-size: 0.85rem; }
 .byline b { color: var(--ink); font-size: 0.95rem; }
+.when:hover { text-decoration: underline; }
+.copy-link { display: grid; place-items: center; border: 0; background: none; color: var(--soft); padding: 0.3rem 0.5rem; }
+.copy-link:hover:not(:disabled) { color: var(--ink); }
 .edited { display: block; }
 .actions { position: absolute; top: -0.7rem; right: 0.6rem; display: flex; opacity: 0; border-radius: var(--radius); background: var(--raised); box-shadow: 0 0 0 1px var(--line), 0 2px 6px rgb(0 0 0 / 0.12); }
 .message:is(:hover, :focus-within) .actions { opacity: 1; }

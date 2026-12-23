@@ -1,9 +1,10 @@
 import MarkdownIt from "markdown-it";
+import { inside } from "./links";
 
 /** `@name` and `#42`, by the same rules the daemon uses to decide who is notified. */
 const REFERENCE = /(?<![\w@.+/-])(?:@([a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?)(?=[_-]*(?![\w@-]|\/\w))|#(\d{1,12})(?!\w))/gi;
 
-interface Env { users?: Set<string>; me: string }
+interface Env { users?: Set<string>; me: string; origin: string }
 const of = (env: unknown) => env as Env;
 
 // `html: false` escapes all markup in the source, and markdown-it refuses javascript: links.
@@ -35,6 +36,22 @@ md.core.ruler.push("references", (state) => {
   }
 });
 
+// A link to something in Lalia opens here, and has a short name if it was written as a bare address.
+md.core.ruler.push("inside", (state) => {
+  for (const block of state.tokens) {
+    block.children?.forEach((token, i, all) => {
+      if (token.type !== "link_open") return;
+      const found = inside(String(token.attrGet("href") ?? ""), of(state.env).origin);
+      if (!found) return;
+      token.attrSet("href", found.path);
+      token.meta = { inside: true };
+      if (token.info !== "auto" || !found.label) return;
+      token.attrSet("class", "ticket-ref");
+      all[i + 1]!.content = found.label;
+    });
+  }
+});
+
 const escape = md.utils.escapeHtml;
 md.renderer.rules.mention = (tokens, i, _options, env) => {
   const name = tokens[i]!.content;
@@ -47,12 +64,15 @@ md.renderer.rules.image = (tokens, i) => {
   return `<a href="${escape(src)}" target="_blank" rel="noopener noreferrer">${escape(tokens[i]!.content || src)}</a>`;
 };
 md.renderer.rules.link_open = (tokens, i, options, _env, self) => {
-  tokens[i]!.attrSet("target", "_blank");
-  tokens[i]!.attrSet("rel", "noopener noreferrer");
+  if (!tokens[i]!.meta?.inside) {
+    tokens[i]!.attrSet("target", "_blank");
+    tokens[i]!.attrSet("rel", "noopener noreferrer");
+  }
   return self.renderToken(tokens, i, options);
 };
 
-export const render = (source: string, users: Set<string>, me: string) => md.render(source, { users, me } satisfies Env);
+const here = globalThis.location?.origin ?? "";
+export const render = (source: string, users: Set<string>, me: string, origin = here) => md.render(source, { users, me, origin } satisfies Env);
 
 /** Text from outside Lalia, where `#42` and `@name` may mean something else. */
-export const renderPlain = (source: string) => md.render(source, { me: "" } satisfies Env);
+export const renderPlain = (source: string) => md.render(source, { me: "", origin: here } satisfies Env);

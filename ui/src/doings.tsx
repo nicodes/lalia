@@ -1,6 +1,7 @@
 import { A } from "@solidjs/router";
 import { createSignal, For, Show } from "solid-js";
 import type { Activity } from "./api";
+import { toComment, toMessage } from "./links";
 import { some } from "./lists";
 import { live, type Change } from "./live";
 import { Avatar, Empty, Failure, Markdown, Time } from "./shared";
@@ -21,7 +22,7 @@ export function Doings(props: { name?: string }) {
               <For each={page().data} fallback={<Empty title="Nothing yet">{props.name ?? "Nobody"} has {props.name ? "not " : ""}said or done anything in Lalia.</Empty>}>
                 {(a) => {
                   const said = () => a.type === "message" || a.type === "commented";
-                  const href = () => (a.type === "message" ? `/c/${a.channel}?m=${a.message_id}` : `/t/${a.ticket_id}`);
+                  const href = () => (a.type === "message" ? toMessage(a.channel!, a.message_id!) : a.comment_id ? toComment(a.ticket_id!, a.comment_id) : `/t/${a.ticket_id}`);
                   return (
                     <li>
                       <Show when={!props.name}><Avatar name={a.actor} /></Show>

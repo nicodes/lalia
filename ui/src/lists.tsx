@@ -1,6 +1,7 @@
 import { A, useSearchParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
 import { all, call, type Board, type Hit, type Page, type Ticket } from "./api";
+import { toComment, toMessage } from "./links";
 import { live } from "./live";
 import { allTags, TagField, useTagFilter } from "./tags";
 import { Empty, Failure, Time, useSession } from "./shared";
@@ -98,7 +99,7 @@ export function SearchPage() {
             <ul class="rows hits">
               <For each={page().data} fallback={<Empty title={`Nothing contains “${params.q}”`} />}>
                 {(h) => (
-                  <li><A href={h.kind === "message" ? `/c/${h.channel}?m=${h.id}` : `/t/${h.ticket_id}`}>
+                  <li><A href={h.kind === "message" ? toMessage(h.channel!, h.id) : h.kind === "comment" ? toComment(h.ticket_id!, h.id) : `/t/${h.ticket_id}`}>
                     <b>{h.kind === "message" ? `#${h.channel}` : `${h.kind === "comment" ? "Comment on" : "Ticket"} #${h.ticket_id}`}</b><span>{h.preview}</span><small>{h.archived ? "Archived. " : ""}{h.author}, <Time at={h.created_at} /></small>
                   </A></li>
                 )}
