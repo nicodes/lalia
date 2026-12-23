@@ -7,6 +7,7 @@ import { ArchivedNote, Avatar, Failure, Menu } from "./shared";
 
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
 const Check = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" /></svg>;
+const said = (comments: number) => `${comments} ${comments === 1 ? "comment" : "comments"}`;
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
@@ -56,15 +57,14 @@ export function BoardPage() {
                   <For each={cards()}>
                     {(ticket) => (
                       <li class="card">
-                        <A href={`/t/${ticket.id}`}>{ticket.title}</A>
+                        <A href={`/t/${ticket.id}`}><span class="number">#{ticket.id}</span> {ticket.title}</A>
                         <Show when={ticket.tags.length}>
                           <p class="tags"><For each={ticket.tags}>{(tag) => <button class="tag" aria-pressed={filter.chosen().includes(tag)} title={filter.chosen().includes(tag) ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter.toggle(tag)}>{tag}</button>}</For></p>
                         </Show>
-                        <footer>
-                          <span class="number">#{ticket.id}</span>
-                          <Show when={ticket.comment_count}><span class="count" role="img" aria-label={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`} title={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}><Bubble />{ticket.comment_count}</span></Show>
-                          <Show when={ticket.assignee}>{(name) => <span class="assignee" title={`Assigned to ${name()}`}><Avatar name={name()} /></span>}</Show>
-                        </footer>
+                        <Show when={ticket.assignee}>{(name) => <p class="crews"><span title={`Assigned to ${name()}`}><Avatar name={name()} /></span></p>}</Show>
+                        <Show when={ticket.comment_count}>
+                          <p class="comment-count"><span role="img" aria-label={said(ticket.comment_count)} title={said(ticket.comment_count)}><Bubble />{ticket.comment_count}</span></p>
+                        </Show>
                       </li>
                     )}
                   </For>
