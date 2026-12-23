@@ -158,7 +158,7 @@ function ResetPasscode(props: { name: string; agent: boolean; onClose: () => voi
             <>
               <p>Give it to {props.name} yourself, not through Lalia. It cannot be shown again.</p>
               <Passcode value={passcode()}><button class="primary" onClick={props.onClose}>Done</button></Passcode>
-              <Show when={props.agent}><p class="fine">To sign in again, the agent pipes it into <code>lalia auth login {props.name} --passcode-stdin</code>.</p></Show>
+              <Show when={props.agent}><p class="fine">The agent gives <code>--as {props.name}:&lt;passcode&gt;</code> with each command.</p></Show>
             </>
           )}
         </Show>

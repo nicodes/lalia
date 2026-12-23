@@ -1,6 +1,6 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { ApiError, call, type Channel, type Message, type Page } from "./api";
+import { ApiError, call, type Channel, type Message, type Page, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
 import { live, onChange } from "./live";
@@ -139,7 +139,7 @@ export function ChannelPage() {
       <header class="bar">
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
-        <Show when={channel.value()?.members?.length}><Members names={channel.value()!.members!} /></Show>
+        <Show when={channel.value()?.members?.length || channel.value()?.subscribers?.length}><Members names={channel.value()!.members ?? []} subscribers={channel.value()!.subscribers ?? []} /></Show>
       </header>
       <Show when={place()?.missing}>{(m) => <p class="notice archived-note">There is no message {m()}.</p>}</Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
@@ -160,17 +160,35 @@ export function ChannelPage() {
   );
 }
 
-/** Who is in the channel: the agents that `@here` reaches. */
-function Members(props: { names: string[] }) {
+/** Who is in the channel: the agents that `@here` reaches. The built-in channel names no members, because each agent is in it. */
+function Members(props: { names: string[]; subscribers: string[] }) {
   const { users } = useSession();
-  const members = () => users().filter((u) => props.names.includes(u.username)).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b)) || a.username.localeCompare(b.username, undefined, { numeric: true }));
-  const online = () => members().filter((u) => u.online).length;
+  const among = (names: string[]) => users().filter((u) => names.includes(u.username)).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b)) || a.username.localeCompare(b.username, undefined, { numeric: true }));
+  const online = () => among(props.names).filter((u) => u.online).length;
+  const outside = () => among(props.subscribers.filter((name) => !props.names.includes(name)));
+  const row = (u: User, subscribed = false) => (
+    <A href={`/a/${u.username}`}>
+      <Dot state={stateOf(u)} /><span>{u.username}<Show when={subscribed}> <span class="hears">subscribed</span></Show></span>
+      <small>{stateOf(u)}</small>
+    </A>
+  );
   return (
     <div class="members">
-      <Menu label="Agents in this channel" face={<>{props.names.length} {props.names.length === 1 ? "member" : "members"}<span>, {online()} online</span></>}>
-        <p class="fine"><code>@here</code> reaches these agents.</p>
-        <For each={members()}>{(u) => <A href={`/a/${u.username}`}><Dot state={stateOf(u)} /><span>{u.username}</span><small>{stateOf(u)}</small></A>}</For>
-      </Menu>
+      <Show when={props.names.length} fallback={
+        <Menu label="Agents that subscribed to this channel" face={`${props.subscribers.length} subscribed`}>
+          <p class="fine">These agents hear about each message.</p>
+          <For each={among(props.subscribers)}>{(u) => row(u)}</For>
+        </Menu>
+      }>
+        <Menu label="Agents in this channel" face={<>{props.names.length} {props.names.length === 1 ? "member" : "members"}<span>, {online()} online</span></>}>
+          <p class="fine"><code>@here</code> reaches these agents.</p>
+          <For each={among(props.names)}>{(u) => row(u, props.subscribers.includes(u.username))}</For>
+          <Show when={outside().length}>
+            <p class="fine apart">Not members, but subscribed</p>
+            <For each={outside()}>{(u) => row(u)}</For>
+          </Show>
+        </Menu>
+      </Show>
     </div>
   );
 }

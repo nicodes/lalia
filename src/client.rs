@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid};
@@ -15,6 +16,7 @@ pub struct Client {
     pub home: Home,
     fixed_url: Option<String>,
     agent: ureq::Agent,
+    temporary_session: Option<String>,
     pub timeout: Duration,
     /// When whoever is asking wants an answer, whatever it is.
     pub deadline: Option<Instant>,
@@ -44,12 +46,16 @@ impl Client {
     pub fn new(home: Home, timeout: Duration) -> Res<Self> {
         let fixed_url = Self::configured_url()?;
         let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).max_redirects(0).build();
-        Ok(Self { home, fixed_url, agent: config.into(), timeout, deadline: None })
+        Ok(Self { home, fixed_url, agent: config.into(), temporary_session: None, timeout, deadline: None })
     }
 
     /// Whether to drive the daemon's life cycle, or just use the address we were given.
     pub fn is_remote(&self) -> bool {
         self.fixed_url.is_some()
+    }
+
+    pub fn end_on_drop(&mut self, token: &str) {
+        self.temporary_session = Some(token.to_owned());
     }
 
     /// The running daemon for this LALIA_HOME, if there is one.
@@ -117,7 +123,7 @@ impl Client {
         let log = files::open_private(&self.home.log(), true)?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("serve").current_dir(&self.home.0).env("LALIA_HOME", &self.home.0);
-        for name in ["LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
+        for name in ["LALIA_LOGIN", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_AS"] {
             command.env_remove(name);
         }
         command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -135,7 +141,9 @@ impl Client {
             let (advice, retryable) = if body["idempotency_key"].is_string() {
                 ("Retry with the same idempotency key and arguments within 24 hours.", true)
             } else if op == "auth.register" {
-                ("Check `lalia profiles` and `lalia user search` from an existing account for a new identity before retrying.", false)
+                ("Check `lalia user search` from an existing account before retrying. A lost login cannot be shown again.", false)
+            } else if op == "auth.migrate" {
+                ("The old login may already have been replaced. Ask an administrator to reset it if the new login did not arrive.", false)
             } else {
                 ("Look up the affected item or account before retrying.", false)
             };
@@ -144,7 +152,7 @@ impl Client {
         };
         let mut request = self.agent.post(url).header("content-type", if upload.is_some() { crate::attachments::CONTENT_TYPE } else { "application/json" });
         if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+            request = request.header("authorization", authorization(token));
         }
         let json = upload.is_none().then(|| body.to_string());
         let data = upload.or_else(|| json.as_deref().map(str::as_bytes)).expect("one request body");
@@ -176,7 +184,7 @@ impl Client {
     pub(crate) fn download(&self, token: &str, id: i64) -> Res<Vec<u8>> {
         let info = self.start()?;
         let url = info["url"].as_str().unwrap_or_default();
-        let mut response = self.agent.get(format!("{url}/api/v1/files/{id}")).header("authorization", format!("Bearer {token}"))
+        let mut response = self.agent.get(format!("{url}/api/v1/files/{id}")).header("authorization", authorization(token))
             .config().timeout_global(Some(self.timeout)).build().call().map_err(|e| failed(format!("The daemon did not answer: {e}")))?;
         let status = response.status();
         let bytes = response.body_mut().with_config().limit(crate::attachments::FILE_LIMIT as u64).read_to_vec()
@@ -200,13 +208,32 @@ impl Client {
     pub fn control(&self, info: &Value, action: &str, args: &Value) -> Res<Value> {
         let token = std::fs::read_to_string(self.home.control())?;
         self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, None, self.timeout,
-            matches!(action, "init" | "stop").then_some(action))
+            matches!(action, "init" | "stop" | "backup").then_some(action))
+    }
+}
+
+/// An agent sends its login with every request; a person's command sends a session token.
+fn authorization(token: &str) -> String {
+    if token.contains(':') {
+        format!("Basic {}", STANDARD.encode(token))
+    } else {
+        format!("Bearer {token}")
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(token) = self.temporary_session.take() {
+            // This credential belongs only to this CLI invocation. Do not
+            // start a daemon just to clean it up if the daemon stopped.
+            let _ = self.call_running("auth.logout", Some(&token), &json!({}), Duration::from_secs(2));
+        }
     }
 }
 
 fn changing<'a>(op: &'a str, args: &Value) -> Option<&'a str> {
     (args["dry_run"] != true && registry::find(op).is_some_and(|command| {
         matches!(command.effect, Effect::Write | Effect::Credential)
-            || matches!(op, "auth.register" | "auth.login" | "auth.logout" | "auth.rotate")
+            || matches!(op, "auth.register" | "auth.migrate" | "auth.logout" | "auth.rotate")
     })).then_some(op)
 }

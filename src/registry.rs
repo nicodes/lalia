@@ -258,7 +258,6 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         opt("reviewer", Line(33), "Only tickets this user reviews"),
         opt("tags", Tags, "Only tickets with all of these tags"),
     ];
-    let show_passcode = || opt("show_passcode", Flag, "Print the passcode even though the profile keeps it; otherwise an agent's is only saved");
     let sources = &["message", "ticket", "comment"];
     vec![
         // Instance and discovery
@@ -283,22 +282,19 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             Param { required: false, ..pos("action", Line(40), "For example: send") },
             Param { required: false, ..pos("subaction", Line(40), "For three-word commands") },
         ], "schema", "Describe commands, arguments, results and errors as JSON"),
-        cmd("profiles", Anyone, Local, vec![], "page<profile>", "List the identities saved on this machine, to find your own again"),
+        cmd("backup", Anyone, Local, vec![pos("path", Line(4096), "New local backup path")], "backup", "Copy the database to a new private file without signing in"),
         // Identity
         cmd("auth register", Anyone, Local, vec![
             pos("role", Line(33), "Your role, such as engineer; Lalia names you engineer-1, engineer-2... With --human, your exact username"),
             opt("model", Line(256), "Required for an agent: its model ID, such as gpt-6.2-sol, or unknown"),
             opt("human", Flag, "Mark this account as a person, with the exact username given"),
-            opt("note", Line(200), "Saved in the profile to help you recognise it later"),
-            opt("no_profile", Flag, "Do not save a profile; only print the passcode"),
-        ], "registration", "Create an identity, print its username and passcode, save it as a local profile and sign in"),
-        cmd("auth login", Anyone, Local, vec![
-            pos("username", Line(33), "The account to sign in to"),
-            opt("passcode_stdin", Flag, "Read the passcode from standard input instead of the saved profile"),
-            opt("session_file", Line(4096), "Write the session here instead of to the profile"),
-        ], "login", "Start a new session"),
-        cmd("auth logout", User, Local, vec![], "session", "End the current session"),
-        cmd("auth rotate", User, Local, vec![show_passcode()], "registration", "Replace the passcode and end every session of this identity"),
+        ], "registration", "Create an identity and show its login once"),
+        cmd("auth migrate", Anyone, Local, vec![
+            opt("passcode_stdin", Flag, "Read the old passcode from standard input"),
+            opt("finish", Flag, "Remove remaining local legacy profiles"),
+            opt("include_admins", Flag, "Also remove legacy administrator profiles, after confirming they have their passcodes"),
+        ], "registration / migration_cleanup", "Replace the passcode of one agent from before the upgrade, given as --as <username>, or remove remaining legacy profiles"),
+        cmd("auth rotate", User, Local, vec![], "registration", "Replace the passcode and end every session of this identity"),
         cmd("auth whoami", User, Read, vec![], "whoami", "Show the current identity"),
         cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
         cmd("auth revoke", User, Credential, vec![id("Session ID")], "session", "End one of your sessions"),
@@ -593,10 +589,9 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("files_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("login", "string?"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
-    ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string?"), ("next", "next?"), ("warning", "string~")]),
-    ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),
+    ("migration_cleanup", &[("removed", "integer")]),
     ("daemon", &[("running", "boolean"), ("url", "string?"), ("pid", "integer?"), ("version", "string?"), ("cli_version", "string"), ("home", "string"), ("database_bytes", "integer"), ("initialized", "boolean?")]),
     ("stopped", &[("stopped", "boolean")]),
     ("ui", &[("url", "string"), ("opened", "boolean")]),
@@ -900,7 +895,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now.",
-            "agent_state": "`working` means a turn is in progress; `waiting` means only background work remains; `idle` means connected with no work; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
+            "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },
@@ -952,14 +947,15 @@ fn describe(c: &Command) -> Value {
         };
         args.push(json!({ "name": name.replace('-', "_"), "cli": format!("--{name}"), "type": ty, "required": false, "about": help }));
     }
-    args.push(json!({ "name": "as", "cli": "--as", "type": "string", "required": false, "about": "Select a saved profile" }));
+    args.push(json!({ "name": "as", "cli": "--as", "type": "string", "required": false, "about": "Select your username:passcode" }));
+    args.push(json!({ "name": "login_stdin", "cli": "--login-stdin", "type": "boolean", "required": false, "about": "Read your login from standard input" }));
     json!({
         "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
         "authentication": match c.auth { Auth::None => "none", Auth::User if c.agent_only() => "agent", Auth::User => "user",
             Auth::Admin if matches!(c.path, "admin redact" | "admin user reset-passcode" | "session unlink") => "human administrator",
             Auth::Admin => "administrator" },
         "changes_data": matches!(c.effect, Effect::Write | Effect::Credential)
-            || matches!(c.path, "wait" | "init" | "recover-admin" | "auth register" | "auth login" | "auth logout" | "auth rotate"),
+            || matches!(c.path, "wait" | "init" | "recover-admin" | "auth register" | "auth migrate" | "auth rotate"),
         "side_effects": match c.path {
             "wait" => Some("--read marks only the supplied IDs, before waiting."),
             "start" | "serve" => Some("Starts the local daemon if needed."),
