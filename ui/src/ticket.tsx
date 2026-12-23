@@ -5,6 +5,7 @@ import { all, call, type Board, type Comment, type Ticket, type TicketEvent } fr
 import { People } from "./crew";
 import { toComment } from "./links";
 import { Files } from "./files";
+import { Reactions } from "./reactions";
 import { live } from "./live";
 import { Branch, PullRequests } from "./work";
 import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
@@ -69,6 +70,7 @@ export function TicketPage() {
             <h1>{t().title}</h1>
             <Show when={t().description} fallback={<p class="gone">No description.</p>}><Markdown text={t().description} /></Show>
             <Files files={t().files} />
+            <Reactions reactions={t().reactions} />
 
             <section class="comments" aria-label="Comments">
               <h2>Comments <span>{t().comment_count || ""}</span></h2>
@@ -77,7 +79,7 @@ export function TicketPage() {
                   {(c) => (
                     <li class="message" id={`comment-${c.id}`}>
                       <Avatar name={c.author} />
-                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /></div>
+                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
                       <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
                     </li>
                   )}

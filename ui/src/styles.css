@@ -306,6 +306,15 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .tag button { align-self: stretch; margin-right: -0.65rem; padding: 0 0.6rem 0 0.4rem; border: 0; border-radius: 0 0.8rem 0.8rem 0; background: none; color: var(--soft); font-size: 0.7rem; }
 .tag button:hover { color: var(--ink); }
 .rows .tag { color: var(--ink); }
+.reactions { position: relative; display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.reactions:not(:empty) { margin: 0.35rem 0 0.2rem; }
+.reactions li { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0 0.55rem; border: 1px solid var(--line); border-radius: 0.8rem; color: var(--soft); font-size: 0.8rem; line-height: 1.45rem; font-variant-numeric: tabular-nums; cursor: default; }
+.reactions li:hover, .reactions li:focus { background: var(--wash); color: var(--ink); }
+.reactions .emoji { font-size: 0.95rem; }
+/* It stands on the row, not on the pill, so that it never leaves a narrow window. */
+.reactions .who { position: absolute; z-index: 4; left: 0; bottom: calc(100% + 0.3rem); visibility: hidden; width: max-content; max-width: min(24rem, 100%); padding: 0.3rem 0.6rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); color: var(--ink); font-variant-numeric: normal; line-height: 1.4; overflow-wrap: anywhere; pointer-events: none; }
+.reactions li:hover .who, .reactions li:focus .who { visibility: visible; }
+.reactions:hover li:focus:not(:hover) .who { visibility: hidden; }
 .tags { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .card .tags { margin-top: 0.45rem; }
 .card .tag { position: relative; }

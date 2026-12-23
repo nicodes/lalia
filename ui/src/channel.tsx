@@ -3,6 +3,7 @@ import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { call, type Channel, type Message, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
+import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
 import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
 import { type Failed, type Part, View } from "./view";
@@ -169,6 +170,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Markdown text={m().body || (m().redacted_at ? "[redacted by an administrator]" : "")} />
             <Files files={m().files} />
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
+            <Reactions reactions={m().reactions} />
           </Show>
         </div>
         <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin} />
