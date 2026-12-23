@@ -217,13 +217,28 @@ fn text(value: &Value) -> String {
     }
 }
 
+/// Who wrote a message, if the program says so.
+fn origin(line: &Value) -> &Value {
+    let queued = &line["attachment"]["origin"];
+    if queued.is_object() { queued } else { &line["origin"] }
+}
+
 fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
     let role = line["type"].as_str();
     let local = role == Some("system") && line["subtype"] == "local_command";
-    let content = if local { &line["content"] } else { &line["message"]["content"] };
+    // A message or a notice that arrived while the agent worked. No other record has it.
+    let queued = role == Some("attachment") && line["attachment"]["type"] == "queued_command";
+    let content = match role {
+        _ if local => &line["content"],
+        _ if queued => &line["attachment"]["prompt"],
+        _ => &line["message"]["content"],
+    };
+    let hint = line["isMeta"] == true || queued && line["attachment"]["isMeta"] == true;
     let written = match role {
         Some("assistant") => Some("text"),
-        Some("user") if line["isMeta"] != true => Some("prompt"),
+        // The program marks the messages of other agents like its own hints to the model.
+        Some("user" | "attachment") if (role == Some("user") || queued)
+            && (!hint || matches!(origin(line)["kind"].as_str(), Some("coordinator" | "peer" | "task-notification"))) => Some("prompt"),
         Some("system") if local => Some("prompt"),
         _ => None,
     };
@@ -241,54 +256,92 @@ fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
     plain.into_iter().chain(structured)
 }
 
-static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("a valid pattern"));
+/// Codes for a terminal: colors, links and window titles.
+static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("a valid pattern"));
 
-/// The text between two tags.
-fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
-    Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
+/// A text that has only marks of the program, as their names and contents. A content can
+/// have its own closing tag in it. Any other text is a message, and then nothing may be lost.
+fn marks(text: &str) -> Option<Vec<(&str, &str)>> {
+    const NAMES: [&str; 9] = ["command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr",
+        "bash-input", "bash-stdout", "bash-stderr", "task-notification"];
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(vec![]);
+    }
+    let (name, rest) = text.strip_prefix('<')?.split_once('>')?;
+    let name = NAMES.into_iter().find(|known| *known == name)?;
+    let close = format!("</{name}>");
+    rest.match_indices(&close).find_map(|(end, _)| {
+        let mut found = marks(&rest[end + close.len()..])?;
+        found.insert(0, (name, rest[..end].trim()));
+        Some(found)
+    })
+}
+
+/// The title and the details of a notice about background work.
+fn notification(text: &str) -> String {
+    let part = |tag: &str| {
+        let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+        // The summary comes first. The others can quote the same tag.
+        let close = format!("</{tag}>");
+        Some(rest[..if tag == "summary" { rest.find(&close) } else { rest.rfind(&close) }?].trim())
+    };
+    let title = part("summary").filter(|summary| !summary.is_empty()).unwrap_or("Background work changed");
+    [title].into_iter().chain(["event", "result", "note"].into_iter().filter_map(part)).collect::<Vec<_>>().join("\n")
 }
 
 /// The program writes its own marks where the messages to the agent are. Give them their own
 /// kind without the tags. None means that the mark says nothing.
 fn marked(line: &Value, mut entry: Entry) -> Option<Entry> {
     let text = entry.text.trim();
-    let command = |name: &str| format!("/{} {}", name.trim_start_matches('/'), tagged(text, "command-args").unwrap_or_default()).trim_end().to_owned();
     let id = |field: &str| line[field].as_str().map(str::to_owned);
-    let notice = |title: &str, detail: &str| format!("{title}\n{detail}").trim_end().to_owned();
-    // A skill or a custom command. The program adds its instructions in another record.
-    if text.starts_with("<command-message>") && let Some(name) = tagged(text, "command-name") {
-        entry.text = command(name);
-        return Some(entry);
-    }
-    // A person can write or paste the same tags.
-    if line["origin"]["kind"] == "human" {
-        return Some(entry);
-    }
-    if text.starts_with("<command-name>") && let Some(name) = tagged(text, "command-name") {
-        return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", command(name)) });
-    }
-    if text.starts_with("<bash-input>") && let Some(input) = tagged(text, "bash-input") {
-        return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", format!("! {input}")) });
-    }
-    if let Some(prefix) = ["local-command-", "bash-"].into_iter()
-        .find(|prefix| ["stdout", "stderr"].iter().any(|stream| text.starts_with(&format!("<{prefix}{stream}>"))))
-    {
-        let [output, problem] = ["stdout", "stderr"].map(|stream| tagged(text, &format!("{prefix}{stream}")).unwrap_or_default());
-        let output = STYLE.replace_all(&notice(output, problem), "").trim().to_owned();
-        // An empty output still belongs to its command, but nobody has to read it.
-        return (!output.is_empty()).then(|| Entry { tool_id: id("parentUuid"), ..Entry::new(entry.at, "result", output) });
-    }
-    if text.starts_with("<task-notification>") {
-        let detail = ["event", "result", "note"].iter().filter_map(|tag| tagged(text, tag)).collect::<Vec<_>>().join("\n");
-        let title = tagged(text, "summary").filter(|summary| !summary.is_empty()).unwrap_or("Background work changed");
-        return Some(Entry::new(entry.at, "notice", notice(title, &detail)));
-    }
     if line["isCompactSummary"] == true {
-        return Some(Entry::new(entry.at, "notice", notice("The earlier part of the session was summarized", text)));
+        return Some(Entry::new(entry.at, "notice", format!("The earlier part of the session was summarized\n{text}")));
     }
-    if let Some(mark) = text.strip_prefix("[Request interrupted").and_then(|rest| rest.strip_suffix(']')) {
+    let origin = origin(line);
+    // The program puts its own explanation around the message of another agent.
+    if origin["kind"] == "peer" && let Some(body) = origin["body"].as_str().filter(|body| !body.trim().is_empty()) {
+        entry.text = body.trim().to_owned();
+        return Some(entry);
+    }
+    if origin["kind"] == "coordinator" {
+        return Some(entry);
+    }
+    // It can also put an explanation before its own notice.
+    let notice = (origin["kind"] == "task-notification").then(|| text.find("<task-notification>")).flatten();
+    let text = &text[notice.unwrap_or(0)..];
+    // A person can write or paste the same tags. Only a skill or a custom command of a person has them.
+    let human = origin["kind"] == "human";
+    if !human && let Some(mark) = text.strip_prefix("[Request interrupted").and_then(|rest| rest.strip_suffix(']'))
+        && !mark.contains([']', '\n'])
+    {
         return Some(Entry::new(entry.at, "notice", format!("Request interrupted{mark}")));
+    }
+    let Some(found) = marks(text) else {
+        return (origin["kind"] != "task-notification" || line["isMeta"] != true).then_some(entry);
+    };
+    let part = |name: &str| found.iter().find(|(mark, _)| *mark == name).map(|(_, content)| *content);
+    let command = part("command-name").map(|name| format!("/{} {}", name.trim_start_matches('/'), part("command-args").unwrap_or_default()).trim_end().to_owned());
+    match (found.first().map(|(name, _)| *name), command) {
+        // The program adds the instructions of the command in another record.
+        (Some("command-message"), Some(command)) => entry.text = command,
+        _ if human => {}
+        (Some("command-name"), Some(command)) => return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", command) }),
+        (Some("bash-input"), _) => {
+            let input = part("bash-input").unwrap_or_default();
+            return Some(Entry { tool_id: id("uuid"), ..Entry::new(entry.at, "command", format!("! {input}")) });
+        }
+        (Some("local-command-stdout" | "local-command-stderr" | "bash-stdout" | "bash-stderr"), _) => {
+            let output = found.iter().map(|(_, content)| STYLE.replace_all(content, "").trim().to_owned())
+                .filter(|content| !content.is_empty()).collect::<Vec<_>>().join("\n");
+            // An empty output still belongs to its command, but nobody has to read it.
+            return (!output.is_empty()).then(|| Entry { tool_id: id("parentUuid"), ..Entry::new(entry.at, "result", output) });
+        }
+        (Some("task-notification"), _) => {
+            let notices = found.iter().map(|(_, content)| notification(content)).collect::<Vec<_>>().join("\n");
+            return Some(Entry::new(entry.at, "notice", notices));
+        }
+        _ => {}
     }
     Some(entry)
 }
@@ -728,6 +781,31 @@ mod tests {
         let mut pasted = user(json!(local));
         pasted["origin"] = json!({ "kind": "human" });
         assert_eq!(shown(pasted), prompt(local), "a person wrote these tags");
+        for request in ["<command-message>x</command-message>\n<command-name>/y</command-name>\nWhy does my log show this?",
+            "<command-name>/effort</command-name>\nPlease explain this.", "<task-notification><summary>Done</summary></task-notification> Is it right?",
+            "<local-command-stdout>ok</local-command-stdout> And now?", "<local-command-stdout>no end", "[Request interrupted by user] Why? [1]"]
+        {
+            assert_eq!(shown(user(json!(request))), prompt(request), "other text is a message");
+        }
+        assert_eq!(shown(user(json!("<command-message>fix</command-message>\n<command-name>/fix</command-name>\n<command-args>remove the </command-args> tag, then deploy</command-args>"))),
+            prompt("/fix remove the </command-args> tag, then deploy"));
+        assert_eq!(shown(user(json!("<bash-stdout>a </bash-stdout> b</bash-stdout><bash-stderr></bash-stderr>"))), output("a </bash-stdout> b"));
+        assert_eq!(shown(user(json!("<local-command-stdout>a \u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{1b}\\</local-command-stdout>"))), output("a link"));
+        assert_eq!(shown(user(json!("<task-notification><summary>One</summary></task-notification>\n<task-notification><summary>Two</summary><result>Uses </result> here</result></task-notification>"))),
+            notice("One\nTwo\nUses </result> here"));
+        let queued = |meta: bool, origin: Value, text: &str| json!({ "type": "attachment", "attachment": { "type": "queued_command", "prompt": text, "isMeta": meta, "origin": origin } });
+        let meta = |origin: Value, text: &str| json!({ "type": "user", "isMeta": true, "origin": origin, "message": { "content": text } });
+        let done = "<task-notification><summary>Done</summary></task-notification>";
+        assert_eq!(shown(queued(false, json!({ "kind": "human" }), "One more thing.")), prompt("One more thing."));
+        assert_eq!(shown(queued(true, json!({ "kind": "coordinator" }), "Please stop.")), prompt("Please stop."));
+        assert_eq!(shown(meta(json!({ "kind": "coordinator" }), "Please continue.")), prompt("Please continue."));
+        let peer = json!({ "kind": "peer", "body": "The page is ready." });
+        assert_eq!(shown(queued(true, peer.clone(), "<agent-message>The page is ready.</agent-message>")), prompt("The page is ready."));
+        assert_eq!(shown(meta(peer, "Another agent wrote: <agent-message>The page is ready.</agent-message>")), prompt("The page is ready."));
+        assert_eq!(shown(queued(false, json!({ "kind": "task-notification" }), done)), notice("Done"));
+        assert_eq!(shown(meta(json!({ "kind": "task-notification" }), &format!("Nobody typed this. {done}"))), notice("Done"));
+        assert!(shown(queued(true, json!({ "kind": "unclassified" }), "A hint to the model")).is_empty());
+        assert!(shown(meta(Value::Null, "A hint to the model")).is_empty());
         assert_eq!(shown(user(json!("Please run <command-name>/effort</command-name>."))), prompt("Please run <command-name>/effort</command-name>."));
         assert!(shown(json!({ "type": "system", "subtype": "informational", "content": "Hello" })).is_empty());
     }

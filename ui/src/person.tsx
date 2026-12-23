@@ -245,7 +245,11 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
 
   // A call and its result can arrive far apart, so they are matched here.
   const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call" || e.kind === "command").map((e) => e.tool_id)));
-  const results = createMemo(() => new Map((entries() ?? []).filter((e) => e.kind === "result").map((e) => [e.tool_id, e])));
+  const results = createMemo(() => {
+    const all = new Map<string | null, Entry[]>();
+    for (const e of entries() ?? []) if (e.kind === "result") all.set(e.tool_id, [...(all.get(e.tool_id) ?? []), e]);
+    return all;
+  });
   const listed = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
   /** Commands that follow each other share the row of the first one. */
   const commands = createMemo(() => {
@@ -287,7 +291,7 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
                     <Match when={e.kind === "notice"}><Notice entry={e} full={full} /></Match>
                     <Match when={e.kind === "text"}><Written entry={e} full={full} /></Match>
                     <Match when={e.kind === "thinking"}><details><summary>Thinking</summary><Clip entry={e} lines={40} full={full} /></details></Match>
-                    <Match when={e.kind === "call"}><Tool call={e} result={results().get(e.tool_id)} full={full} /></Match>
+                    <Match when={e.kind === "call"}><Tool call={e} result={results().get(e.tool_id)?.at(-1)} full={full} /></Match>
                     <Match when={e.kind === "result"}><p class="byline">Result of an earlier call</p><Clip entry={e} lines={5} full={full} /></Match>
                   </Switch>
                 </li>
@@ -348,9 +352,9 @@ function gist(text: string) {
 }
 
 /** What a person told the program and not the agent. A click shows what the program answered. */
-function Commands(props: { all: Entry[]; results: Map<string | null, Entry>; full: (id: string) => Promise<string> }) {
+function Commands(props: { all: Entry[]; results: Map<string | null, Entry[]>; full: (id: string) => Promise<string> }) {
   const [open, setOpen] = createSignal<string>();
-  const output = () => props.all.filter((e) => e.id === open()).map((e) => props.results.get(e.tool_id)).find(Boolean);
+  const outputs = () => props.all.filter((e) => e.id === open()).flatMap((e) => props.results.get(e.tool_id) ?? []);
   return (
     <>
       <p>
@@ -360,7 +364,7 @@ function Commands(props: { all: Entry[]; results: Map<string | null, Entry>; ful
           </Show>
         )}</For>
       </p>
-      <Show when={output()} keyed>{(r) => <div class="result"><Clip entry={r} lines={12} full={props.full} /></div>}</Show>
+      <For each={outputs()}>{(r) => <div class="result"><Clip entry={r} lines={12} full={props.full} /></div>}</For>
     </>
   );
 }
