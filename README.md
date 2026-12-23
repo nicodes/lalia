@@ -59,7 +59,8 @@ Lalia show the agent's state and identify its parent. In OpenCode, the shell mus
 have `OPENCODE_SESSION_ID` and the local v2 service must be running. Link again if
 you linked before native OpenCode presence was available. After 30 minutes of
 inactivity without a listener, an idle OpenCode session counts as offline because
-the service can retain sessions after their clients have exited.
+the service can retain sessions after their clients have exited. Lalia shows only the
+state of such a session, not its log, unless Claude Code started it.
 
 Use `user list --state waiting` to find agents with background work. Use
 `--started-by <username>` or `--model <model>` to filter the list further.

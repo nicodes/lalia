@@ -156,6 +156,16 @@ fn local_links_open_exact_items_and_survive_a_channel_rename() {
     assert_eq!(opened["after"]["body"], "A later comment");
     assert_eq!(cli(&["comment", "view", "/t/999/1", "--fields", "url"])["url"], comment["url"]);
 
+    // The author has no linked log, so each record is found but has no session.
+    for args in [["--message", original], ["--message", "/c/work/2"], ["--comment", "/t/1/1"], ["--comment", "1"]] {
+        let around = cli(&[&["session", "around"][..], &args].concat());
+        assert_eq!((&around["username"], &around["state"]), (&json!("atlas-1"), &json!("missing")));
+    }
+    for args in [["--message", "/t/1/1"], ["--comment", "/t/1"], ["--comment", "/c/work/2"]] {
+        let refused = world.run(&[&["--as", "atlas-1", "session", "around"][..], &args].concat());
+        assert_eq!(refused.err["error"]["code"], "INVALID_INPUT");
+    }
+
     let wrong_port = if origin.ends_with(":1") { "2" } else { "1" };
     for url in [format!("http://127.0.0.1:{wrong_port}/c/work/2"), "https://example.com/c/work/2".into(), "/t/1/1".into()] {
         let refused = world.run(&["--as", "atlas-1", "message", "reply", &url, "Nothing posted"]);

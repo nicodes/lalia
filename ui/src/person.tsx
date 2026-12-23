@@ -3,6 +3,7 @@ import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { all, ApiError, call, type Entry, type SessionLink, type Ticket, type User } from "./api";
 import { Doings } from "./doings";
+import { size } from "./files";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
 import { attempt, Avatar, AgentDot, Dialog, Dot, Empty, Failure, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
@@ -279,7 +280,6 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
   );
 }
 
-const size = (bytes: number) => (bytes < 1024 ? `${bytes} bytes` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
 
 /** What the agent wrote, as Markdown. */
 function Written(props: { entry: Entry; full: (id: string) => Promise<string> }) {
