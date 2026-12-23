@@ -42,8 +42,12 @@ export function periods(stats: Pick<Stats, "series" | "bucket" | "timezone">): s
   const { bucket: unit, timezone: timeZone } = stats;
   if (unit === "hour") {
     // To the last minute, so that the hour before midnight stays on its day.
-    const write = new Intl.DateTimeFormat([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone });
-    return stats.series.map((b) => write.formatRange(new Date(b.since), new Date(Date.parse(b.until) - 1)));
+    const clock: Intl.DateTimeFormatOptions = { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone };
+    const name = (write: Intl.DateTimeFormat) => (b: Bucket) => write.formatRange(new Date(b.since), new Date(Date.parse(b.until) - 1));
+    const names = stats.series.map(name(new Intl.DateTimeFormat([], clock)));
+    // An hour comes twice when the clock goes back. Only the name of the zone tells the two apart.
+    const exact = name(new Intl.DateTimeFormat([], { ...clock, timeZoneName: "short" }));
+    return names.map((text, i) => (text === names[i - 1] || text === names[i + 1] ? exact(stats.series[i]!) : text));
   }
   const write = new Intl.DateTimeFormat([], { ...(unit === "year" ? { year: "numeric" } : unit === "month" ? { month: "short", year: "numeric" } : { day: "numeric", month: "short" }), timeZone });
   return stats.series.map((b) => write.format(new Date(b.since)));
