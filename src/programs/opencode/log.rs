@@ -100,8 +100,8 @@ impl Messages {
         }
     }
 
-    /// Show a message that can still change only as far as it is finished. More than one can
-    /// be open: a person can run a command while the model writes.
+    /// Show a message that can still change only as far as it is finished. It is not always the
+    /// last one: a person can run a command while the model writes.
     fn show(&self, message: &Value) -> Res<Shown> {
         let created = millis(&message["time"]["created"]);
         // The service left everything open that it did not finish before it stopped.
@@ -217,9 +217,9 @@ impl Log for Messages {
     }
 }
 
-/// Whether the program cut a result. A tool does not always say it.
-fn cut(state: &Value, text: &str) -> bool {
-    state["metadata"]["truncated"] == true || text.lines().any(|line| line.ends_with("...") || line.ends_with('…'))
+/// Whether the program cut a result. Only `grep` cuts lines and does not say it.
+fn cut(tool: &Value, state: &Value, text: &str) -> bool {
+    state["metadata"]["truncated"] == true || tool == "grep" && text.lines().any(|line| line.ends_with("..."))
 }
 
 /// The entries of a message. If it is open, the model still writes it or its tools run.
@@ -258,7 +258,7 @@ fn show(message: &Value, open: bool) -> Shown {
                             let mut result = Entry::new(ended.or(at), "result", text);
                             result.tool_id = tool_id;
                             result.error = failed;
-                            result.clipped = cut(state, &result.text);
+                            result.clipped = cut(&part["name"], state, &result.text);
                             results.push((ended.is_none(), ended, result));
                         }
                     }
@@ -272,22 +272,21 @@ fn show(message: &Value, open: bool) -> Shown {
             }
             entries.extend(results.into_iter().enumerate().map(|(rank, (_, _, result))| (RESULTS + rank, result)));
         }
-        // A command that a person ran in the session.
+        // A command that a person ran in the session. The agent goes on while it runs, and it
+        // can run for hours. So the log goes on too, and a reader who follows gets no result.
         Some("shell") => {
             let mut call = call("shell", message);
             call.at = at;
             call.tool_id = message["shellID"].as_str().map(str::to_owned);
             let tool_id = call.tool_id.clone();
             entries.push((0, call));
-            match (&message["output"], millis(&time["completed"])) {
-                (_, None) if open => until = RESULTS,
-                (output, ended) => if let Some(text) = output["output"].as_str() {
-                    let mut result = Entry::new(ended, "result", text.to_owned());
-                    result.tool_id = tool_id;
-                    result.error = message["exit"].as_i64().is_some_and(|code| code != 0) || matches!(message["status"].as_str(), Some("timeout" | "killed"));
-                    result.clipped = output["size"].as_u64().is_some_and(|size| size > text.len() as u64);
-                    entries.push((RESULTS, result));
-                },
+            let (output, ended) = (&message["output"], millis(&time["completed"]));
+            if !open && let Some(text) = output["output"].as_str() {
+                let mut result = Entry::new(ended, "result", text.to_owned());
+                result.tool_id = tool_id;
+                result.error = message["exit"].as_i64().is_some_and(|code| code != 0) || matches!(message["status"].as_str(), Some("timeout" | "killed"));
+                result.clipped = output["size"].as_u64().is_some_and(|size| size > text.len() as u64) || ended.is_none();
+                entries.push((RESULTS, result));
             }
         }
         _ => {}
@@ -431,20 +430,27 @@ mod tests {
         world.lock().unwrap().1.push(shell(Value::Null));
         world.lock().unwrap().1[3]["id"] = "msg_4".into();
         assert_eq!(read(&mut log, Some("msg_3:1"), Direction::Newer, 9).0, ["a file", "ls"], "the last command still runs");
-        assert_eq!(log.entry("msg_4:100000").err().unwrap().code, "CONFLICT");
+        assert_eq!(log.entry("msg_4:100000").err().unwrap().code, "NOT_FOUND", "its output can end in the middle of a secret");
+        let mut later = user(5);
+        later["id"] = "msg_5".into();
+        world.lock().unwrap().1.push(later);
+        assert_eq!(read(&mut log, Some("msg_4:0"), Direction::Newer, 9).0, ["ls", "prompt 5"], "the agent goes on during a command of a person");
+        assert_eq!(read(&mut log, None, Direction::Older, 2).0, ["prompt 5", "ls"]);
     }
 
     #[test]
     fn a_secret_at_a_cut_is_hidden() {
-        let tool = |truncated: bool, output: &str| json!({ "type": "tool", "id": "a", "name": "shell", "time": { "created": 5, "completed": 6 },
+        let tool = |name: &str, truncated: bool, output: &str| json!({ "type": "tool", "id": "a", "name": name, "time": { "created": 5, "completed": 6 },
             "state": { "status": "completed", "input": { "command": "ls" }, "metadata": { "truncated": truncated }, "content": [{ "type": "text", "text": output }] } });
         let world = Arc::new(Mutex::new((false, vec![json!({ "id": "msg_1", "type": "assistant", "time": { "created": 1, "completed": 9 }, "content": [
-            tool(true, "first lp_abcdefgh23456\n\n[part of line 1 of 1 cut (10 KB); full output saved to /tmp/x]\n\ngh23456789jkmn then more\nExit code: 1"),
-            tool(false, "notes.md:3: my lp_abcde...\nnotes.md:4: other"),
+            tool("shell", true, "first lp_abcdefgh23456\n\n[part of line 1 of 1 cut (10 KB); full output saved to /tmp/x]\n\ngh23456789jkmn then more\nExit code: 1"),
+            tool("grep", false, "notes.md:3: my lp_abcde...\nnotes.md:4: other"),
+            tool("shell", false, "Installing packages...\nAll tests passed"),
         ] })])));
         let page = transcripts::read(&mut log(&world), &Outline { args: &Args::default(), username: "atlas-1", link_id: "link", hidden: None }).unwrap();
         let results = page["data"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "result").collect::<Vec<_>>();
-        assert!(results.iter().all(|entry| entry["source_clipped"] == true));
+        assert!(results[..2].iter().all(|entry| entry["source_clipped"] == true));
+        assert_eq!((&results[2]["source_clipped"], results[2]["text"].as_str().unwrap()), (&json!(false), "Installing packages...\nAll tests passed"));
         assert!(results[0]["text"].as_str().unwrap().starts_with("first [redacted]\n\n[part of line 1 of 1 cut (10 KB); full output saved to /tmp/x]\n\n[redacted] then more"), "{results:?}");
         assert!(results[1]["text"].as_str().unwrap().starts_with("notes.md:3: my [redacted]\nnotes.md:4:"), "{results:?}");
     }

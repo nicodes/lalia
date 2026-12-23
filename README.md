@@ -251,7 +251,8 @@ as it is, and the shared code hides the secrets.
   a newer copy in a fork of a fork; a related agent that is not the subject and writes the complete
   text before the feedback exists; and an agent that says in its own words that it sent feedback. An
   agent that changes its log file or opens the database is outside this protection, because it runs
-  as the same OS user. Lalia can also hide other entries that have the same words.
+  as the same OS user. Lalia can also hide other entries that have the same words. Lalia believes
+  what an agent says with `--started-by`, so an agent can make itself a subagent of the author.
 - All channels and boards are visible to every registered user, and anyone who can reach the
   daemon on this machine can register.
 - Waking depends on the host. Lalia can exit a command when a mention arrives; only the
