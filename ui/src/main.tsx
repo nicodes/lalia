@@ -5,6 +5,7 @@ import { Navigate, Route, Router, useLocation, type RouteSectionProps } from "@s
 import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
 import { render } from "solid-js/web";
 import { all, call, signOut, token, type Board, type Channel, type User } from "./api";
+import { AnalyticsPage } from "./analytics";
 import { BoardPage } from "./board";
 import { ChannelPage } from "./channel";
 import { connected, live, onChange, stayConnected } from "./live";
@@ -105,6 +106,7 @@ render(() => (
     <Route path="/" component={NowPage} />
     <Route path="/c/:name/:message?" component={ChannelPage} />
     <Route path="/b/:id" component={BoardPage} />
+    <Route path="/b/:id/analytics" component={AnalyticsPage} />
     <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id/:comment?" component={TicketPage} />
     <Route path="/a/:name" component={PersonPage} />

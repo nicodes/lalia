@@ -32,6 +32,7 @@ export function BoardPage() {
       <header class="bar">
         <h1>{board.value()?.name}</h1>
         <p>{board.value()?.description}</p>
+        <A class="bar-link" href={`/b/${params.id}/analytics`}>Analytics</A>
         <Menu label="More"><button onClick={() => navigate(`/tickets?board=${params.id}&archived=1`)}>Archived tickets</button></Menu>
       </header>
       <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} />}</Show>
