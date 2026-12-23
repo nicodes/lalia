@@ -7,6 +7,7 @@ pub mod error;
 pub mod files;
 mod git_refs;
 pub mod mentions;
+mod programs;
 pub mod registry;
 pub mod store;
 mod transcripts;
