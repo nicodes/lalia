@@ -13,7 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::jsonl::{self, Lines, timestamp};
-use super::shell::{Call, lalia_listener};
+use super::shell::{Call, lalia_listener, reads_lalia};
 use super::{Counted, Creator, Entry, Found, Here, Log, Program, Seen, Session, Tokens, Watch, known_id, millis};
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
@@ -449,6 +449,7 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
                     }
                     _ => entry.text = input.to_string(),
                 }
+                entry.others = matches!(entry.tool.as_deref(), Some("Agent" | "Task")) || !entry.clipped && entry.command.as_deref().is_some_and(reads_lalia);
             }
             "result" => {
                 entry.tool_id = block["tool_use_id"].as_str().map(str::to_owned);
@@ -461,7 +462,14 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
             _ => entry.text = text(if block.is_string() { block } else { &block["text"] }),
         }
         if kind == "prompt" {
-            entry = marked(line, entry)?;
+            entry.others = match origin(line)["kind"].as_str() {
+                Some("coordinator" | "peer") => true,
+                // Only the notice about a subagent has a result. That of a command has the words of the agent.
+                Some("task-notification") => entry.text.contains("<result>"),
+                _ => false,
+            };
+            let others = entry.others;
+            entry = Entry { others, ..marked(line, entry)? };
         }
         Some((index, entry))
     }).collect()

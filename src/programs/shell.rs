@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 
+use crate::registry::{Auth, COMMANDS, Effect};
+
 /// What an open tool call does to the turn that made it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Call {
@@ -94,9 +96,48 @@ pub(super) fn lalia_listener(command: &str) -> bool {
     quote.is_none() && substitutions.is_empty() && LISTENER.is_match(last)
 }
 
+/// Whether a command does nothing but read with Lalia, so that every agent can read its output
+/// there. Only a plain form counts, because the output of another command can stand in it too.
+pub(super) fn reads_lalia(command: &str) -> bool {
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(
+        r#"^(?:command[[:blank:]]+)?(?:[A-Za-z_][A-Za-z_0-9]*={VALUE}[[:blank:]]+)*(?:[^[:space:];&|"'$`]+/)?lalia((?:[[:blank:]]+(?:{VALUE}))+)(?:[[:blank:]]*<[[:blank:]]*[^[:space:];&|<>()]+)?(?:[[:blank:]]+2>&1)?(?:[[:blank:]]*\|[[:blank:]]*(?:head|tail)(?:[[:blank:]]+-[a-z0-9]+)*(?:[[:blank:]]+[0-9]+)?)?$"#,
+    )).expect("a valid pattern"));
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|;|\n").expect("a valid pattern"));
+    // A separator in quotes splits a word, and then the parts do not have this form.
+    let parts = SEPARATOR.split(command).map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    !parts.is_empty() && parts.iter().all(|part| {
+        if part.contains("$(") || part.contains('`') {
+            return false;
+        }
+        // It wakes its own session and prints only an ID.
+        if part.starts_with("codex queue ") && !part.contains(['|', '<', '>']) {
+            return true;
+        }
+        let Some(words) = PART.captures(part).and_then(|found| found.get(1)) else { return false };
+        let mut words = words.as_str().split_whitespace();
+        let mut path = Vec::new();
+        while let Some(word) = words.next() {
+            if !word.starts_with("--") {
+                path.push(word);
+                path.extend(words.by_ref().take(2));
+                break;
+            } else if matches!(word, "--as" | "--login-file" | "--format" | "--fields" | "--timeout") {
+                words.next();
+            } else if word != "--login-stdin" {
+                return false;
+            }
+        }
+        (1..=path.len()).any(|length| {
+            let path = path[..length].join(" ");
+            COMMANDS.iter().any(|command| command.path == path && command.auth != Auth::Admin
+                && (command.effect == Effect::Read || matches!(command.path, "wait" | "listen" | "open" | "inbox next")))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Blocked, Call, lalia_listener};
+    use super::{Blocked, Call, lalia_listener, reads_lalia};
     use chrono::Utc;
 
     #[test]
@@ -108,6 +149,19 @@ mod tests {
         assert_eq!(blocked(&[Call::Agent, Call::Wait, Call::Agent]), Some(Blocked { agents: 2, listener_after: None }));
         assert_eq!(blocked(&[listening, Call::Agent]), Some(Blocked { agents: 1, listener_after: Some(at) }));
         assert_eq!(blocked(&[Call::Agent, listening, Call::shell("make build", at)]), None);
+    }
+
+    #[test]
+    fn only_a_plain_command_that_reads_with_lalia_counts() {
+        for command in ["lalia --login-stdin inbox view 7 < login", "lalia --as atlas-1:x wait --read 1,2", "LALIA_HOME=/tmp/a /usr/bin/lalia message view 3 2>&1 | head -c 400",
+            "lalia ticket view 4 --full; lalia search 'two words'", "lalia wait; codex queue --thread 1 --message \"Read your Lalia inbox\""] {
+            assert!(reads_lalia(command), "{command}");
+        }
+        for command in ["cat draft.md", "lalia inbox view 7; cat draft.md", "lalia inbox view 7 | head draft.md", "lalia inbox view 7 | cat - draft.md", "lalia inbox view $(cat draft.md)",
+            "lalia message send general hi", "lalia feedback list atlas-1", "lalia feedback send atlas-1 'inbox view'", "lalia --body-file inbox view", "echo lalia wait", "lalia", "",
+            "lalia message send general 'x; lalia wait'"] {
+            assert!(!reads_lalia(command), "{command}");
+        }
     }
 
     #[test]

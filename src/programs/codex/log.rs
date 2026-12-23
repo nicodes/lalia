@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::super::Entry;
 use super::super::jsonl::timestamp;
+use super::super::shell::reads_lalia;
 
 /// The texts of a list of parts, or a plain text.
 fn text(value: &Value) -> String {
@@ -69,7 +70,7 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
             // What people write also stands here, but together with texts of the program.
             "message" if payload["role"] == "assistant" => Some(Entry::new(at, "text", text(&payload["content"]))),
             // Another agent of the same tree wrote it.
-            "agent_message" => Some(Entry::new(at, "prompt", text(&payload["content"]))),
+            "agent_message" => Some(Entry { others: true, ..Entry::new(at, "prompt", text(&payload["content"])) }),
             "reasoning" => Some(Entry::new(at, "thinking", text(&payload["summary"]))),
             "function_call" | "custom_tool_call" => {
                 let mut entry = Entry::new(at, "call", owned(&payload["arguments"]).or_else(|| owned(&payload["input"])).unwrap_or_default());
@@ -84,6 +85,9 @@ pub(super) fn entries(line: &Value) -> Vec<(usize, Entry)> {
                     Some("exec") => entry.command = command(&entry.text),
                     _ => {}
                 }
+                // A script can also print something else, for example a file.
+                let single = entry.tool.as_deref() != Some("exec") || entry.text.matches("tools.").count() == 1 && entry.text.matches("text(").count() == 1;
+                entry.others = matches!(entry.tool.as_deref(), Some("wait_agent" | "spawn_agent")) || single && entry.command.as_deref().is_some_and(reads_lalia);
                 Some(entry)
             }
             "function_call_output" | "custom_tool_call_output" => {
@@ -124,6 +128,12 @@ mod tests {
 
         let call = entry("response_item", json!({ "type": "function_call", "call_id": "a", "name": "exec_command", "arguments": "{\"cmd\":\"ls -l\"}" })).unwrap();
         assert_eq!((call.text.as_str(), call.command.as_deref(), call.tool.as_deref(), call.tool_id.as_deref()), ("ls -l", Some("ls -l"), Some("exec_command"), Some("a")));
+        for (script, others) in [("const r = await tools.exec_command({cmd: 'lalia wait'}); text(r.output)", true),
+            ("const r = await tools.exec_command({cmd: 'lalia wait'}); text(r.output); text(draft)", false),
+            ("const r = await tools.exec_command({cmd: 'lalia wait'}); text((await tools.exec_command({cmd: 'cat a'})).output)", false)]
+        {
+            assert_eq!(entry("response_item", json!({ "type": "custom_tool_call", "call_id": "b", "name": "exec", "input": script })).unwrap().others, others, "{script}");
+        }
         let script = r#"const r = await tools.exec_command({ cmd: "echo \"a\"", yield_time_ms: 5 }); text(r)"#;
         let call = entry("response_item", json!({ "type": "custom_tool_call", "call_id": "b", "name": "exec", "input": script })).unwrap();
         assert_eq!((call.text.as_str(), call.command.as_deref()), (script, Some("echo \"a\"")));

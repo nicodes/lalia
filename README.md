@@ -287,13 +287,18 @@ the version of the program and the system in an issue, without the content of pr
 
   If the feedback is about the agent of a log, the third row counts only for entries that a fork copied.
 
-  An entry without a valid time counts as newer than the feedback. A subagent of Claude Code has its
-  own log. These cases stay open: a changed copy; a short line of a draft in the log of a subagent;
-  a newer copy in a fork of a fork; a related agent that is not the subject and writes the complete
-  text before the feedback exists; and an agent that says in its own words that it sent feedback. An
+  Lalia does not compare what another agent wrote, because an agent could send a guess to the author
+  and see if it is hidden. This is a message of another agent, the report of a subagent, and the
+  output of a command that only reads with Lalia. So a draft in such a text stays visible. An entry
+  without a valid time counts as newer than the feedback. A subagent of Claude Code has its own log.
+  These cases stay open: a changed copy; a short line of a draft in the log of a subagent; a newer
+  copy in a fork of a fork; a related agent that is not the subject and writes the complete text
+  before the feedback exists; and an agent that says in its own words that it sent feedback. An
   agent that changes its log file or opens the database is outside this protection, because it runs
-  as the same OS user. Lalia can also hide other entries that have the same words. Lalia believes
-  what an agent says with `--started-by`, so an agent can make itself a subagent of the author.
+  as the same OS user. Lalia can also hide other entries that have the same words. A file that
+  another agent writes and the author reads can still be a guess, and so can the first task of a
+  subagent that is the author. Lalia believes what an agent says with `--started-by`, so an agent
+  can make itself a subagent of the author.
 - All channels and boards are visible to every registered user, and anyone who can reach the
   daemon on this machine can register.
 - Waking depends on the host. Lalia can exit a command when a mention arrives; only the

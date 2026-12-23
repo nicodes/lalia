@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::busy;
 use crate::error::{Error, Res, not_found};
+use crate::programs::shell::reads_lalia;
 use crate::programs::{Counted, Direction, Entry, Log, Tokens, Walked, invalid_cursor, known_id, millis};
 
 /// The place of the first result in a message. No message has so many parts.
@@ -291,7 +292,7 @@ fn show(message: &Value, open: bool) -> Shown {
     let mut until = END;
     match message["type"].as_str() {
         Some("user" | "synthetic") => if let Some(text) = message["text"].as_str().filter(|text| !text.trim().is_empty()) {
-            entries.push((0, Entry::new(at, "prompt", text.to_owned())));
+            entries.push((0, Entry { others: message["metadata"]["source"] == "subagent", ..Entry::new(at, "prompt", text.to_owned()) }));
         },
         Some("assistant") => {
             let parts = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -363,7 +364,8 @@ fn show(message: &Value, open: bool) -> Shown {
 fn call(tool: &str, input: &Value) -> Entry {
     let command = input["command"].as_str().filter(|_| matches!(tool, "shell" | "bash")).map(str::to_owned);
     let text = command.clone().unwrap_or_else(|| input.as_str().map_or_else(|| input.to_string(), str::to_owned));
-    Entry { tool: Some(tool.to_owned()), command, ..Entry::new(None, "call", text) }
+    let others = matches!(tool, "subagent" | "task") || command.as_deref().is_some_and(reads_lalia);
+    Entry { tool: Some(tool.to_owned()), command, others, ..Entry::new(None, "call", text) }
 }
 
 fn result(state: &Value) -> Option<(String, bool)> {
@@ -531,6 +533,16 @@ mod tests {
         world.lock().unwrap().1.truncate(2);
         world.lock().unwrap().1.push(answer("msg_b", 70, json!(71), 2));
         assert_eq!(count(), (true, 202, 28, 2000, "msg_b".into()));
+    }
+
+    #[test]
+    fn only_the_report_of_a_subagent_is_of_another_agent() {
+        let of = |message: Value| show(&message, false).entries.iter().map(|(_, entry)| entry.others).collect::<Vec<_>>();
+        let synthetic = |source: &str| json!({ "id": "msg_1", "type": "synthetic", "text": "Done", "time": { "created": 1 }, "metadata": { "source": source } });
+        assert_eq!((of(synthetic("subagent")), of(synthetic("shell"))), (vec![true], vec![false]));
+        let tool = |name: &str, command: &str| json!({ "id": "msg_1", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [
+            { "type": "tool", "id": "a", "name": name, "time": { "created": 1 }, "state": { "status": "running", "input": { "command": command } } }] });
+        assert_eq!((of(tool("shell", "lalia inbox list")), of(tool("shell", "cat a")), of(tool("subagent", ""))), (vec![true], vec![false], vec![true]));
     }
 
     #[test]

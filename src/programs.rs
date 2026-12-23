@@ -268,13 +268,15 @@ pub(crate) struct Entry {
     pub clipped: bool,
     /// The program copied it from another session, so the agent did not write it here.
     pub copied: bool,
+    /// Another agent wrote the text. Of a call, it wrote the result.
+    pub others: bool,
     /// The command, if the call runs one in a shell.
     pub command: Option<String>,
 }
 
 impl Entry {
     pub fn new(at: Option<DateTime<Utc>>, kind: &'static str, text: String) -> Self {
-        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, copied: false, command: None }
+        Self { id: String::new(), at, kind, text, tool: None, tool_id: None, error: false, clipped: false, copied: false, others: false, command: None }
     }
 }
 
