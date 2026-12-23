@@ -2,7 +2,15 @@
 export interface Count { count: number; tickets: number; key: string }
 export interface Duration { tickets: number; samples: number; median_seconds: number | null; p90_seconds: number | null; max_seconds: number | null; key: string }
 export interface Summary { created: Count; finished: Count | null; open: Count; rework_tickets: Count; creation_to_finished: Duration | null; work_start_to_finished: Duration | null }
-export interface Bucket { since: string; until: string; created: Count; finished: Count | null; open: Count; columns: { column_key: string; occupancy: Count }[] }
+/** `total` is new input plus output. `cached` was read again and is not in it. The last two are parts of `total`. */
+export interface TokenSum { total: number; input: number; output: number; cached: number; self_reported: number; divided: number }
+export interface TokenStats {
+  sum: TokenSum; no_ticket: TokenSum; tickets: { id: number; title: string; tokens: TokenSum }[]; agents: { username: string; model: string | null; tokens: TokenSum }[];
+  models: { name: string; tokens: TokenSum; finished_tickets: number; median_per_finished_ticket: number | null }[]; tags: { name: string; tokens: TokenSum }[];
+}
+/** What no report covers. `tokens` is null if Lalia cannot read the session, and `note` says why the number is too low. */
+export interface Unreported { username: string; model: string | null; state: "ok" | "unavailable"; tokens: Pick<TokenSum, "total" | "input" | "output" | "cached"> | null; note?: string | null }
+export interface Bucket { since: string; until: string; tokens?: number; created: Count; finished: Count | null; open: Count; columns: { column_key: string; occupancy: Count }[] }
 export interface StatsColumn { key: string; id: number | null; name: string; position: number | null; finished: boolean | null; aliases: string[]; time_in_column: Duration; waiting: Duration }
 export interface OpenTicket { id: number; column_key: string; created_at: string; entered_at: string; age_seconds: number; seconds_without_move: number }
 export interface PeopleMetrics { finished: Count | null; open: Count; rework_tickets: Count; comments: Count; assignment_to_review: Duration | null; assignment_to_finished: Duration | null; review_request_to_response: Duration }
@@ -13,6 +21,7 @@ export interface Stats {
   work_column_id: number | null; review_column_id: number | null; ticket_count: number; unmapped_columns: string[]; summary: Summary;
   bucket: Interval | "year"; timezone: string; series: Bucket[]; columns: StatsColumn[]; bottleneck_column_key: string | null; oldest_open: OpenTicket[]; longest_without_move: OpenTicket[];
   agents: { username: string; model: string | null; role: string | null; metrics: PeopleMetrics }[]; models: Group[]; roles: Group[];
+  tokens?: TokenStats;
   tags: { name: string; summary: Summary; columns: { column_key: string; time_in_column: Duration }[] }[];
 }
 
@@ -29,9 +38,13 @@ export function span(seconds: number | null | undefined): string {
   return days === "1 days" ? "1 day" : days;
 }
 
-/** Round marks for an axis of whole tickets, from 0 to at least `max`. */
+const COMPACT = new Intl.NumberFormat([], { notation: "compact", maximumSignificantDigits: 3 });
+/** Tokens come in millions, and nobody compares their last digits. */
+export const amount = (n: number) => COMPACT.format(n);
+
+/** Round marks for an axis of whole numbers, from 0 to at least `max`. */
 export function marks(max: number, most = 4): number[] {
-  const step = [1, 2, 5].flatMap((n) => [n, n * 10, n * 100, n * 1000, n * 10000]).sort((a, b) => a - b).find((n) => max / n <= most) ?? Math.ceil(max / most);
+  const step = Array.from({ length: 13 }, (_, power) => [1, 2, 5].map((n) => n * 10 ** power)).flat().find((n) => max / n <= most) ?? Math.ceil(max / most);
   return Array.from({ length: Math.max(1, Math.ceil(max / step)) + 1 }, (_, i) => i * step);
 }
 

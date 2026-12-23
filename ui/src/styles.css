@@ -365,11 +365,14 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .facts dd.work { gap: 0.1rem 0.6rem; }
 .work > * { flex-basis: 100%; overflow-wrap: anywhere; }
 .work code { font-family: var(--code); font-size: 0.85rem; }
+.facts .spent { display: grid; grid-template-columns: auto 1fr; gap: 0.1rem 0.8rem; align-items: baseline; }
+.spent > p, .spent > .link { grid-column: 1 / -1; justify-self: start; }
+.spent > a:hover { text-decoration: underline; }
 .facts .subscribed { gap: 0.1rem 0.8rem; color: var(--soft); font-size: 0.92rem; }
 .subscribed a:hover { color: var(--ink); text-decoration: underline; }
 .prs { display: grid; gap: 0.2rem; }
 .prs > * { justify-self: start; }
-.facts dt:has(+ dd > .prs) { align-self: start; }
+.facts dt:has(+ dd > .prs, + .spent) { align-self: start; }
 .pr { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; color: var(--link); font-weight: 500; }
 .pr:hover { text-decoration: underline; }
 .column-about { flex-basis: 100%; }
@@ -515,6 +518,7 @@ figcaption b { color: var(--ink); }
 .tiles :is(button, div) { display: flex; flex-direction: column; gap: 0.15rem; width: 100%; height: 100%; padding: 0.8rem 0.9rem; border: 0; border-radius: 0; background: none; text-align: left; white-space: normal; font-weight: 400; }
 .tiles button:hover { background: var(--wash); }
 .tiles span { color: var(--soft); font-size: 0.82rem; line-height: 1.35; }
+.tiles b span { color: inherit; font-size: inherit; line-height: inherit; }
 .tiles b { font-size: 1.55rem; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem 2.2rem; }
 figure { margin: 0; }
@@ -559,6 +563,12 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .spread i { position: absolute; left: 0; }
 .spread .reach { top: 4px; height: 2px; background: var(--chart); }
 .spread .median { top: 0; height: 10px; border-radius: 0 3px 3px 0; background: var(--chart); }
+.shares { display: flex; gap: 2px; height: 10px; }
+.shares i { background: var(--chart); }
+.shares i:last-child { border-radius: 0 3px 3px 0; }
+:is(.shares i, .key).light { opacity: 0.4; }
+.analytics .tokens .drawn { width: 22%; }
+.analytics .tokens tbody th { max-width: min(22rem, 45vw); overflow: hidden; text-overflow: ellipsis; }
 .slowest { padding: 0.05rem 0.45rem; border-radius: 4px; background: var(--warn-wash); font-size: 0.78rem; font-weight: 500; }
 .number-link { padding: 0; border: 0; background: none; font: inherit; color: inherit; }
 .number-link:hover { color: var(--link); text-decoration: underline; }
@@ -614,6 +624,7 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .tiles li:nth-child(n + 3) { border-top: 1px solid var(--line); }
   .pair { grid-template-columns: minmax(0, 1fr); }
   .analytics .drawn { display: none; }
+  .tokens th .key { display: none; }
   .actions { position: static; align-self: start; opacity: 1; background: none; box-shadow: none; }
   .actions > button { display: none; }
   .phone-only, .actions.only-copy .menu { display: block; }

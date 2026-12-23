@@ -6,6 +6,7 @@ import { Spread, TimeChart } from "./charts";
 import { live } from "./live";
 import { attempt, Dialog, Failure, useSession } from "./shared";
 import { hourMarks, intervals, periods, span, tickets, type Count, type Duration, type Interval, type OpenTicket, type PeopleMetrics, type Stats } from "./stats";
+import { Tokens } from "./tokens";
 import { TagField, useTagFilter } from "./tags";
 
 const PERIODS = [["", "All the time"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"], ["3", "Last 3 days"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]] as const;
@@ -18,7 +19,7 @@ type Open = (title: string, key: string) => void;
 export function AnalyticsPage() {
   const params = useParams<{ id: string }>();
   const { users } = useSession();
-  const [search, setSearch] = useSearchParams<{ days?: string; each?: string; agents?: string; models?: string; work?: string; review?: string; by?: string }>();
+  const [search, setSearch] = useSearchParams<{ days?: string; each?: string; agents?: string; models?: string; work?: string; review?: string; by?: string; tokens?: string }>();
   const tags = useTagFilter();
   const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
   const listed = (text?: string) => (text ? text.split(",").filter(Boolean) : []);
@@ -99,6 +100,7 @@ export function AnalyticsPage() {
                     <People stats={s()} by={search.by} onBy={(by) => setSearch({ by })} open={open} columns={board.value()?.columns ?? []} work={search.work} review={search.review} onColumn={(name, id) => setSearch({ [name]: id || undefined })} />
                     <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
                   </Show>
+                  <Show when={s().tokens}>{(t) => <Tokens tokens={t()} stats={s()} days={days()} agents={filters().agents} models={filters().models} tagged={!!filters().tags} by={search.tokens} onBy={(by) => setSearch({ tokens: by })} />}</Show>
                 </div>
               )}
             </Show>
