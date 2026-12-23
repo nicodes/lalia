@@ -203,6 +203,8 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .menu-items .fine { padding: 0.25rem 0.6rem 0.4rem; }
 .members .menu summary { color: var(--soft); font-weight: 500; white-space: nowrap; }
 .members .menu summary:hover { background: var(--wash); color: var(--ink); }
+.members .menu-items .hears { flex: none; display: flex; color: var(--soft); }
+.members .menu-items .apart { margin-top: 0.3rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
 .members .menu-items { width: 17rem; max-height: 60dvh; overflow-y: auto; }
 .bar .menu summary { padding: 0.2rem 0.7rem; }
 .day { display: flex; align-items: center; gap: 0.8rem; padding: 0.9rem 0 0.3rem; color: var(--soft); font-size: 0.82rem; }
@@ -338,6 +340,8 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .work > * { flex-basis: 100%; overflow-wrap: anywhere; }
 .work code, .commit { font-family: var(--code); font-size: 0.85rem; }
 .work small.problem { font-size: 0.8rem; }
+.facts .subscribed { gap: 0.1rem 0.8rem; color: var(--soft); font-size: 0.92rem; }
+.subscribed a:hover { color: var(--ink); text-decoration: underline; }
 .pr { color: var(--link); font-weight: 500; }
 .pr:hover { text-decoration: underline; }
 .column-about { flex-basis: 100%; }

@@ -106,6 +106,10 @@ export function TicketPage() {
                 <dt>{t().reviewers.length === 1 ? "Reviewer" : "Reviewers"}</dt>
                 <dd class="reviewers"><People names={t().reviewers} /></dd>
               </Show>
+              <Show when={t().subscribers?.length}>
+                <dt>Subscribed</dt>
+                <dd class="subscribed"><For each={t().subscribers}>{(name) => <A href={`/a/${name}`}>{name}</A>}</For></dd>
+              </Show>
               <Show when={!t().redacted_at}>
                 <WorkFacts ticket={t().id} />
               </Show>
