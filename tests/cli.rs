@@ -255,7 +255,10 @@ fn wait_wakes_for_old_and_new() {
     w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 newer"]);
     let remaining = wait(&["--read", "2,4"]);
     assert_eq!(ids(&remaining["groups"][0]), [1, 3, 5]);
-    assert_eq!(wait(&["--read", "2,4"]), remaining, "acknowledgments are retryable");
+    assert_eq!(remaining["marked"], 2);
+    let repeated = wait(&["--read", "2,4"]);
+    assert_eq!(repeated["groups"], remaining["groups"], "acknowledgments are retryable");
+    assert_eq!(repeated["marked"], 0);
     assert_eq!(ids(&wait(&["--after", "1"])["groups"][0]), [2, 4], "a cursor ignores read state");
 
     // Acknowledgments take effect even if the command then times out; the
@@ -367,7 +370,9 @@ fn only_explicit_actions_change_read_state() {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
     }
     let read = w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
-    assert!(read["read_at"].is_string() && read["inbox"]["unread"] == 0);
+    assert_eq!(read["marked"], 1);
+    assert_eq!(read["inbox"]["unread"], 0);
+    assert!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["read_at"].is_string());
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "unread", "1"])["inbox"]["unread"], 1);
 }
 
@@ -434,7 +439,8 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(create["id"], 1);
     assert_eq!(create["description"], "é".repeat(200));
     assert_eq!(create["truncated"], true);
-    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], long);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1", "--full"])["description"], long);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["description"], "é".repeat(200));
 
     let comment = |extra: &[&str]| w.ok(&[&["--as", "atlas-1", "ticket", "comment", "1", &long][..], extra].concat());
     let preview = comment(&["--dry-run"]);
@@ -673,6 +679,198 @@ fn connection_failures_are_reported() {
     assert_eq!(away.code, 2, "a session must never be sent off this machine");
 }
 
+#[test]
+fn invalid_output_options_are_rejected_before_any_write() {
+    let w = World::new("preflight-output");
+    assert_eq!(w.run(&["auth", "register", "tester", "--model", "unknown", "--fields", "nope"]).code, 2);
+    assert!(!w.0.exists(), "invalid registration never starts a daemon");
+    w.team(&["atlas-1"]);
+    let bad = finish(w.command(&["--as", "atlas-1", "channel", "create", "oops"])
+        .env("LALIA_FORMAT", "bogus").spawn().unwrap());
+    assert_eq!(bad.code, 2);
+    assert_eq!(w.run(&["--as", "atlas-1", "channel", "view", "oops"]).code, 5);
+    assert_eq!(w.run(&["ticket", "show", "1"]).err["error"]["try"], "lalia ticket view <id>");
+    let contract = w.ok(&["schema", "wait"]);
+    assert_eq!(contract["commands"][0]["changes_data"], true);
+    assert!(contract["commands"][0]["arguments"].as_array().unwrap().iter().any(|arg| arg["name"] == "fields"));
+    assert_eq!(w.run(&["board", "list", "--full"]).code, 2);
+}
+
+#[test]
+fn losing_a_response_after_sending_a_write_reports_an_unknown_outcome() {
+    use std::net::TcpListener;
+
+    let w = World::new("lost-response");
+    for (op, args, keyed) in [
+        ("/api/v1/auth.register", vec!["auth", "register", "demo", "--model", "unknown"], false),
+        ("/api/v1/channel.create", vec!["channel", "create", "demo", "--idempotency-key", "fixture"], true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let socket = listener.accept().unwrap().0;
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut request = String::new();
+                stream.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = size.trim().parse().unwrap();
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                (request, stream)
+            };
+            let (health, mut socket) = accept();
+            assert!(health.starts_with("GET /health "));
+            socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            drop(socket);
+            let (sent, _) = accept();
+            assert!(sent.starts_with(&format!("POST {op} ")));
+        });
+        let mut command = w.command(&args);
+        command.env("LALIA_URL", url);
+        if keyed {
+            command.env("LALIA_SESSION", "invented-session");
+        }
+        let result = finish(command.spawn().unwrap());
+        server.join().unwrap();
+        assert_eq!(result.code, 8);
+        assert_eq!(result.err["error"]["outcome"], "unknown");
+        assert_eq!(result.err["error"]["retryable"], keyed);
+        let advice = result.err["error"]["retry_advice"].as_str().unwrap();
+        assert!(advice.contains(if keyed { "same idempotency key" } else { "lalia profiles" }));
+    }
+}
+
+#[test]
+fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
+    let w = World::new("bounded-wait");
+    w.team(&["atlas-1", "hermes-1"]);
+    let body = format!("@hermes-1 {} end-marker", "long notification ".repeat(320));
+    for _ in 0..20 {
+        w.send("atlas-1", &body);
+    }
+    let wait = w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    let items = wait["groups"][0]["notifications"].as_array().unwrap();
+    assert!(items.len() > 2 && items.len() < 20);
+    assert_eq!(wait["remaining"].as_u64().unwrap() as usize, 20 - items.len());
+    assert!(wait.to_string().len() < 8 * 1024);
+    for (offset, item) in items.iter().enumerate() {
+        assert_eq!(item["id"], offset + 1);
+        assert_eq!(item["truncated"], true);
+        assert_eq!(item["content"].as_str().unwrap().chars().count(), 2000);
+    }
+    let first_command = items[0]["command"].as_str().unwrap();
+    let opened = first_command.split_whitespace().skip(1).collect::<Vec<_>>();
+    assert_eq!(w.ok(&opened)["content"], body);
+    let bulk = w.ok(&["--as", "hermes-1", "inbox", "read", "1", "2"]);
+    assert_eq!(bulk["marked"], 2);
+    assert_eq!(bulk["ids"], json!([1, 2]));
+    assert!(bulk.get("content").is_none());
+    let ids = (3..=items.len()).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+    let next = w.ok(&["--as", "hermes-1", "wait", "--read", &ids, "--timeout", "0"]);
+    assert_eq!(next["groups"][0]["notifications"][0]["id"], items.len() + 1);
+    assert_eq!(next["inbox"]["unread"], 20 - items.len());
+    let replay = w.ok(&["--as", "hermes-1", "wait", "--after", "0", "--timeout", "0"]);
+    assert_eq!(replay["next_after"], items.len());
+}
+
+#[test]
+fn wait_and_listen_keep_normal_notices_whole_and_wait_caps_large_unicode() {
+    let w = World::new("whole-wait");
+    w.team(&["atlas-1", "hermes-1"]);
+    let body = format!("@hermes-1 {}", "Whole text. ".repeat(50));
+    w.send("atlas-1", &body);
+    let wait = || w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    let first = wait();
+    let notice = &first["groups"][0]["notifications"][0];
+    assert_eq!(notice["content"], body);
+    assert_eq!(notice["truncated"], false);
+    assert!(notice.get("command").is_none());
+    let streamed = w.listen("hermes-1", &["--include-unread"]).take(1);
+    assert_eq!(streamed[0]["content"], body);
+    w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
+
+    w.send("atlas-1", &format!("@hermes-1 {}", "🦀".repeat(1990)));
+    let capped = wait();
+    assert!(capped.to_string().len() < 8 * 1024);
+    assert_eq!(capped["remaining"], 0);
+    assert_eq!(capped["groups"][0]["notifications"][0]["truncated"], true);
+    assert!(capped["groups"][0]["notifications"][0]["command"].is_string());
+}
+
+#[test]
+fn byte_budgets_are_opt_in_for_api_pages() {
+    let w = World::new("page-budgets");
+    w.team(&["atlas-1", "hermes-1"]);
+    for _ in 0..3 {
+        w.send("atlas-1", &"a".repeat(8000));
+    }
+    let cli = w.ok(&["--as", "atlas-1", "message", "list", "general", "--full", "--limit", "100"]);
+    assert_eq!(cli["data"].as_array().unwrap().len(), 1);
+    assert_eq!(cli["remaining"], 2);
+    let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    let token = serde_json::from_str::<Value>(&std::fs::read_to_string(w.0.join("profiles/atlas-1.json")).unwrap()).unwrap()["token"]
+        .as_str().unwrap().to_owned();
+    let mut response = ureq::post(format!("{url}/api/v1/message.list"))
+        .header("content-type", "application/json").header("authorization", format!("Bearer {token}"))
+        .send(br#"{"channel":"general","full":true,"limit":100}"#).unwrap();
+    let api: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
+    assert_eq!(api["data"].as_array().unwrap().len(), 3);
+    assert!(api.get("remaining").is_none());
+    let users = w.ok(&["--as", "atlas-1", "user", "list", "--limit", "1", "--fields", "username,state,model"]);
+    assert_eq!(users["remaining"], 1);
+    assert_eq!(users["data"][0]["model"], "unknown");
+    assert!(users["data"][0]["state"].is_string());
+}
+
+#[test]
+fn search_shows_the_match_and_keeps_scope_in_the_cursor() {
+    let w = World::new("scoped-search");
+    w.team(&["atlas-1"]);
+    w.ok(&["--as", "atlas-1", "channel", "create", "side"]);
+    let text = format!("{} quincesprocket end", "plain fixture ".repeat(200));
+    for _ in 0..2 {
+        w.send("atlas-1", &text);
+    }
+    w.ok(&["--as", "atlas-1", "message", "send", "side", "quincesprocket elsewhere"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Fixture", "--tags", "demo", "--assign", "atlas-1"]);
+    let note = w.ok(&["--as", "atlas-1", "ticket", "comment", "1", &text]);
+    let page = w.ok(&["--as", "atlas-1", "message", "search", "quincesprocket", "--channel", "general", "--limit", "1"]);
+    assert_eq!(page["remaining"], 1);
+    assert!(page["data"][0]["preview"].as_str().unwrap().contains("quincesprocket"));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert_eq!(w.run(&["--as", "atlas-1", "search", "quincesprocket", "--channel", "general", "--cursor", cursor]).code, 2);
+    let hit = w.ok(&["--as", "atlas-1", "ticket", "search", "quincesprocket", "--board", "Demo", "--tags", "demo",
+        "--assignee", "atlas-1", "--ticket", "1", "--author", "atlas-1"]);
+    assert_eq!(hit["data"][0]["id"], note["id"]);
+    assert_eq!(hit["data"][0]["command"], "lalia --as atlas-1 comment view 1");
+    assert_eq!(w.ok(&["--as", "atlas-1", "comment", "view", "1"])["body"], text);
+}
+
+#[test]
+fn assignment_with_a_note_delivers_once() {
+    let w = World::new("assign-note");
+    w.team(&["atlas-1", "hermes-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Fixture"]);
+    let handoff = w.ok(&["--as", "atlas-1", "ticket", "assign", "1", "hermes-1", "--note", "@hermes-1 Follow up"]);
+    assert_eq!(handoff["comment_id"], 1);
+    assert_eq!(handoff["assignee"], "hermes-1");
+    let list = w.ok(&["--as", "hermes-1", "inbox", "list"]);
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["content"], "@hermes-1 Follow up");
+    assert!(list["data"][0]["reasons"].as_array().unwrap().contains(&json!("assignment")));
+}
+
 /// Other websites cannot reach the daemon through a browser.
 #[test]
 fn the_web_api_refuses_other_origins() {
@@ -795,11 +993,11 @@ fn a_replay_keeps_what_was_unread_when_it_began() {
         w.ok(&["--as", who, "ticket", "comment", "1", &long]);
     }
     let batch = w.ok(&["--as", "hermes-1", "wait"]);
-    for group in batch["groups"].as_array().unwrap() {
-        let notifications = group["notifications"].as_array().unwrap();
-        assert_eq!(notifications.len(), 58, "wait is not limited to a page");
-        assert_eq!(notifications[0]["content"], long);
-    }
+    let shown: Vec<_> = batch["groups"].as_array().unwrap().iter()
+        .flat_map(|group| group["notifications"].as_array().unwrap()).collect();
+    assert_eq!(shown.len() + batch["remaining"].as_u64().unwrap() as usize, 116);
+    assert!(shown.iter().all(|item| item["truncated"] == true));
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["content"], long);
     let mut listener = w.command(&["--as", "hermes-1", "listen", "--include-unread"]).spawn().unwrap();
     let mut out = BufReader::new(listener.stdout.take().unwrap());
     let mut first = String::new();

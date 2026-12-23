@@ -305,7 +305,7 @@ fn touched(ctx: &mut Ctx, ticket: i64) -> Res<()> {
     Ok(())
 }
 
-fn find_column(ctx: &Ctx, board: i64, reference: &str) -> Res<i64> {
+pub(super) fn find_column(ctx: &Ctx, board: i64, reference: &str) -> Res<i64> {
     let by = if reference.bytes().all(|b| b.is_ascii_digit()) { "id" } else { "name" };
     ctx.tx
         .query_row(&format!("SELECT id FROM columns WHERE board_id = ?1 AND {by} = ?2"), params![board, reference], |r| r.get(0))
@@ -355,6 +355,10 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
 pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = args.opt("board").map(|board| ctx.container("boards", board)).transpose()?;
     let mut filter = Filter::default();
+    filter.range(args, "t.id", "t.created_at");
+    if let Some(author) = args.opt("author") {
+        filter.and("t.author_id = ?", ctx.user_id(author)?);
+    }
     let archived = args.flag("archived");
     filter.raw(archives::state("t.archived_at", archived));
     if let Some(board) = board {
@@ -366,7 +370,7 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         let board = board.ok_or_else(|| invalid("Give a board when filtering by column.").with("argument", "board"))?;
         filter.and("t.column_id = ?", find_column(ctx, board, column)?);
     }
-    if let Some(user) = args.opt("assign") {
+    if let Some(user) = args.opt("assignee") {
         filter.and("t.assignee_id = ?", ctx.user_id(user)?);
     }
     if args.flag("unassigned") {
@@ -524,8 +528,11 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
                 "from_position": ticket.json["position"], "to_position": to["position"] }))?;
         }
     }
-    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body)).transpose()?;
-    let mut result = load(ctx, ticket.id)?.json;
+    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body, None)).transpose()?;
+    Ok(with_note(load(ctx, ticket.id)?.json, note))
+}
+
+fn with_note(mut result: Value, note: Option<Value>) -> Value {
     if let Some(mut comment) = note {
         result["comment_id"] = comment["id"].take();
         for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint"] {
@@ -534,7 +541,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
             }
         }
     }
-    Ok(result)
+    result
 }
 
 fn close_ticket_gap(ctx: &Ctx, ticket: &Ticket) -> Res<()> {
@@ -644,18 +651,24 @@ pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
     let user = ctx.agent_id(args.str("username"))?;
-    if ticket.assignee == Some(user) {
-        let source = ticket.source();
-        return ctx.deliver(ticket.json, source, "", vec![], MentionFailures::default());
-    }
-    if ticket.assignee.is_some_and(|assignee| assignee != ctx.me.id) {
+    let changing = ticket.assignee != Some(user);
+    if changing && ticket.assignee.is_some_and(|assignee| assignee != ctx.me.id) {
         return Err(assigned(&ticket));
     }
-    set_assignee(ctx, ticket.id, Some(user))?;
+    if changing {
+        set_assignee(ctx, ticket.id, Some(user))?;
+    }
     let after = load(ctx, ticket.id)?;
-    record(ctx, ticket.id, "assigned", json!({ "from": ticket.json["assignee"], "to": after.json["assignee"] }))?;
+    if changing {
+        record(ctx, ticket.id, "assigned", json!({ "from": ticket.json["assignee"], "to": after.json["assignee"] }))?;
+    }
+    if let Some(body) = args.opt("note") {
+        let note = post_comment(ctx, &after, body, changing.then_some(user))?;
+        return Ok(with_note(load(ctx, ticket.id)?.json, Some(note)));
+    }
     let (source, text) = (after.source(), after.snapshot());
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(user, "assignment")], MentionFailures::default())
+    let recipients = changing.then_some((user, "assignment")).into_iter().collect();
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, recipients, MentionFailures::default())
 }
 
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -688,10 +701,10 @@ fn comment_json(r: &Row) -> Res<Value> {
 pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    post_comment(ctx, &ticket, args.str("body"))
+    post_comment(ctx, &ticket, args.str("body"), None)
 }
 
-fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str) -> Res<Value> {
+fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, new_assignee: Option<i64>) -> Res<Value> {
     ctx.throttle("comments")?;
     ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
     let id = ctx.tx.last_insert_rowid();
@@ -700,14 +713,23 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str) -> Res<Value> {
     let (mentioned, unresolved) = ctx.mentions("comment", id, body)?;
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
     to.extend(ticket.assignee.map(|u| (u, "comment")));
+    to.extend(new_assignee.map(|u| (u, "assignment")));
     let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
     ctx.deliver(comment, source, body, to, unresolved)
 }
 
+pub fn view_comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(r)))
+        .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))?
+}
+
 pub fn comments(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut filter = Filter::default();
     filter.and("k.ticket_id = ?", load(ctx, args.id())?.id);
+    if let Some(author) = args.opt("author") {
+        filter.and("k.author_id = ?", ctx.user_id(author)?);
+    }
     filter.range(args, "k.id", "k.created_at");
     ctx.page(args, COMMENT, "k.id", filter, false, |_, r| comment_json(r))
 }

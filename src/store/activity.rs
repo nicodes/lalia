@@ -75,9 +75,10 @@ const ACTIVITY: &str = "SELECT key, at, type, body, channel, message_id, ticket_
 
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut filter = Filter::default();
-    if let Some(username) = args.opt("username") {
+    if let Some(username) = args.opt("author").or_else(|| args.opt("username")) {
         filter.and("activity.actor_id = ?", ctx.user_id(username)?);
     }
+    filter.range(args, "key", "at");
     let full = args.flag("full");
     ctx.page_by::<String>(args, ACTIVITY, "key", filter, true, |_, r| {
         let body: Option<String> = r.get(3)?;

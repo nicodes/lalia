@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::error::{Error, Res, internal, invalid};
+use crate::error::{Error, Res, invalid};
 use crate::files::{self, Home};
+use crate::registry::{self, Effect};
 
 pub struct Client {
     pub home: Home,
@@ -27,12 +28,21 @@ fn failed(message: impl Into<String>) -> Error {
 const LAST_TRY: Duration = Duration::from_millis(400);
 
 impl Client {
-    pub fn new(home: Home, timeout: Duration) -> Res<Self> {
-        let fixed_url = std::env::var("LALIA_URL").ok().filter(|u| !u.is_empty()).map(|u| u.trim_end_matches('/').to_string());
-        let loopback = |u: &String| ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| u.strip_prefix(p).is_some_and(|port| port.parse::<u16>().is_ok()));
+    pub(crate) fn configured_url() -> Res<Option<String>> {
+        let fixed_url = std::env::var_os("LALIA_URL").filter(|u| !u.is_empty()).map(|u| {
+            u.into_string().map(|url| url.trim_end_matches('/').to_string()).map_err(|_| invalid("LALIA_URL must be UTF-8."))
+        }).transpose()?;
+        let loopback = |u: &String| ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| {
+            u.strip_prefix(p).is_some_and(|port| port.parse::<u16>().is_ok_and(|n| n > 0))
+        });
         if fixed_url.as_ref().is_some_and(|u| !loopback(u)) {
             return Err(invalid("LALIA_URL must be a loopback address such as http://127.0.0.1:7420."));
         }
+        Ok(fixed_url)
+    }
+
+    pub fn new(home: Home, timeout: Duration) -> Res<Self> {
+        let fixed_url = Self::configured_url()?;
         let config = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).max_redirects(0).build();
         Ok(Self { home, fixed_url, agent: config.into(), timeout, deadline: None })
     }
@@ -119,26 +129,37 @@ impl Client {
         Ok(command.spawn()?)
     }
 
-    fn post(&self, url: &str, token: Option<&str>, body: &Value, timeout: Duration) -> Res<Value> {
+    fn post(&self, url: &str, token: Option<&str>, body: &Value, timeout: Duration, write: Option<&str>) -> Res<Value> {
+        let interrupted = |message: String| {
+            let Some(op) = write else { return failed(message) };
+            let (advice, retryable) = if body["idempotency_key"].is_string() {
+                ("Retry with the same idempotency key and arguments within 24 hours.", true)
+            } else if op == "auth.register" {
+                ("Check `lalia profiles` and `lalia user search` from an existing account for a new identity before retrying.", false)
+            } else {
+                ("Look up the affected item or account before retrying.", false)
+            };
+            failed(format!("The write outcome is unknown. {advice}")).with("outcome", "unknown")
+                .with("retry_advice", advice).with("retryable", retryable)
+        };
         let mut request = self.agent.post(url).header("content-type", "application/json");
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| failed(format!("The daemon did not answer: {e}")))?;
+        let mut response = request.config().timeout_global(Some(timeout)).build().send(body.to_string().as_bytes()).map_err(|e| interrupted(format!("The daemon did not answer: {e}")))?;
         let status = response.status();
-        let limit = if url.ends_with("/inbox.next") && body["all"] == true { u64::MAX } else { 64 << 20 };
-        let bytes = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| failed(format!("The answer was cut short: {e}")))?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(internal)?;
+        let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| interrupted(format!("The answer was cut short: {e}")))?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| interrupted(format!("The answer was not valid JSON: {e}")))?;
         if status.is_success() {
             return Ok(value);
         }
-        Err(Error::from_json(&value).unwrap_or_else(|| internal(format!("The daemon answered {status}."))))
+        Err(Error::from_json(&value).unwrap_or_else(|| interrupted(format!("The daemon answered {status}."))))
     }
 
     /// Call one operation, starting the daemon first if necessary.
     pub fn call(&self, op: &str, token: Option<&str>, args: &Value) -> Res<Value> {
         let info = self.start()?;
-        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, self.timeout)
+        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, self.timeout, changing(op, args))
     }
 
     /// Call a daemon that must already be running. Listeners use this so that they do not
@@ -146,12 +167,20 @@ impl Client {
     pub fn call_running(&self, op: &str, token: Option<&str>, args: &Value, timeout: Duration) -> Res<Value> {
         let info = self.running().ok_or_else(|| failed("The daemon is not running."))?;
         let timeout = self.within(timeout, LAST_TRY);
-        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, timeout)
+        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, timeout, changing(op, args))
     }
 
     /// An action reserved for whoever can read LALIA_HOME.
     pub fn control(&self, info: &Value, action: &str, args: &Value) -> Res<Value> {
         let token = std::fs::read_to_string(self.home.control())?;
-        self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout)
+        self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, self.timeout,
+            matches!(action, "init" | "stop").then_some(action))
     }
+}
+
+fn changing<'a>(op: &'a str, args: &Value) -> Option<&'a str> {
+    (args["dry_run"] != true && registry::find(op).is_some_and(|command| {
+        matches!(command.effect, Effect::Write | Effect::Credential)
+            || matches!(op, "auth.register" | "auth.login" | "auth.logout" | "auth.rotate")
+    })).then_some(op)
 }

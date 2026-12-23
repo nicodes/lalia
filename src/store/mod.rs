@@ -35,6 +35,7 @@ pub(crate) use accounts::normalize_model;
 const SCHEMA_VERSION: i64 = 11;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
+pub(crate) const STREAM_PREVIEW: usize = 2000;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
 /// How long after their last command somebody is still online, so that an agent does not
 /// blink offline while it handles a notification.
@@ -126,6 +127,7 @@ pub struct Store {
 
 /// What a handler works with: one open transaction on behalf of one identity.
 pub(crate) struct Ctx<'a> {
+    command: &'static str,
     tx: &'a Transaction<'a>,
     store: &'a Store,
     me: Actor,
@@ -181,6 +183,7 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.assign" => boards::assign,
         "ticket.comment" => boards::comment,
         "ticket.comments" => boards::comments,
+        "comment.view" => boards::view_comment,
         "ticket.history" => boards::history,
         "ticket.work.view" => boards::work,
         "ticket.work.set" => boards::set_work,
@@ -326,7 +329,7 @@ impl Store {
         if !polling {
             self.note_command(&tx, &me, time)?;
         }
-        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false };
+        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path };
 
         if request.dry_run {
             let mut preview = run(&mut ctx, &request.args)?;
@@ -519,8 +522,12 @@ fn still_valid(tx: &Connection, me: &Actor) -> Res<()> {
 
 /// The text shown in lists: at most `PREVIEW` characters unless `full`.
 pub(crate) fn preview(text: &str, full: bool) -> (String, bool) {
-    match text.char_indices().nth(PREVIEW) {
-        Some((end, _)) if !full => (text[..end].to_string(), true),
+    if full { (text.to_owned(), false) } else { preview_at(text, PREVIEW) }
+}
+
+pub(crate) fn preview_at(text: &str, limit: usize) -> (String, bool) {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => (text[..end].to_string(), true),
         _ => (text.to_string(), false),
     }
 }
@@ -604,7 +611,14 @@ impl Ctx<'_> {
     /// Run a mutation at most once per key, replaying the first result to later retries.
     fn once(&mut self, op: &str, key: &str, args: &Args, run: Handler) -> Res<(Value, bool)> {
         self.tx.execute("DELETE FROM idempotency WHERE created_at < ?1", [stamp(self.time - RETRY_WINDOW)])?;
-        let request = hash(&serde_json::to_string(&args.0).map_err(internal)?);
+        // Keep the old hash for single-ID inbox reads so an upgrade cannot
+        // invalidate a retry or apply it to a notice the agent made unread again.
+        let legacy_id = (op == "inbox.read").then(|| args.0["ids"].as_array()).flatten()
+            .filter(|ids| ids.len() == 1).and_then(|ids| ids[0].as_i64());
+        let request = hash(&match legacy_id {
+            Some(id) => json!({ "id": id }).to_string(),
+            None => serde_json::to_string(&args.0).map_err(internal)?,
+        });
         let earlier: Option<(String, String)> = self
             .tx
             .query_row("SELECT request_hash, result FROM idempotency WHERE user_id = ?1 AND op = ?2 AND key = ?3", params![self.me.id, op, key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -613,7 +627,15 @@ impl Ctx<'_> {
             if hash != request {
                 return Err(Error::new("IDEMPOTENCY_CONFLICT", format!("The key `{key}` was already used for a different `{op}` request. Use a new key.")));
             }
-            return Ok((serde_json::from_str(&result).map_err(internal)?, true));
+            let mut value: Value = serde_json::from_str(&result).map_err(internal)?;
+            if value.get("content").is_some() {
+                match op {
+                    "inbox.read" => value = json!({ "ids": [value["id"]], "marked": 0 }),
+                    "inbox.unread" => value = json!({ "id": value["id"], "read_at": value["read_at"] }),
+                    _ => {}
+                }
+            }
+            return Ok((value, true));
         }
         let result = run(self, args)?;
         self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, result.to_string(), self.now])?;
@@ -632,10 +654,11 @@ impl Ctx<'_> {
         let desc = args.opt("order").map_or(newest_first, |o| o == "desc");
         let limit = args.opt_int("limit").unwrap_or(20);
         let mut scope = args.clone();
-        for name in ["cursor", "limit", "full"] {
+        for name in ["cursor", "limit", "full", "byte_limit"] {
             scope.0.remove(name);
         }
-        let scope = &hash(&format!("{select}{}", json!(scope.0)))[..12];
+        let search = if matches!(self.command, "search" | "message search" | "ticket search" | "inbox search") { self.command } else { "" };
+        let scope = &hash(&format!("{search}{select}{}", json!(scope.0)))[..12];
         if let Some(cursor) = args.opt("cursor") {
             let position = BASE64.decode(cursor).ok().and_then(|b| String::from_utf8(b).ok());
             let last = position.as_deref().and_then(|p| p.strip_prefix(scope)?.strip_prefix(':')?.parse::<K>().ok());
@@ -646,17 +669,39 @@ impl Ctx<'_> {
         let sql = format!("{select} {condition} ORDER BY {key} {} LIMIT {}", if desc { "DESC" } else { "ASC" }, limit + 1);
         let mut statement = self.tx.prepare_cached(&sql)?;
         let mut rows = statement.query(rusqlite::params_from_iter(filter.values.iter()))?;
+        let budget = args.opt_int("byte_limit").map(|n| n as usize);
+        let mut bytes = 0;
         let (mut data, mut last, mut more) = (Vec::new(), None, false);
         while let Some(row) = rows.next()? {
             if data.len() as i64 == limit {
                 more = true;
                 break;
             }
+            let item = map(self, row)?;
+            if let Some(budget) = budget {
+                bytes += item.to_string().len() + 1;
+                if !data.is_empty() && bytes > budget {
+                    more = true;
+                    break;
+                }
+            }
             last = Some(row.get::<_, K>(0)?);
-            data.push(map(self, row)?);
+            data.push(item);
         }
         let next = last.filter(|_| more).map(|last| BASE64.encode(format!("{scope}:{last}")));
-        Ok(json!({ "data": data, "next_cursor": next }))
+        let mut result = json!({ "data": data, "next_cursor": next });
+        if budget.is_some() {
+            drop(rows);
+            let remaining = if more {
+                let total: i64 = self.tx.query_row(&format!("SELECT count(*) FROM ({select} {condition})"),
+                    rusqlite::params_from_iter(filter.values.iter()), |row| row.get(0))?;
+                total.saturating_sub(result["data"].as_array().map_or(0, Vec::len) as i64)
+            } else {
+                0
+            };
+            result["remaining"] = json!(remaining);
+        }
+        Ok(result)
     }
 
     /// Resolve "a unique name or ID" to an ID. Names are never all digits.
