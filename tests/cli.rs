@@ -29,7 +29,7 @@ impl World {
 
     fn raw_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lalia"));
-        for name in ["LALIA_LOGIN", "LALIA_LOGIN_FILE", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID"] {
+        for name in ["LALIA_LOGIN", "LALIA_LOGIN_FILE", "LALIA_AS", "LALIA_SESSION", "LALIA_SESSION_FILE", "LALIA_URL", "LALIA_FORMAT", "LALIA_TIMEOUT", "OPENCODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID"] {
             c.env_remove(name);
         }
         c.env("LALIA_HOME", &self.0).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -571,6 +571,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
     store.db().execute_batch("DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
@@ -967,6 +968,10 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(tail["data"][0]["kind"], "result");
     assert!(!tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let agent_tail = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--link-id", link_id, "--kind", "result"]);
+    for answer in [&code, &agent_tail] {
+        assert_eq!(answer["inbox"]["user"], "atlas-1", "an agent sees which account it uses");
+    }
+    assert!(view().get("inbox").is_none(), "a person has no inbox");
     assert!(!agent_tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
     assert_eq!(older["data"].as_array().unwrap().len(), 2);
@@ -1093,7 +1098,13 @@ fn agents_do_not_see_feedback_in_a_log() {
         offset += line.len() as u64 + 1;
     }
 
-    let read = |who: &str, extra: &[&str]| call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat());
+    // `inbox` names the reader, who can have the name that the feedback is about.
+    let without_inbox = |who: &str, mut answer: Value| {
+        let inbox = answer.as_object_mut().unwrap().remove("inbox");
+        assert_eq!(inbox.map(|inbox| inbox["user"].clone()), (who != "owner").then(|| json!(who)));
+        answer
+    };
+    let read = |who: &str, extra: &[&str]| without_inbox(who, call(&[&["--as", who, "session", "read", "atlas-1", "--link-id", &link][..], extra].concat()));
     let after = format!("{start}:0");
     let draft: Value = serde_json::from_str(&lines[2]).unwrap();
     let at = draft["timestamp"].as_str().unwrap();
@@ -1112,8 +1123,9 @@ fn agents_do_not_see_feedback_in_a_log() {
         for id in &hidden {
             let entry = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", id]);
             assert_eq!((&entry.out["kind"], &entry.out["text"]), (&json!("hidden"), &json!("This entry is hidden.")));
+            assert_eq!(entry.out["inbox"]["user"], *who);
         }
-        let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]);
+        let around = without_inbox(who, call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]));
         assert_eq!(around["state"], "ok", "{around}");
         assert!(around["page"]["data"].as_array().unwrap().iter().any(|entry| entry["id"] == around["page"]["anchor"]));
         assert!(!around.to_string().contains("hermes-1") && !around.to_string().contains("zeppelin"), "{around}");
@@ -1812,4 +1824,75 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
     assert!(!w.0.join("profiles").exists());
+}
+
+#[test]
+fn registration_names_the_creator_and_links_its_own_log() {
+    let w = World::new("creator");
+    let home = w.0.join("home");
+    let project = home.join(".claude/projects/work");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        let result = finish(w.command(args).env("HOME", &home).env("CLAUDECODE", "1").spawn().unwrap());
+        w.remember(&result.out);
+        result
+    };
+    let main = run(&["auth", "register", "main", "--model", "unknown"]);
+    assert!(main.out["user"]["started_by"].is_null());
+    let helper = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "@main-1"]);
+    assert_eq!(helper.out["user"]["started_by"], "main-1");
+    let missing = run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "nobody"]);
+    assert_eq!((missing.code, &missing.err["error"]["argument"]), (5, &json!("started_by")));
+    assert_eq!(run(&["auth", "register", "person", "--human", "--started-by", "main-1"]).code, 2);
+    run(&["auth", "register", "person", "--human"]);
+    assert_eq!(run(&["auth", "register", "helper", "--model", "unknown", "--started-by", "person"]).code, 5, "only an agent creates agents");
+    // The code also goes to standard error, without the login, for an agent that saves the output in a file.
+    assert_eq!(main.err, json!({ "link_code": main.out["link_code"] }));
+
+    // `--save-login` hides only the login. The code must stay, because it links the session.
+    let folder = home.join("logins");
+    let saved = run(&["auth", "register", "saver", "--model", "unknown", "--save-login", folder.to_str().unwrap()]);
+    let login = std::fs::read_to_string(folder.join("saver-1.login")).unwrap();
+    assert!(saved.out["link_code"].is_string() && saved.out["login"].is_null(), "{}", saved.err);
+    assert_eq!(saved.err, json!({ "link_code": saved.out["link_code"] }));
+    assert!(!saved.out.to_string().contains(login.trim_end().split_once(':').unwrap().1));
+
+    // A shell can have the variables of several programs. Only the processes show which one runs it.
+    let nested = |script: &str| {
+        let linked = w.command(&["--as", "helper-1", "session", "link"]);
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script, linked.get_program().to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (name, value) in linked.get_envs() {
+            match value { Some(value) => shell.env(name, value), None => shell.env_remove(name) };
+        }
+        finish(shell.env("HOME", &home).spawn().unwrap()).out
+    };
+    let uncertain = "CLAUDECODE=1 CLAUDE_PID=$$ CODEX_THREAD_ID=demo \"$0\" session link; exit $?";
+    assert!(nested(uncertain)["note"].as_str().unwrap().contains("nothing is linked yet"));
+    if cfg!(target_os = "linux") {
+        // The inner shell stands for a program that inherited the variable.
+        let inner = "export CODEX_THREAD_ID=demo; sh -c 'CLAUDECODE=1 CLAUDE_PID=$$ \"$0\" session link; exit $?' \"$0\"; exit $?";
+        let link = nested(inner);
+        assert!(link["link_code"].is_string() && link["note"].is_null(), "{link}");
+    }
+
+    let line = json!({ "type": "user", "timestamp": lalia::store::stamp(chrono::Utc::now()),
+        "message": { "content": [{ "type": "tool_result", "tool_use_id": "shell", "content": main.out.to_string() }] } });
+    std::fs::write(project.join("own.jsonl"), format!("{line}\n")).unwrap();
+    let view = |name: &str| run(&["--as", "main-1", "session", "view", name]).out;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while view("main-1")["state"] != "ok" {
+        assert!(Instant::now() < deadline, "the registration did not link");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(view("helper-1")["link"].is_null(), "its output is in no log");
+    assert_eq!(main.out["linked"], Value::Null, "the code links it");
+    let link = view("main-1")["link"]["id"].as_str().unwrap().to_owned();
+    let log = run(&["--as", "main-1", "session", "read", "main-1", "--link-id", &link]).out;
+    let entry = log["data"][0]["id"].as_str().unwrap();
+    let log = run(&["--as", "main-1", "session", "entry", "main-1", "--link-id", &link, "--id", entry]).out.to_string();
+    assert!(log.contains("main-1:[redacted]"));
+    for secret in [w.login("main-1").split_once(':').unwrap().1, main.out["link_code"].as_str().unwrap()] {
+        assert!(!log.contains(secret));
+    }
 }
