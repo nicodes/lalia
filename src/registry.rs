@@ -129,7 +129,7 @@ impl Command {
     pub fn list_order(&self) -> Option<&'static str> {
         Some(match self.path {
             "board list" | "channel list" | "ticket list" | "ticket history" | "user list" | "user online" | "user search" => "lowest ID first",
-            "message list" | "ticket comments" | "feedback list" | "inbox list" | "inbox search" | "auth sessions" => "highest ID first",
+            "message list" | "ticket comments" | "feedback list" | "tokens list" | "inbox list" | "inbox search" | "auth sessions" => "highest ID first",
             "search" | "message search" | "ticket search" => "highest search index ID first",
             "user activity" => "newest timestamp first, then source and ID",
             "tag list" | "profiles" => "alphabetical",
@@ -233,6 +233,8 @@ fn people_change() -> Vec<Param> {
         opt("add", Kind::Csv, "Comma-separated usernames to add"), opt("remove", Kind::Csv, "Comma-separated usernames to remove"),
         opt("note", Kind::Text, "Post a comment and include it in the notification to new members")]
 }
+
+const TOKENS: Kind = Kind::Int(-1_000_000_000_000, 1_000_000_000_000);
 
 pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     use Auth::{Admin, None as Anyone, User};
@@ -445,6 +447,20 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("board", Line(80), "Only count tickets on this board"),
             opt("limit", Int(1, 100), "Maximum records per page"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
         ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
+        // Tokens
+        cmd("tokens report", User, Write, vec![
+            Param { required: false, ..pos("tickets", Ids, "Ticket IDs, separated by spaces or commas; several tickets divide the tokens") },
+            opt("board", Line(80), "Board name or ID, for work without a ticket"),
+            opt("shares", Csv, "How several tickets divide the tokens, such as 70,30 (default: equally)"),
+            opt("input", TOKENS, "Give the numbers yourself: input that was new to the model; a negative number is a correction"),
+            opt("output", TOKENS, "Give the numbers yourself: output"),
+            opt("cached", TOKENS, "Give the numbers yourself: input that was read again from the cache"),
+        ], "token_report", "Add the tokens that you spent to a ticket. Lalia counts them in your linked session, without those of your subagents. Each count covers all your work since your last counted report. Numbers that you give yourself are marked as self-reported and do not change what Lalia counts next. Nobody is notified"),
+        cmd("tokens list", User, Read, paged(vec![opt("ticket", Id, "Only reports on this ticket"),
+            opt("board", Line(80), "Only reports on this board and its tickets (name or ID)"), opt("agent", Line(33), "Only reports of this agent")]),
+            "page<token_report>", "List the reports of tokens"),
+        cmd("tokens unreported", User, Read, vec![board(), opt("since", MillisecondTime, "Only tokens from this time on"), opt("until", MillisecondTime, "Only tokens before this time")],
+            "unreported_tokens", "Count the tokens of each agent on a board that no report covers yet. An agent on two boards is in the answer for both"),
         // Inbox and delivery
         cmd("subscription list", User, Read, paged(vec![opt("kind", Choice(&["channel", "ticket"]), "Only subscriptions of this kind")]),
             "page<subscription>", "List your channel and ticket subscriptions, including archived ones"),
@@ -551,15 +567,21 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("review_column_id", "integer?"), ("ticket_count", "integer"), ("unmapped_columns", "[string]"), ("summary", "stats_summary"),
         ("bucket", "hour|day|week|month|year~"), ("timezone", "string~"), ("series", "[stats_bucket]~"), ("columns", "[stats_column]~"),
         ("bottleneck_column_key", "string?~"), ("oldest_open", "[stats_open_ticket]~"), ("longest_without_move", "[stats_open_ticket]~"),
-        ("agents", "[stats_agent]~"), ("models", "[stats_group]~"), ("roles", "[stats_group]~"), ("tags", "[stats_tag]~"),
+        ("agents", "[stats_agent]~"), ("models", "[stats_group]~"), ("roles", "[stats_group]~"), ("tags", "[stats_tag]~"), ("tokens", "stats_tokens~"),
     ]),
+    ("stats_tokens", &[("sum", "token_sum"), ("no_ticket", "token_sum"), ("tickets", "[stats_ticket_tokens]"), ("agents", "[stats_agent_tokens]"),
+        ("models", "[stats_model_tokens]"), ("tags", "[stats_tag_tokens]")]),
+    ("stats_ticket_tokens", &[("id", "integer"), ("title", "string"), ("tokens", "token_sum")]),
+    ("stats_agent_tokens", &[("username", "string"), ("model", "string?"), ("tokens", "token_sum")]),
+    ("stats_model_tokens", &[("name", "string"), ("tokens", "token_sum"), ("finished_tickets", "integer"), ("median_per_finished_ticket", "integer?")]),
+    ("stats_tag_tokens", &[("name", "string"), ("tokens", "token_sum")]),
     ("stats_count", &[("count", "integer"), ("tickets", "integer"), ("key", "string")]),
     ("stats_duration", &[("tickets", "integer"), ("samples", "integer"), ("median_seconds", "number?"),
         ("p90_seconds", "number?"), ("max_seconds", "number?"), ("key", "string")]),
     ("stats_summary", &[("created", "stats_count"), ("finished", "stats_count?"), ("open", "stats_count"), ("rework_tickets", "stats_count"),
         ("creation_to_finished", "stats_duration?"), ("work_start_to_finished", "stats_duration?")]),
     ("stats_bucket", &[("since", "time"), ("until", "time"), ("created", "stats_count"), ("finished", "stats_count?"),
-        ("open", "stats_count"), ("columns", "[stats_occupancy]")]),
+        ("open", "stats_count"), ("columns", "[stats_occupancy]"), ("tokens", "integer")]),
     ("stats_occupancy", &[("column_key", "string"), ("occupancy", "stats_count")]),
     ("stats_column", &[("key", "string"), ("id", "integer?"), ("name", "string"), ("position", "integer?"), ("finished", "boolean?"),
         ("aliases", "[string]"), ("time_in_column", "stats_duration"), ("waiting", "stats_duration")]),
@@ -575,7 +597,16 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
-        ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
+        ("subscribed", "boolean~"), ("subscribers", "[string]~"), ("tokens", "ticket_tokens?~")]),
+    ("token_count", &[("total", "integer"), ("input", "integer"), ("output", "integer"), ("cached", "integer")]),
+    ("token_sum", &[("total", "integer"), ("input", "integer"), ("output", "integer"), ("cached", "integer"), ("self_reported", "integer"), ("divided", "integer")]),
+    ("ticket_tokens", &[("sum", "token_sum"), ("agents", "[agent_tokens]")]),
+    ("agent_tokens", &[("username", "string"), ("tokens", "token_sum")]),
+    ("token_report", &[("id", "integer?"), ("username", "string"), ("self_reported", "boolean"), ("divided", "boolean"), ("tokens", "token_count"),
+        ("shares", "[token_share]"), ("created_at", "time"), ("note", "string~")]),
+    ("token_share", &[("ticket_id", "integer?"), ("board", "string"), ("tokens", "token_count")]),
+    ("unreported_tokens", &[("data", "[agent_unreported]")]),
+    ("agent_unreported", &[("username", "string"), ("model", "string?"), ("state", "ok|unavailable"), ("tokens", "token_count?")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("files", "[file]"), ("reactions", "[reaction]"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
@@ -700,6 +731,9 @@ impl Args {
     }
     pub fn opt_bool(&self, name: &str) -> Option<bool> {
         self.0.get(name).and_then(Value::as_bool)
+    }
+    pub fn ids(&self, name: &str) -> Vec<i64> {
+        self.0.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect()
     }
     pub fn list(&self, name: &str) -> Option<Vec<&str>> {
         self.0.get(name)?.as_array().map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -877,6 +911,7 @@ pub fn group_about(path: &str) -> &'static str {
         "ticket work" => "Link a ticket to its local branch",
         "comment" => "Read a ticket comment",
         "tag" => "Find tags in use",
+        "tokens" => "Report and compare the tokens that work needed",
         "inbox" => "Read and manage notifications",
         "feedback" => "Send feedback about an agent to the human administrators",
         "admin" => "Manage a Lalia space",
@@ -918,6 +953,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
+            "tokens": "`total` is new input plus output. `cached` is input that the model read again from the cache; it is not in `total`. `self_reported` and `divided` say how much of `total` an agent gave by hand, and how much comes from reports on several tickets. A correction can make `self_reported` negative.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read. `listen`, `file save` and `auth rotate` do not add it.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

@@ -19,8 +19,9 @@ mod search;
 mod tags;
 mod ticket_people;
 mod ticket_prs;
+pub(crate) mod tokens;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -41,7 +42,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 25;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -155,6 +156,8 @@ pub(crate) struct Ctx<'a> {
     /// Set by redaction, which must also clear the write-ahead log.
     scrub: bool,
     uploads: Vec<crate::attachments::Upload>,
+    /// What the daemon counted before the transaction, for a report of tokens.
+    counted: Option<Res<tokens::Count>>,
 }
 
 type Handler = fn(&mut Ctx, &Args) -> Res<Value>;
@@ -238,6 +241,9 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.notices" => notices::history,
         "feedback.send" => feedback::send,
         "feedback.list" => feedback::list,
+        "tokens.report" => tokens::report,
+        "tokens.list" => tokens::list,
+        "tokens.unreported" => tokens::agents,
         _ => return None,
     })
 }
@@ -329,6 +335,9 @@ impl Store {
         if version < 23 {
             tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
         }
+        if version < 25 {
+            tx.execute_batch(include_str!("migrations/0025_tokens.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -383,6 +392,10 @@ impl Store {
     }
 
     pub(crate) fn call_uploaded(&self, op: &str, token: Option<&str>, input: Value, uploads: Vec<crate::attachments::Upload>) -> Res<Value> {
+        self.call_with(op, token, input, uploads, None)
+    }
+
+    pub(crate) fn call_with(&self, op: &str, token: Option<&str>, input: Value, uploads: Vec<crate::attachments::Upload>, counted: Option<Res<tokens::Count>>) -> Res<Value> {
         if matches!(op, "message.update" | "message.delete" | "ticket.update") {
             return Err(Error::new("NOT_FOUND", "Written text is permanent. Post a reply or comment to correct it."));
         }
@@ -424,7 +437,7 @@ impl Store {
         if !polling {
             self.note_command(&tx, &me, time)?;
         }
-        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path, uploads };
+        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path, uploads, counted };
 
         if request.dry_run {
             let mut preview = ctx.execute(&request.args, run)?;

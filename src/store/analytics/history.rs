@@ -1,12 +1,23 @@
 use super::*;
 
 pub(super) struct Ticket {
-    id: i64,
+    pub id: i64,
     created: Time,
     column: i64,
     archived: bool,
     tags: Vec<String>,
     events: Vec<Event>,
+}
+
+impl Ticket {
+    /// Its tags at a time. Without a change in the history they never changed.
+    pub fn tags(&self, until: Time) -> Vec<String> {
+        let mut changes = self.events.iter().filter(|event| event.kind == "tagged").peekable();
+        if changes.peek().is_none() {
+            return self.tags.clone();
+        }
+        changes.take_while(|event| event.at < until).last().map_or_else(Vec::new, |event| names(&event.data["to"]).map(str::to_owned).collect())
+    }
 }
 
 struct Event {
@@ -387,7 +398,7 @@ pub(super) fn replay(ticket: Ticket, options: &Options, columns: &Columns, peopl
         current_column
     };
     let active = !ticket.archived || ticket.events.iter().any(|event| event.kind == "archived");
-    let tags = if ticket.events.iter().any(|event| event.kind == "tagged") { Vec::new() } else { ticket.tags };
+    let tags = ticket.tags(options.period.until);
     let mut replay = Replay {
         options, people, columns,
         facts: Facts {
@@ -443,7 +454,6 @@ impl Replay<'_> {
                 self.visit.active_since = Some(at);
                 self.visit.was_active = true;
             }
-            "tagged" => self.facts.tags = names(&data["to"]).map(str::to_owned).collect(),
             "claimed" | "assigned" | "released" | "force_released" | "assignees_changed" => self.change_assignments(&kind, &data, at),
             "reviewers_changed" => {
                 for name in names(&data["removed"]) {

@@ -140,6 +140,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         };
         arg = match p.kind {
             Kind::Flag => arg.action(ArgAction::SetTrue),
+            Kind::Int(min, _) if min < 0 => arg.allow_negative_numbers(true).value_name("number"),
             Kind::Ids if p.positional => arg.num_args(1..).value_name("id"),
             _ => arg.value_name(flag(p.name)),
         };

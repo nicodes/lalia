@@ -11,12 +11,13 @@ mod shell;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use claude::proc_start;
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid};
 use crate::store::presence::Observation;
@@ -91,8 +92,49 @@ pub(crate) trait Program: Send + Sync {
     fn has_logs(&self) -> bool {
         true
     }
+    /// Add the answers since the last look at a session. False means that Lalia cannot count
+    /// this session, because the program does not store it or only mirrors another program.
+    fn count(&self, _session: &Session, _counted: &mut Counted) -> bool {
+        false
+    }
     /// The log of a session, or none if it is gone or the program does not answer.
     fn open(&self, session: &Session) -> Option<Box<dyn Log>>;
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    /// Input that is new to the model, also if the program saves it in the cache.
+    pub input: i64,
+    pub output: i64,
+    /// Input that the model read again from the cache.
+    pub cached: i64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> i64 {
+        self.input + self.output
+    }
+
+    pub fn json(&self) -> Value {
+        json!({ "total": self.total(), "input": self.input, "output": self.output, "cached": self.cached })
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cached += other.cached;
+    }
+}
+
+/// The answers of the model in one session, without those of its subagents.
+#[derive(Default)]
+pub(crate) struct Counted {
+    /// Where the next look starts. Only the adapter knows what it means.
+    pub position: u64,
+    /// When each answer began, and its tokens. A copy of an answer has the same ID.
+    pub answers: HashMap<String, (DateTime<Utc>, Tokens)>,
 }
 
 pub(crate) trait Watch: Send {

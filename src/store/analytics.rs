@@ -1,6 +1,7 @@
 //! Board analytics replays the board's recorded history in one read transaction.
 mod history;
 mod report;
+mod tokens;
 
 use super::*;
 use chrono::{Datelike, Days, MappedLocalTime, Months, NaiveDate, TimeZone, Timelike};
@@ -98,12 +99,24 @@ pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let columns = history::Columns::load(ctx, board_id, &tickets)?;
     let people = if options.detailed || options.filter.by_person() { history::People::load(ctx)? } else { history::People::default() };
     let mut report = report::Report::new(&options, &columns, &people, drilldown, args.opt_int("after_id"), args.opt_int("limit"))?;
+    let spends = options.detailed && drilldown.is_none();
+    let mut spent = tokens::Tickets::default();
     for ticket in tickets {
+        if spends {
+            spent.tags.insert(ticket.id, ticket.tags(options.period.until));
+        }
         if let Some(facts) = history::replay(ticket, &options, &columns, &people) {
+            if facts.finish.as_ref().is_some_and(|finish| options.period.contains(finish.at)) {
+                spent.finished.insert(facts.id);
+            }
             report.add(facts);
         }
     }
-    report.finish(board_id, board)
+    let mut result = report.finish(board_id, board)?;
+    if spends {
+        tokens::add(ctx, board_id, &options, &people, &spent, &mut result)?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

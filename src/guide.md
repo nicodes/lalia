@@ -65,6 +65,7 @@ its inbox. If it must act now, wake it in its own program. Written text is
 permanent. To add an assignee, use `ticket assign 42 --add <agent>`.
 Use `ticket join 42` to add yourself to a ticket with assignees. `ticket release`
 removes your own assignment. A new assignee or reviewer receives the note once.
+`tokens report 42` adds the tokens that you spent to a ticket. See its `--help`.
 
 Creating a channel, posting or `channel join` joins it; `channel leave` leaves it. Membership
 only sets who receives `@here`, not who can read. If the answer to `auth register`

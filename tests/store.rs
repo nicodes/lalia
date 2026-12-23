@@ -94,7 +94,7 @@ const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_
 const RESTORE_PROGRAM_LINKS: &str = include_str!("sql/before_22.sql");
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
 const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
-const DOWNGRADE_PRS: &str = "DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
+const DOWNGRADE_PRS: &str = "DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
@@ -942,7 +942,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Branch and pull request" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pull request only" }));
-    w.sql("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
+    w.sql("DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
     w.sql(RESTORE_PROGRAM_LINKS);
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
@@ -1085,7 +1085,7 @@ fn upgrading_from_format_19_adds_reactions_to_items_and_retries() {
     let post = json!({ "channel": "lobby", "body": "Before", "idempotency_key": "post" });
     atlas.ok("message.send", post.clone());
     w.sql(RESTORE_PROGRAM_LINKS);
-    w.sql("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
+    w.sql("DROP TABLE token_shares; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);
@@ -1368,7 +1368,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 25);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2337,4 +2337,74 @@ fn format_22_keeps_the_links_of_both_programs() {
     let creator: String = db.query_row("SELECT p.name FROM agent_parents a JOIN users p ON p.id = a.parent_id JOIN users u ON u.id = a.user_id WHERE u.name = 'child'",
         [], |r| r.get(0)).unwrap();
     assert_eq!(creator, "other");
+}
+
+/// The tokens of a ticket are the sum of what each agent reported, and nobody is notified.
+#[test]
+fn agents_report_and_correct_tokens_by_hand() {
+    let w = World::new("tokens");
+    let owner = w.admin("owner");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({ "name": "Launch", "columns": ["Work", "Done"] }));
+    for title in ["First", "Second", "Third"] {
+        atlas.ok("ticket.create", json!({ "board": "Launch", "title": title, "assignee": "hermes" }));
+    }
+    let inbox = hermes.inbox().len();
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["tokens"], Value::Null);
+
+    let one = atlas.ok("tokens.report", json!({ "tickets": [1], "input": 100, "output": 20, "cached": 5000 }));
+    assert_eq!((&one["self_reported"], &one["divided"]), (&json!(true), &json!(false)));
+    assert_eq!(one["tokens"], json!({ "total": 120, "input": 100, "output": 20, "cached": 5000 }));
+    let shared = hermes.ok("tokens.report", json!({ "tickets": [1, 2], "shares": "70,30", "input": 10, "output": 1 }));
+    assert_eq!(shared["divided"], true);
+    let parts: Vec<_> = shared["shares"].as_array().unwrap().iter().map(|share| (&share["ticket_id"], &share["tokens"]["input"], &share["tokens"]["output"])).collect();
+    assert_eq!(parts, [(&json!(1), &json!(7), &json!(1)), (&json!(2), &json!(3), &json!(0))]);
+    let tokens = atlas.ok("ticket.view", json!({ "id": 1 }))["tokens"].clone();
+    assert_eq!(tokens["sum"], json!({ "total": 128, "input": 107, "output": 21, "cached": 5000, "self_reported": 128, "divided": 8 }));
+    assert_eq!((&tokens["agents"][0]["username"], &tokens["agents"][1]["tokens"]["total"]), (&json!("atlas"), &json!(8)));
+
+    // A correction is a new report. It can only take away what this agent reported there.
+    for wrong in [json!({ "tickets": [1], "input": -101 }), json!({ "tickets": [1], "output": -21, "input": 500 }), json!({ "tickets": [2], "input": -1 }),
+        json!({ "board": "Launch", "cached": -1 }), json!({ "input": 1 }), json!({ "tickets": [1], "board": "Launch", "input": 1 }), json!({ "tickets": [1, 1], "input": 1 }),
+        json!({ "tickets": [1], "input": 0 }), json!({ "tickets": [1, 2], "shares": "1", "input": 1 }), json!({ "tickets": [1, 2], "shares": "1,0", "input": 1 }),
+        json!({ "tickets": [1, 2], "shares": "1,x", "input": 1 }), json!({ "board": "Launch", "shares": "1", "input": 1 })] {
+        assert_eq!(atlas.err("tokens.report", wrong.clone()).code, "INVALID_INPUT", "{wrong}");
+    }
+    atlas.ok("tokens.report", json!({ "tickets": [1], "input": -40 }));
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["tokens"]["sum"]["input"], 67);
+    let retry = json!({ "board": "Launch", "output": 9, "idempotency_key": "k" });
+    assert_eq!(hermes.ok("tokens.report", retry.clone())["id"], hermes.ok("tokens.report", retry)["id"]);
+    assert_eq!(atlas.ok("tokens.report", json!({ "tickets": [3], "input": 7, "dry_run": true }))["dry_run"], true);
+    assert_eq!(owner.err("tokens.report", json!({ "tickets": [1], "input": 1 })).code, "FORBIDDEN");
+    assert_eq!(atlas.err("tokens.report", json!({ "tickets": [9], "input": 1 })).code, "NOT_FOUND");
+    assert_eq!(hermes.inbox().len(), inbox);
+
+    let ids = |args: Value| owner.ok("tokens.list", args)["data"].as_array().unwrap().iter().map(|report| report["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ids(json!({})), [4, 3, 2, 1]);
+    assert_eq!((ids(json!({ "ticket": 2 })), ids(json!({ "agent": "atlas" })), ids(json!({ "board": "Launch", "limit": 1 }))), (vec![2], vec![3, 1], vec![4]));
+
+    atlas.ok("ticket.tag", json!({ "id": 1, "add": "api,ui" }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Done" }));
+    w.sql("UPDATE columns SET finished = 1 WHERE name = 'Done'; UPDATE users SET model = 'model-a' WHERE name = 'atlas';");
+    let stats = |args: Value| {
+        let mut args = args;
+        args["board"] = "Launch".into();
+        args["full"] = true.into();
+        owner.ok("board.stats", args)["tokens"].clone()
+    };
+    let all = stats(json!({}));
+    assert_eq!((&all["sum"]["total"], &all["no_ticket"]["total"]), (&json!(100), &json!(9)));
+    assert_eq!((&all["tickets"][0]["id"], &all["tickets"][0]["title"], &all["tickets"][0]["tokens"]["total"]), (&json!(1), &json!("First"), &json!(88)));
+    assert_eq!((&all["agents"][0]["username"], &all["agents"][0]["model"], &all["agents"][1]["model"]), (&json!("atlas"), &json!("model-a"), &Value::Null));
+    assert_eq!(all["models"], json!([{ "name": "model-a", "tokens": all["agents"][0]["tokens"], "finished_tickets": 1, "median_per_finished_ticket": 80 }]));
+    assert_eq!(all["tags"].as_array().unwrap().iter().map(|tag| &tag["tokens"]["total"]).collect::<Vec<_>>(), [&json!(88), &json!(88)]);
+    let hers = stats(json!({ "agents": "hermes" }));
+    assert_eq!((&hers["sum"]["total"], &hers["sum"]["divided"], &hers["no_ticket"]["total"]), (&json!(20), &json!(11), &json!(9)));
+    let tagged = stats(json!({ "tags": "ui" }));
+    assert_eq!((&tagged["sum"]["total"], &tagged["no_ticket"]["total"]), (&json!(88), &json!(0)));
+    assert_eq!(stats(json!({ "since": "2020-01-01", "until": "2020-02-01" }))["sum"]["total"], 0);
+    assert!(owner.ok("board.stats", json!({ "board": "Launch" })).get("tokens").is_none());
+
+    atlas.ok("ticket.archive", json!({ "id": 3 }));
+    assert_eq!(atlas.err("tokens.report", json!({ "tickets": [3], "input": 1 })).code, "CONFLICT");
 }

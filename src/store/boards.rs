@@ -466,6 +466,7 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     fields.shift_insert(after_description, "comments".to_owned(), json!(comments));
     fields.shift_insert(after_description + 1, "comment_count".to_owned(), fields["comment_count"].clone());
     subscriptions::view(ctx, &mut ticket, "ticket", args.id())?;
+    ticket["tokens"] = tokens::on_ticket(ctx, args.id())?;
     Ok(ticket)
 }
 
