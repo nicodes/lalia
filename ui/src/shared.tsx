@@ -136,7 +136,7 @@ export const ArchivedNote = (props: { what: string; at: string; children?: JSX.E
 );
 
 /** A small menu of actions that closes when focus or the pointer leaves it. */
-export function Menu(props: { label: string; children: JSX.Element }) {
+export function Menu(props: { label: string; face?: JSX.Element; children: JSX.Element }) {
   let details!: HTMLDetailsElement;
   const close = (e: Event) => details.open && !details.contains(e.target as Node) && (details.open = false);
   document.addEventListener("pointerdown", close);
@@ -147,7 +147,7 @@ export function Menu(props: { label: string; children: JSX.Element }) {
   });
   return (
     <details class="menu" ref={details} onKeyDown={(e) => e.key === "Escape" && (details.open = false)}>
-      <summary aria-label={props.label} title={props.label}>⋯</summary>
+      <summary aria-label={props.label} title={props.label}>{props.face ?? "⋯"}</summary>
       {/* First, so that a dialog opened from here gives the focus back to the menu. */}
       <div class="menu-items" on:click={{ capture: true, handleEvent: () => { details.querySelector("summary")!.focus(); details.open = false; } }}>{props.children}</div>
     </details>

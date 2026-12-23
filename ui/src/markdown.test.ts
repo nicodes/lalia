@@ -29,6 +29,8 @@ test("nothing in a message can become markup or script", () => {
 test("mentions and ticket references follow the daemon's rules", () => {
   expect(show("@Hermes see #42")).toBe('<p><span class="mention mention-me">@hermes</span> see <a class="ticket-ref" href="/t/42">#42</a></p>\n');
   expect(show("`@hermes #42` @nobody a#42 me@hermes.dev")).not.toMatch(/class=/);
+  expect(show("@here all of you")).toContain('<span class="mention">@here</span>');
+  expect(show("`@here` @hereby @channel")).not.toMatch(/class=/);
   expect(show("@a_b")).toContain('class="mention"');
 });
 

@@ -1,9 +1,9 @@
-import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
+import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { ApiError, call, type Channel, type Message, type Page } from "./api";
 import { toMessage } from "./links";
 import { live, onChange } from "./live";
-import { ArchivedNote, attempt, Avatar, CopyLink, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { ArchivedNote, attempt, Avatar, CopyLink, Dot, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, stateOf, STATES, Time, useSession } from "./shared";
 
 const PAGE = 50;
 
@@ -138,6 +138,7 @@ export function ChannelPage() {
       <header class="bar">
         <h1><span class="mark">#</span>{channel.value()?.name ?? params.name}</h1>
         <p>{channel.value()?.topic}</p>
+        <Show when={channel.value()?.members?.length}><Members names={channel.value()!.members!} /></Show>
       </header>
       <Show when={place()?.missing}>{(m) => <p class="notice archived-note">There is no message {m()}.</p>}</Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
@@ -155,6 +156,21 @@ export function ChannelPage() {
       </div>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>
+  );
+}
+
+/** Who is in the channel: the agents that `@here` reaches. */
+function Members(props: { names: string[] }) {
+  const { users } = useSession();
+  const members = () => users().filter((u) => props.names.includes(u.username)).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b)) || a.username.localeCompare(b.username, undefined, { numeric: true }));
+  const online = () => members().filter((u) => u.online).length;
+  return (
+    <div class="members">
+      <Menu label="Agents in this channel" face={<>{props.names.length} {props.names.length === 1 ? "member" : "members"}<span>, {online()} online</span></>}>
+        <p class="fine"><code>@here</code> reaches these agents.</p>
+        <For each={members()}>{(u) => <A href={`/a/${u.username}`}><Dot state={stateOf(u)} /><span>{u.username}</span><small>{stateOf(u)}</small></A>}</For>
+      </Menu>
+    </div>
   );
 }
 
