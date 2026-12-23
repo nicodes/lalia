@@ -668,6 +668,10 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "hermes" }));
     for id in 1..=2 {
         hermes.ok("inbox.read", json!({ "id": id, "idempotency_key": format!("r{id}") }));
+        // Version 1 cached the entire notification, including its source.
+        let notice = hermes.ok("inbox.view", json!({ "id": id }));
+        w.store.db().execute("UPDATE idempotency SET result = ?1 WHERE key = ?2",
+            rusqlite::params![notice.to_string(), format!("r{id}")]).unwrap();
     }
     admin.ok("admin.release", json!({ "id": 1, "reason": SECRET }));
     let columns = "(SELECT group_concat(quote(result)) FROM idempotency), (SELECT group_concat(id || quote(data)) FROM ticket_events WHERE type = 'force_released')";

@@ -1,15 +1,23 @@
 use super::*;
 
 /// `source_state` is worked out from the live item; the content is always the stored copy.
-const NOTIFICATION: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content, n.created_at, n.read_at,
+const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content, n.created_at, n.read_at,
     CASE n.source_kind
       WHEN 'message' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' WHEN deleted_at IS NOT NULL THEN 'deleted'
           WHEN edited_at > n.created_at THEN 'edited' END FROM messages WHERE id = n.source_id)
       WHEN 'ticket' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM tickets WHERE id = n.source_id)
       ELSE (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
     END,
-    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id)
-    FROM notifications n JOIN users f ON f.id = n.from_id";
+    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id)";
+
+fn select(search: bool) -> String {
+    let (snippet, join) = if search {
+        (", snippet(notifications_fts, 0, char(30), char(31), ' … ', 20)", " JOIN notifications_fts ON notifications_fts.rowid = n.id")
+    } else {
+        ("", "")
+    };
+    format!("{NOTIFICATION_FIELDS}{snippet} FROM notifications n JOIN users f ON f.id = n.from_id{join}")
+}
 
 fn json_of(r: &Row, full: bool) -> Res<Value> {
     let (content, truncated) = preview(&r.get::<_, String>(4)?, full);
@@ -23,7 +31,7 @@ fn json_of(r: &Row, full: bool) -> Res<Value> {
 
 fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
-        .query_row(&format!("{NOTIFICATION} WHERE n.id = ?1 AND n.user_id = ?2"), [id, ctx.me.id], |r| Ok(json_of(r, true)))
+        .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| Ok(json_of(r, true)))
         .optional()?
         .ok_or_else(|| not_found(format!("Notification {id}")))?
 }
@@ -40,7 +48,7 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
     if args.flag("read") {
         filter.raw("n.read_at IS NOT NULL");
     }
-    if let Some(from) = args.opt("from") {
+    if let Some(from) = args.opt("author") {
         filter.and("n.from_id = ?", ctx.user_id(from)?);
     }
     if let Some(types) = args.list("type") {
@@ -49,7 +57,7 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
         filter.raw(format!("({})", any.join(" OR ")));
     }
     if let Some(query) = args.opt("query") {
-        filter.and("n.id IN (SELECT rowid FROM notifications_fts WHERE notifications_fts MATCH ?)", words(query)?);
+        filter.and("notifications_fts MATCH ?", words(query)?);
     }
     filter.range(args, "n.id", "n.created_at");
     Ok(filter)
@@ -57,7 +65,16 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
 
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let full = args.flag("full");
-    ctx.page(args, NOTIFICATION, "n.id", filter(ctx, args)?, true, |_, r| json_of(r, full))
+    let search = args.opt("query").is_some();
+    ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |_, row| {
+        let mut record = json_of(row, full || search)?;
+        if search && !full {
+            let (text, truncated) = search::excerpt(&row.get::<_, String>(9)?, record["content"].as_str().unwrap_or_default());
+            record["content"] = text.into();
+            record["truncated"] = truncated.into();
+        }
+        Ok(record)
+    })
 }
 
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -80,17 +97,17 @@ fn changed(ctx: &mut Ctx) {
 }
 
 pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    if ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3 AND read_at IS NULL", params![ctx.now, args.id(), ctx.me.id])? > 0 {
-        changed(ctx);
-    }
-    load(ctx, args.id())
+    let mut answer = acknowledge(ctx, args)?;
+    answer["ids"] = args.0["ids"].clone();
+    Ok(answer)
 }
 
 pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2 AND read_at IS NOT NULL", [args.id(), ctx.me.id])? > 0 {
         changed(ctx);
     }
-    load(ctx, args.id())
+    let notice = load(ctx, args.id())?;
+    Ok(json!({ "id": notice["id"], "read_at": notice["read_at"] }))
 }
 
 pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -133,27 +150,16 @@ fn high_water(ctx: &Ctx) -> Res<i64> {
 pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let high_water = high_water(ctx)?;
     if args.opt_int("after").is_none() && !args.flag("unread") && args.opt("unread_at").is_none() {
-        return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now }));
+        return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now, "remaining": 0 }));
     }
     let filter = filter(ctx, args)?;
-    let data = if args.flag("all") {
-        // A wait batch is one snapshot. Resolve channel names through the message so
-        // notifications made before a rename still group with newer ones.
-        let sql = format!("{NOTIFICATION} WHERE {} ORDER BY n.id", filter.clauses.join(" AND "));
-        let mut stmt = ctx.tx.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(filter.values.iter()))?;
-        let mut data = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut notification = json_of(row, true)?;
-            if let Some(channel) = row.get::<_, Option<String>>(8)? {
-                notification["current_channel"] = channel.into();
-            }
-            data.push(notification);
+    let mut page = ctx.page(args, &select(false), "n.id", filter, false, |_, row| {
+        let mut item = json_of(row, false)?;
+        // A channel can be renamed between delivery and a grouped wait.
+        if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
+            item["current_channel"] = channel.into();
         }
-        json!(data)
-    } else {
-        let mut page = ctx.page(args, NOTIFICATION, "n.id", filter, false, |_, r| json_of(r, true))?;
-        page["data"].take()
-    };
-    Ok(json!({ "data": data, "high_water": high_water, "now": ctx.now }))
+        Ok(item)
+    })?;
+    Ok(json!({ "data": page["data"].take(), "high_water": high_water, "now": ctx.now, "remaining": page["remaining"] }))
 }

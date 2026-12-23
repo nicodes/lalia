@@ -1,8 +1,9 @@
 use super::*;
 
-const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, f.content, d.created_at,
-    c.name, t.id, (c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR b.archived_at IS NOT NULL)
-    FROM documents d JOIN documents_fts f ON f.rowid = d.id JOIN users u ON u.id = d.author_id
+const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, documents_fts.content, d.created_at,
+    c.name, t.id, (c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR b.archived_at IS NOT NULL),
+    snippet(documents_fts, 0, char(30), char(31), ' … ', 20)
+    FROM documents d JOIN documents_fts ON documents_fts.rowid = d.id JOIN users u ON u.id = d.author_id
     LEFT JOIN messages m ON d.kind = 'message' AND m.id = d.item_id
     LEFT JOIN channels c ON c.id = m.channel_id
     LEFT JOIN comments k ON d.kind = 'comment' AND k.id = d.item_id
@@ -11,22 +12,65 @@ const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, f.content, d.created_
 
 fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     let mut filter = Filter::default();
-    filter.and("d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?)", words(args.str("query"))?);
+    filter.and("documents_fts MATCH ?", words(args.str("query"))?);
     // The kinds are checked against a fixed list, so they are safe to splice in.
     filter.raw(format!("d.kind IN ('{}')", kinds.join("','")));
-    if let Some(from) = args.opt("from") {
-        filter.and("d.author_id = ?", ctx.user_id(from)?);
+    if let Some(author) = args.opt("author") {
+        filter.and("d.author_id = ?", ctx.user_id(author)?);
+    }
+    let ticket_scope = ["board", "ticket", "column", "assignee", "tags"].iter().any(|name| args.0.contains_key(*name));
+    let channel = args.opt("channel").map(|name| ctx.container("channels", name)).transpose()?;
+    if let Some(channel) = channel {
+        if !ticket_scope { filter.raw("d.kind = 'message'"); }
+        filter.and("(d.kind <> 'message' OR c.id = ?)", channel);
+    }
+    if ticket_scope && channel.is_none() { filter.raw("d.kind <> 'message'"); }
+    let board = args.opt("board").map(|name| ctx.container("boards", name)).transpose()?;
+    if let Some(board) = board {
+        filter.and("(d.kind = 'message' OR t.board_id = ?)", board);
+    }
+    if let Some(column) = args.opt("column") {
+        let board = board.ok_or_else(|| invalid("Give a board when filtering by column.").with("argument", "board"))?;
+        filter.and("(d.kind = 'message' OR t.column_id = ?)", boards::find_column(ctx, board, column)?);
+    }
+    if let Some(ticket) = args.opt_int("ticket") {
+        filter.and("(d.kind = 'message' OR t.id = ?)", ticket);
+    }
+    if let Some(assignee) = args.opt("assignee") {
+        filter.and("(d.kind = 'message' OR t.assignee_id = ?)", ctx.user_id(assignee)?);
+    }
+    for tag in args.list("tags").unwrap_or_default() {
+        filter.and("(d.kind = 'message' OR EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?))", tag.to_owned());
     }
     filter.range(args, "d.item_id", "d.created_at");
     let full = args.flag("full");
     ctx.page(args, HIT, "d.id", filter, true, |_, r| {
-        let (text, truncated) = preview(&r.get::<_, String>(4)?, full);
+        let content: String = r.get(4)?;
+        let (text, truncated) = if full { (content, false) } else {
+            excerpt(&r.get::<_, String>(9)?, &content)
+        };
         Ok(json!({
             "kind": r.get::<_, String>(1)?, "id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
             "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
             "archived": r.get::<_, bool>(8)?,
         }))
     })
+}
+
+/// Keep the first match visible even when a few long words use up the byte budget.
+pub(super) fn excerpt(snippet: &str, full: &str) -> (String, bool) {
+    const MAX: usize = 220;
+    let start = if snippet.len() > MAX {
+        snippet.floor_char_boundary(snippet.find('\u{1e}').unwrap_or_default().saturating_sub(65))
+    } else {
+        0
+    };
+    let end = snippet.floor_char_boundary((start + MAX).min(snippet.len()));
+    let mut text = snippet[start..end].replace(['\u{1e}', '\u{1f}'], "");
+    if start > 0 { text.insert_str(0, "… "); }
+    if end < snippet.len() { text.push_str(" …"); }
+    let truncated = text != full;
+    (text, truncated)
 }
 
 pub fn all(ctx: &mut Ctx, args: &Args) -> Res<Value> {

@@ -141,7 +141,7 @@ pub fn reply(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut filter = Filter::default();
     filter.and("m.channel_id = ?", ctx.container("channels", args.str("channel"))?);
-    if let Some(from) = args.opt("from") {
+    if let Some(from) = args.opt("author") {
         filter.and("m.author_id = ?", ctx.user_id(from)?);
     }
     filter.range(args, "m.id", "m.created_at");

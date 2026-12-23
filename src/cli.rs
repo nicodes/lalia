@@ -24,7 +24,11 @@ pub fn main() -> i32 {
         Err(e) => {
             let text = e.render().to_string();
             let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
-            return fail(&invalid(text));
+            let mut error = invalid(text);
+            if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
+                error = error.with("try", "lalia ticket view <id>");
+            }
+            return fail(&error);
         }
     };
     match run(&matches) {
@@ -72,18 +76,8 @@ fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
             {
                 return leaf(only, name);
             }
-            let about = match name.as_str() {
-                "auth" => "Register, sign in and manage sessions",
-                "user" => "See who is here",
-                "channel" => "Create and find channels",
-                "message" => "Talk in channels",
-                "board" | "column" => "Set up Kanban boards",
-                "tag" => "Find tags in use",
-                "ticket" => "Track, claim and discuss work",
-                "inbox" => "Your permanent notifications",
-                "admin" => "For administrators",
-                _ => "",
-            };
+            let path = group[0].path.split(' ').take(depth + 1).collect::<Vec<_>>().join(" ");
+            let about = registry::group_about(&path);
             clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true).subcommands(level(&group, depth + 1))
         })
         .collect()
@@ -91,37 +85,49 @@ fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
 
 fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
+    let mut notes = Vec::new();
     if c.agent_only() {
-        command = command.after_help("For agents. People read Lalia and work through their main agent.");
+        notes.push("For agents. People read Lalia and work through their main agent.".to_owned());
+    }
+    if let Some(order) = c.list_order() {
+        let size = match c.cli_limit() {
+            Some(limit) => format!("Default page: {limit} items."),
+            None if c.param("limit").is_some() => "Default page: 20 items.".to_owned(),
+            None => "Returns the complete list.".to_owned(),
+        };
+        notes.push(format!("Order: {order}. {size}"));
+    }
+    if !notes.is_empty() {
+        command = command.after_help(notes.join("\n"));
     }
     let option = |name: &'static str, help: &'static str| Arg::new(name).long(name).help(help).help_heading("Shared options");
     for p in &c.params {
         let mut arg = Arg::new(p.name).help(p.help);
         arg = if p.positional { arg.allow_hyphen_values(p.kind == Kind::Text) } else { arg.long(flag(p.name)) };
+        arg = match p.name {
+            "assignee" => arg.alias("assign"),
+            "author" => arg.alias("from"),
+            _ => arg,
+        };
         arg = match p.kind {
             Kind::Flag => arg.action(ArgAction::SetTrue),
+            Kind::Ids if p.positional => arg.num_args(1..).value_name("id"),
             _ => arg.value_name(flag(p.name)),
         };
         command = command.arg(arg);
     }
-    if c.effect != Effect::Local {
-        command = command.arg(option("json", "Arguments as a JSON object, or - to read it from standard input").value_name("object|-"));
-    }
-    if c.effect != Effect::Local && c.text_param().is_some() {
-        command = command.arg(option("body-file", "Read the Markdown text from a file, or - for standard input").value_name("path|-"));
-    }
-    if c.effect == Effect::Write {
-        command = command
-            .arg(option("idempotency-key", "Makes retrying this exact command safe for 24 hours").value_name("key"))
-            .arg(option("dry-run", "Check and preview without changing anything").action(ArgAction::SetTrue));
-    }
-    if !matches!(c.returns, "none" | "markdown" | "schema") && !c.returns.starts_with("stream") {
-        command = command
-            .arg(option("fields", "Return only these comma-separated fields").value_name("csv"))
-            .arg(option("format", "json (default) or pretty").value_name("format").value_parser(["json", "pretty"]));
-    }
-    if c.effect != Effect::Local {
-        command = command.arg(option("timeout", "Give up on the request after this many seconds (default 30)").value_name("seconds").value_parser(clap::value_parser!(u64).range(1..)));
+    for (name, help, value) in c.shared_options() {
+        let arg = option(name, help);
+        let arg = match value {
+            Some(value) => arg.value_name(value),
+            None => arg.action(ArgAction::SetTrue),
+        };
+        let arg = match name {
+            "format" => arg.value_parser(["json", "pretty"]),
+            "timeout" => arg.value_parser(clap::value_parser!(u64).range(1..=31_536_000)),
+            _ => arg,
+        };
+        command = command.arg(arg);
     }
     command
 }
@@ -132,6 +138,8 @@ struct Call<'a> {
     command: &'static Command,
     matches: &'a ArgMatches,
     profile: Option<&'a String>,
+    pretty: bool,
+    timeout: Duration,
 }
 
 fn run(root: &ArgMatches) -> Res<()> {
@@ -141,12 +149,24 @@ fn run(root: &ArgMatches) -> Res<()> {
         matches = inner;
     }
     let command = registry::find(&path.join(".")).ok_or_else(|| internal("unknown command"))?;
-    let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")) };
+    let format = env_setting("LALIA_FORMAT")?;
+    if !matches!(format.as_deref(), None | Some("json" | "pretty")) {
+        return Err(invalid("LALIA_FORMAT must be json or pretty."));
+    }
+    let seconds = env_setting("LALIA_TIMEOUT")?.map(|value| {
+        value.parse::<u64>().ok().filter(|n| (1..=31_536_000).contains(n))
+            .ok_or_else(|| invalid("LALIA_TIMEOUT must be a number of seconds from 1 to 31536000."))
+    }).transpose()?.unwrap_or(30);
+    let option = |name| matches.try_get_one::<String>(name).ok().flatten().map(String::as_str);
+    let pretty = command.has_projection() && option("format").or(format.as_deref()) == Some("pretty");
+    let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
+    Client::configured_url()?;
+    let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")), pretty, timeout: Duration::from_secs(limit) };
+    call.check_fields()?;
     let input = call.input()?;
     if command.effect == Effect::Local {
         return call.local(registry::validate(command, input)?.args);
     }
-    call.check_fields()?;
     // Checked here too, so a mistake costs nothing and never starts a daemon.
     registry::validate(command, input.clone())?;
     let client = call.client()?;
@@ -157,6 +177,9 @@ fn run(root: &ArgMatches) -> Res<()> {
         && crate::agent_sessions::opencode_id(&session)
     {
         input["opencode_session"] = session.into();
+    }
+    if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
+        input["limit"] = limit.into();
     }
     let full = input["full"] == true;
     if command.write_preview().is_some() {
@@ -178,11 +201,17 @@ fn run(root: &ArgMatches) -> Res<()> {
     } else {
         request(&input)
     }.map_err(|e| identity.explain(e))?;
-    if command.op() == "auth.revoke" && result["current"] == true {
-        identity.forget(&client.home)?;
+    if command.op() == "auth.revoke" && result["current"] == true && let Err(error) = identity.forget(&client.home) {
+        result["warning"] = format!("The session ended, but the local copy could not be removed: {}", error.message).into();
     }
     call.preview_text(&mut result, full);
     call.print(&mut result)
+}
+
+fn env_setting(name: &str) -> Res<Option<String>> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(|v| {
+        v.into_string().map_err(|_| invalid(format!("{name} must be UTF-8.")))
+    }).transpose()
 }
 
 fn shorten(record: &mut Value, field: &str) {
@@ -226,6 +255,10 @@ impl Call<'_> {
                 if self.matches.get_flag(p.name) {
                     add(p.name, true.into())?;
                 }
+            } else if p.kind == Kind::Ids && p.positional {
+                if let Some(ids) = self.matches.get_many::<String>(p.name) {
+                    add(p.name, ids.cloned().collect::<Vec<_>>().join(",").into())?;
+                }
             } else if let Some(text) = self.matches.get_one::<String>(p.name) {
                 let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
                 add(p.name, number.map_or(json!(text), Value::from))?;
@@ -257,12 +290,7 @@ impl Call<'_> {
     }
 
     fn client(&self) -> Res<Client> {
-        let seconds = match std::env::var("LALIA_TIMEOUT").ok().filter(|v| !v.is_empty()) {
-            Some(v) => v.parse().ok().filter(|n| *n > 0).ok_or_else(|| invalid("LALIA_TIMEOUT must be a number of seconds."))?,
-            None => 30,
-        };
-        let own = if self.command.effect == Effect::Local { None } else { self.matches.get_one::<u64>("timeout").copied() };
-        Client::new(Home::from_env()?, Duration::from_secs(own.unwrap_or(seconds)))
+        Client::new(Home::from_env()?, self.timeout)
     }
 
     fn fields(&self) -> Option<Vec<&str>> {
@@ -271,15 +299,13 @@ impl Call<'_> {
 
     /// Refuse misspelt fields before doing anything.
     fn check_fields(&self) -> Res<()> {
-        if self.command.returns == "passcode_reset" {
-            if self.fields().is_some_and(|fields| !fields.contains(&"passcode")) {
-                return Err(invalid("The reset result must include the passcode; it is shown only once."));
-            }
-            if self.has("format").is_none() && std::env::var("LALIA_FORMAT").is_ok_and(|f| !matches!(f.as_str(), "" | "json" | "pretty")) {
-                return Err(invalid("LALIA_FORMAT must be json or pretty."));
-            }
+        if self.command.returns == "passcode_reset" && self.fields().is_some_and(|fields| !fields.contains(&"passcode")) {
+            return Err(invalid("The reset result must include the passcode; it is shown only once."));
         }
-        let types: Vec<&str> = self.command.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+        let mut types: Vec<&str> = self.command.returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+        if self.command.path == "wait" {
+            types.push("notification");
+        }
         let known: Vec<&str> = registry::TYPES.iter().filter(|t| types.contains(&t.0)).flat_map(|t| t.1).map(|f| f.0).chain(["inbox"]).collect();
         match self.fields().into_iter().flatten().find(|f| !known.contains(f)) {
             Some(field) => Err(invalid(format!("There is no field `{field}`.")).with("fields", json!(known))),
@@ -294,9 +320,53 @@ impl Call<'_> {
         if let Some(field) = self.command.write_preview()
             && !full
         {
-            let record = if result["dry_run"] == true { &mut result["preview"] } else { result };
+            let record = if result["dry_run"] == true { &mut result["preview"] } else { &mut *result };
             shorten(record, field);
         }
+        if self.command.path == "ticket view" {
+            if !full {
+                shorten(result, "description");
+            }
+            for comment in result.get_mut("comments").and_then(Value::as_array_mut).into_iter().flatten() {
+                self.expansion(comment, "comment");
+            }
+        }
+        let kind = self.command.returns.strip_prefix("page<").and_then(|s| s.strip_suffix('>'))
+            .or_else(|| self.command.returns.split(" & ").next()).unwrap_or_default();
+        if let Some(rows) = result.get_mut("data").and_then(Value::as_array_mut) {
+            for row in rows {
+                self.expansion(row, kind);
+            }
+        } else if let Some(preview) = result.get_mut("preview") {
+            self.expansion(preview, kind);
+        } else {
+            self.expansion(result, kind);
+        }
+    }
+
+    fn cli_prefix(&self) -> String {
+        self.profile.map_or("lalia".to_owned(), |name| format!("lalia --as {}", quote(name)))
+    }
+
+    fn expansion(&self, item: &mut Value, kind: &str) {
+        if item["truncated"] != true && kind != "hit" {
+            return;
+        }
+        let (kind, id) = match kind {
+            "hit" => (item["kind"].as_str().unwrap_or_default(), item["id"].as_i64()),
+            "activity_item" if item["message_id"].is_i64() => ("message", item["message_id"].as_i64()),
+            "activity_item" if item["comment_id"].is_i64() => ("comment", item["comment_id"].as_i64()),
+            "activity_item" => ("ticket", item["ticket_id"].as_i64()),
+            kind => (kind, item["id"].as_i64()),
+        };
+        let Some(id) = id else { return };
+        let action = match kind {
+            "notification" => format!("inbox view {id}"),
+            "ticket" => format!("ticket view {id} --full"),
+            "message" | "comment" => format!("{kind} view {id}"),
+            _ => return,
+        };
+        item["command"] = format!("{} {action}", self.cli_prefix()).into();
     }
 
     fn print(&self, result: &mut Value) -> Res<()> {
@@ -308,15 +378,19 @@ impl Call<'_> {
             };
             match result {
                 Value::Object(map) if map.contains_key("next_cursor") => map["data"].as_array_mut().into_iter().flatten().for_each(keep),
+                Value::Object(map) if map.contains_key("groups") => {
+                    for group in map["groups"].as_array_mut().into_iter().flatten() {
+                        group["notifications"].as_array_mut().into_iter().flatten().for_each(keep);
+                    }
+                }
                 Value::Object(map) if map.contains_key("preview") => keep(&mut map["preview"]),
                 _ => keep(result),
             }
         }
-        let format = self.has("format").cloned().or_else(|| std::env::var("LALIA_FORMAT").ok().filter(|f| !f.is_empty()));
-        match format.as_deref() {
-            None | Some("json") => line(&result.to_string()),
-            Some("pretty") => line(&format!("{result:#}")),
-            Some(other) => return Err(invalid(format!("LALIA_FORMAT `{other}` must be json or pretty."))),
+        if self.pretty {
+            line(&format!("{result:#}"));
+        } else {
+            line(&result.to_string());
         }
         Ok(())
     }
@@ -349,7 +423,6 @@ impl Call<'_> {
             "ui" => self.ui(args.flag("no_open"))?,
             "init" => self.init(args.str("username"))?,
             "recover-admin" => {
-                self.check_fields()?;
                 let client = self.client()?;
                 if client.is_remote() {
                     return Err(invalid("Unset LALIA_URL before recovering a local administrator."));
@@ -364,7 +437,6 @@ impl Call<'_> {
             "wait" => self.wait(&args)?,
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
-        self.check_fields()?;
         self.print(&mut { done })
     }
 
@@ -473,6 +545,12 @@ impl Call<'_> {
 
     fn login(&self, args: &Args) -> Res<Value> {
         let client = self.client()?;
+        let session_file = args.opt("session_file").map(std::path::absolute).transpose()?;
+        if let Some(path) = &session_file
+            && (path.is_dir() || path.parent().is_none_or(|parent| !parent.is_dir()))
+        {
+            return Err(invalid("Choose a session file in an existing directory.").with("argument", "session_file"));
+        }
         let name = args.str("username").trim_start_matches('@').to_ascii_lowercase();
         let mut profile = client.home.load_profile(&name);
         let passcode = if args.flag("passcode_stdin") {
@@ -482,11 +560,13 @@ impl Call<'_> {
             saved.ok_or_else(|| Error::new("AUTH_REQUIRED", format!("No passcode is saved for @{name}. Pipe it in with --passcode-stdin.")).with("profiles", client.home.profiles()))?.to_string()
         };
         let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
-        let (saved_to, next) = match args.opt("session_file") {
+        let saved = match session_file {
             Some(path) => {
-                let path = std::path::absolute(path)?;
-                files::write_private(&path, session["token"].as_str().unwrap_or_default().as_bytes())?;
-                (path.to_string_lossy().into_owned(), next_step("", &format!("LALIA_SESSION_FILE={} ", quote(&path.to_string_lossy()))))
+                files::write_private(&path, session["token"].as_str().unwrap_or_default().as_bytes()).map_err(Error::from).map(|()| {
+                    let path = path.to_string_lossy().into_owned();
+                    let step = next_step("", &format!("LALIA_SESSION_FILE={} ", quote(&path)));
+                    (path, step)
+                })
             }
             None => {
                 let directory = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
@@ -494,18 +574,33 @@ impl Call<'_> {
                 profile["token"] = session["token"].clone();
                 profile["session_id"] = session["session_id"].clone();
                 profile["passcode"] = json!(passcode);
-                (client.home.save_profile(&name, profile)?.to_string_lossy().into_owned(), next_step(&format!("--as {name}"), ""))
+                client.home.save_profile(&name, profile).map(|path| {
+                    (path.to_string_lossy().into_owned(), next_step(&format!("--as {name}"), ""))
+                })
             }
         };
-        let next = (session["user"]["kind"] == "agent").then_some(next);
-        Ok(json!({ "user": session["user"], "session_id": session["session_id"], "saved_to": saved_to, "next": next }))
+        let mut answer = json!({ "user": session["user"], "session_id": session["session_id"], "saved_to": null, "next": null });
+        match saved {
+            Ok((path, next)) => {
+                answer["saved_to"] = path.into();
+                if session["user"]["kind"] == "agent" {
+                    answer["next"] = next;
+                }
+            }
+            Err(error) => {
+                answer["warning"] = format!("The new session was created but could not be saved: {}", error.message).into();
+            }
+        }
+        Ok(answer)
     }
 
     fn logout(&self) -> Res<Value> {
         let client = self.client()?;
         let identity = Identity::resolve(&client.home, self.profile)?;
-        let session = client.call("auth.logout", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
-        identity.forget(&client.home)?;
+        let mut session = client.call("auth.logout", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
+        if let Err(error) = identity.forget(&client.home) {
+            session["warning"] = format!("The session ended, but the local copy could not be removed: {}", error.message).into();
+        }
         Ok(session)
     }
 
@@ -545,10 +640,10 @@ impl Call<'_> {
     fn wait(&self, args: &Args) -> Res<Value> {
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
         let mut feed = Feed::open(self, args, deadline)?;
-        if let Some(ids) = args.0.get("read") {
+        let marked = args.0.get("read").map(|ids| {
             feed.client.call_running("inbox.acknowledge", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout)
-                .map_err(|e| feed.identity.explain(e))?;
-        }
+                .map(|reply| reply["marked"].clone()).map_err(|e| feed.identity.explain(e))
+        }).transpose()?;
         let mut query = match args.opt_int("after") {
             Some(after) => {
                 feed.after = after;
@@ -557,17 +652,45 @@ impl Call<'_> {
             None => json!({ "unread": true }),
         };
         query["once"] = true.into();
-        query["all"] = true.into();
+        // Older daemons treat `all` as unbounded. Use the paged request.
+        query["limit"] = 50.into();
         let mut hold = 0;
         loop {
             query["hold"] = hold.into();
-            let mut found = feed.ask(query.clone(), hold)?;
+            let mut found = feed.ask(query.clone(), hold).map_err(|e| match &marked {
+                Some(marked) => e.with("marked", marked.clone()),
+                None => e,
+            })?;
+            let mut remaining = found["remaining"].as_i64().unwrap_or_default();
             let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
             if !data.is_empty() {
-                return Ok(json!({ "groups": group_notifications(std::mem::take(data)), "inbox": found["inbox"].take() }));
+                let mut budget = 8 * 1024;
+                let mut shown = 0;
+                for item in &mut *data {
+                    shorten(item, "content");
+                    self.expansion(item, "notification");
+                    let size = item.to_string().len() + 1;
+                    if size > budget && shown > 0 {
+                        break;
+                    }
+                    budget = budget.saturating_sub(size);
+                    shown += 1;
+                }
+                remaining += (data.len() - shown) as i64;
+                data.truncate(shown);
+                let next_after = args.opt_int("after").and_then(|_| data.last()?.get("id").cloned());
+                let mut answer = json!({ "groups": group_notifications(std::mem::take(data)), "remaining": remaining,
+                    "next_after": next_after, "inbox": found["inbox"].take() });
+                if let Some(marked) = marked {
+                    answer["marked"] = marked;
+                }
+                return Ok(answer);
             }
             hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
-                Some(left) if left.is_zero() => return Err(feed.timed_out()),
+                Some(left) if left.is_zero() => return Err(match marked {
+                    Some(marked) => feed.timed_out().with("marked", marked),
+                    None => feed.timed_out(),
+                }),
                 // The daemon counts whole seconds, so look once more after the last part.
                 Some(left) if left.as_secs() == 0 => {
                     std::thread::sleep(left);
@@ -589,7 +712,7 @@ impl Call<'_> {
                 while args.flag("include_unread") {
                     let batch = feed.ask(query.clone(), 0)?;
                     let start = *high_water.get_or_insert(batch["high_water"].as_i64().unwrap_or_default());
-                    let Some(last) = emit(&batch) else { break };
+                    let Some(last) = self.emit(&batch) else { break };
                     if query["unread"] == true {
                         // Later pages show what was unread at this moment, even if another
                         // session reads it meanwhile, and stop where the live feed begins.
@@ -605,10 +728,24 @@ impl Call<'_> {
         }
         loop {
             let batch = feed.next(100, 25)?;
-            if let Some(id) = emit(&batch) {
+            if let Some(id) = self.emit(&batch) {
                 feed.after = id;
             }
         }
+    }
+
+    /// Print a batch and return the last ID in it.
+    fn emit(&self, batch: &Value) -> Option<i64> {
+        let items = batch["data"].as_array()?;
+        let remaining = batch["remaining"].as_u64().unwrap_or_default();
+        for (index, item) in items.iter().enumerate() {
+            let mut item = item.clone();
+            shorten(&mut item, "content");
+            self.expansion(&mut item, "notification");
+            item["remaining"] = (remaining + (items.len() - index - 1) as u64).into();
+            line(&item.to_string());
+        }
+        items.last()?["id"].as_i64()
     }
 }
 
@@ -631,13 +768,6 @@ fn group_notifications(data: Vec<Value>) -> Vec<Value> {
         groups[position]["notifications"].as_array_mut().expect("group contains an array").push(notification);
     }
     groups
-}
-
-/// Print a batch and return the last ID in it.
-fn emit(batch: &Value) -> Option<i64> {
-    let items = batch["data"].as_array()?;
-    items.iter().for_each(|n| line(&n.to_string()));
-    items.last()?["id"].as_i64()
 }
 
 /// A resumable read of one inbox. It survives daemon restarts because the position is

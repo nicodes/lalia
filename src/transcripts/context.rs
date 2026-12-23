@@ -99,7 +99,7 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
     let verb = words.next()?;
     let matches = match source {
         Source::Message(_) => group == "message" && matches!(verb, "send" | "reply"),
-        Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move"),
+        Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move" | "assign"),
         Source::Ticket { event, .. } => group == "ticket" && matches!((event.as_str(), verb),
             ("created", "create") | ("updated", "update") | ("moved", "move") | ("claimed", "claim") |
             ("assigned", "assign") | ("released", "release") | ("tagged", "tag") |
