@@ -87,12 +87,8 @@ pub(crate) trait Program: Send + Sync {
     }
     /// Look at sessions again and again. It keeps what it read between two looks.
     fn watch(&self) -> Box<dyn Watch>;
-    /// Whether this adapter can read logs at all.
-    fn has_logs(&self) -> bool {
-        true
-    }
-    /// The log of a session, or none if it is gone or the program does not answer.
-    fn open(&self, session: &Session) -> Option<Box<dyn Log>>;
+    /// The log of a session, or one line that says why it is not available.
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String>;
 }
 
 pub(crate) trait Watch: Send {

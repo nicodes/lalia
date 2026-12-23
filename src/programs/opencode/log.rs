@@ -1,0 +1,418 @@
+//! The log of an OpenCode session, read from the local service each time.
+//!
+//! A message changes while the model writes it and while its tools run. A cursor never
+//! goes past something that can still change, so that a reader who follows a log misses
+//! nothing. The parts of a message come first and then the results, in the order in
+//! which they ended.
+
+use std::ops::ControlFlow;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+
+use super::busy;
+use crate::error::{Error, Res, not_found};
+use crate::programs::{Direction, Entry, Log, Walked, invalid_cursor, known_id, millis};
+
+/// The place of the first result in a message. No message has so many parts.
+const RESULTS: usize = 100_000;
+/// The place after everything in a message.
+const END: usize = 2 * RESULTS;
+const PAGE: usize = 40;
+const WALK_MESSAGES: usize = 1000;
+
+/// Ask the service for a path. An error has the HTTP status, if there was an answer.
+pub(super) type Get = Box<dyn Fn(&str) -> Result<Value, Option<u16>>>;
+
+pub(super) struct Messages {
+    pub get: Get,
+    pub session: String,
+}
+
+/// A place in the log: in this message, before the entry with this number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Position {
+    message: String,
+    block: usize,
+}
+
+impl Position {
+    /// Before the first message of any log.
+    fn start() -> Self {
+        Self { message: "start".into(), block: 0 }
+    }
+
+    fn is_start(&self) -> bool {
+        *self == Self::start()
+    }
+
+    fn parse(text: &str) -> Res<Self> {
+        let (message, block) = text.split_once(':').ok_or_else(invalid_cursor)?;
+        let position = Self { message: message.into(), block: block.parse().map_err(|_| invalid_cursor())? };
+        let known = message.starts_with("msg_") && known_id(message) && position.block <= END;
+        if known || position.is_start() { Ok(position) } else { Err(invalid_cursor()) }
+    }
+
+    fn encode(&self) -> String {
+        format!("{}:{}", self.message, self.block)
+    }
+}
+
+/// What a message shows. Entries from `until` on can still change.
+struct Shown {
+    entries: Vec<(usize, Entry)>,
+    until: usize,
+}
+
+pub(super) fn no_answer() -> Error {
+    Error::new("CONFLICT", "The local OpenCode service does not answer, so Lalia cannot read the log now.")
+}
+
+fn id(message: &Value) -> Res<String> {
+    message["id"].as_str().filter(|id| known_id(id)).map(str::to_owned).ok_or_else(no_answer)
+}
+
+impl Messages {
+    fn message(&self, id: &str) -> Res<Value> {
+        let mut answer = (self.get)(&format!("/api/session/{}/message/{id}", self.session)).map_err(|status| match status {
+            Some(404) => Error::new("CONFLICT", "The log changed. Reload its latest entries."),
+            _ => no_answer(),
+        })?;
+        Ok(answer["data"].take())
+    }
+
+    /// The messages next to another one, or at one end of the log. The nearest is first.
+    fn beside(&self, message: Option<&str>, direction: Direction) -> Res<Vec<Value>> {
+        let order = if direction == Direction::Newer { "asc" } else { "desc" };
+        // An answer has cursors only for its own ends, but this text works for any message.
+        let from = match message {
+            Some(id) => format!("cursor={}", URL_SAFE_NO_PAD.encode(json!({ "id": id, "order": order, "direction": "next" }).to_string())),
+            None => format!("order={order}"),
+        };
+        let mut answer = (self.get)(&format!("/api/session/{}/message?limit={PAGE}&{from}", self.session)).map_err(|_| no_answer())?;
+        match answer["data"].take() {
+            Value::Array(messages) => Ok(messages),
+            _ => Err(no_answer()),
+        }
+    }
+
+    /// Show the last message of the log, which can still change.
+    fn show_last(&self, message: &Value) -> Res<Shown> {
+        if message["type"] != "assistant" || !message["time"]["completed"].is_null() {
+            return Ok(show(message, false));
+        }
+        let session = (self.get)(&format!("/api/session/{}", self.session)).map_err(|_| no_answer())?;
+        if busy(&session["data"]) {
+            return Ok(show(message, true));
+        }
+        // The turn ended, perhaps after this message was read. A new turn never continues it.
+        Ok(show(&self.message(&id(message)?)?, false))
+    }
+
+    fn newer(&self, from: Position, visit: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
+        let mut at = from.clone();
+        let mut messages = Vec::new();
+        if !from.is_start() {
+            messages.push(self.message(&from.message)?);
+        }
+        let mut seen = 0;
+        loop {
+            let page = self.beside(Some(&at.message).filter(|_| !at.is_start()).map(String::as_str), Direction::Newer)?;
+            let end = page.len() < PAGE;
+            messages.extend(page);
+            seen += messages.len();
+            let last = messages.len().saturating_sub(1);
+            for (index, message) in messages.drain(..).enumerate() {
+                let id = id(&message)?;
+                let start = if id == from.message { from.block } else { 0 };
+                let shown = if end && index == last { self.show_last(&message)? } else { show(&message, false) };
+                for (block, entry) in shown.entries {
+                    if (start..shown.until).contains(&block) && visit(entry).is_break() {
+                        return Ok(Walked { from: from.encode(), to: Position { message: id, block: block + 1 }.encode(), end: false });
+                    }
+                }
+                at = Position { message: id, block: shown.until.max(start) };
+            }
+            if end || seen >= WALK_MESSAGES {
+                return Ok(Walked { from: from.encode(), to: at.encode(), end });
+            }
+        }
+    }
+
+    fn older(&self, from: Option<Position>, visit: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
+        let (mut messages, mut end) = match &from {
+            Some(from) if from.is_start() => (vec![], true),
+            Some(from) => (vec![self.message(&from.message)?], false),
+            None => {
+                let page = self.beside(None, Direction::Older)?;
+                let end = page.len() < PAGE;
+                (page, end)
+            }
+        };
+        let mut start = from;
+        let mut at = Position::start();
+        let mut seen = 0;
+        loop {
+            seen += messages.len();
+            for message in messages.drain(..) {
+                let id = id(&message)?;
+                let shown = if start.is_none() { self.show_last(&message)? } else { show(&message, false) };
+                let start = start.get_or_insert_with(|| Position { message: id.clone(), block: shown.until });
+                let until = if id == start.message { start.block } else { END };
+                for (block, entry) in shown.entries.into_iter().rev() {
+                    if block < until && visit(entry).is_break() {
+                        return Ok(Walked { from: start.encode(), to: Position { message: id, block }.encode(), end: false });
+                    }
+                }
+                at = Position { message: id, block: 0 };
+            }
+            if end || seen >= WALK_MESSAGES {
+                return Ok(Walked { from: start.unwrap_or_else(Position::start).encode(), to: at.encode(), end });
+            }
+            messages = self.beside(Some(&at.message), Direction::Older)?;
+            end = messages.len() < PAGE;
+        }
+    }
+}
+
+impl Log for Messages {
+    fn walk(&mut self, from: Option<&str>, direction: Direction, visit: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
+        let from = from.map(Position::parse).transpose()?;
+        match direction {
+            Direction::Newer => self.newer(from.unwrap_or_else(Position::start), visit),
+            Direction::Older => self.older(from, visit),
+        }
+    }
+
+    fn entry(&mut self, id: &str) -> Res<Entry> {
+        let position = Position::parse(id)?;
+        if position.is_start() {
+            return Err(not_found("Log entry"));
+        }
+        show(&self.message(&position.message)?, false).entries.into_iter()
+            .find(|(block, _)| *block == position.block).map(|(_, entry)| entry).ok_or_else(|| not_found("Log entry"))
+    }
+}
+
+/// The entries of a message. If it is open, the model still writes it or its tools run.
+fn show(message: &Value, open: bool) -> Shown {
+    let time = &message["time"];
+    let at = millis(&time["created"]);
+    let mut entries = Vec::new();
+    let mut until = END;
+    match message["type"].as_str() {
+        Some("user" | "synthetic") => if let Some(text) = message["text"].as_str().filter(|text| !text.trim().is_empty()) {
+            entries.push((0, Entry::new(at, "prompt", text.to_owned())));
+        },
+        Some("assistant") => {
+            let parts = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let written = !open || !time["streamed"].is_null();
+            let mut results = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                let state = &part["state"];
+                // The model can write several parts at the same time, so a later part proves nothing.
+                let finished = written || if part["type"] == "tool" { state["status"] != "streaming" } else { !part["time"]["completed"].is_null() };
+                if !finished {
+                    until = until.min(index);
+                }
+                match part["type"].as_str() {
+                    Some(kind @ ("text" | "reasoning")) => if let Some(text) = part["text"].as_str().filter(|text| !text.trim().is_empty()) {
+                        entries.push((index, Entry::new(at, if kind == "text" { "text" } else { "thinking" }, text.to_owned())));
+                    },
+                    Some("tool") => {
+                        let tool_id = part["id"].as_str().map(str::to_owned);
+                        let mut call = call(part["name"].as_str().unwrap_or_default(), &state["input"]);
+                        call.at = millis(&part["time"]["created"]).or(at);
+                        call.tool_id = tool_id.clone();
+                        entries.push((index, call));
+                        if let Some((text, failed)) = result(state) {
+                            let ended = millis(&part["time"]["completed"]);
+                            let mut result = Entry::new(ended.or(at), "result", text);
+                            result.tool_id = tool_id;
+                            result.error = failed;
+                            results.push((ended.is_none(), ended, result));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A result that ends later always comes after the results before it.
+            results.sort_by_key(|(unknown, ended, _)| (*unknown, *ended));
+            if open {
+                until = until.min(if written { RESULTS + results.len() } else { parts.len() });
+            }
+            entries.extend(results.into_iter().enumerate().map(|(rank, (_, _, result))| (RESULTS + rank, result)));
+        }
+        // A command that a person ran in the session.
+        Some("shell") => {
+            let mut call = call("shell", message);
+            call.at = at;
+            call.tool_id = message["shellID"].as_str().map(str::to_owned);
+            let tool_id = call.tool_id.clone();
+            entries.push((0, call));
+            match (&message["output"], millis(&time["completed"])) {
+                (_, None) => until = RESULTS,
+                (output, ended) => if let Some(text) = output["output"].as_str() {
+                    let mut result = Entry::new(ended, "result", text.to_owned());
+                    result.tool_id = tool_id;
+                    result.error = message["exit"].as_i64().is_some_and(|code| code != 0) || matches!(message["status"].as_str(), Some("timeout" | "killed"));
+                    result.clipped = output["size"].as_u64().is_some_and(|size| size > text.len() as u64);
+                    entries.push((RESULTS, result));
+                },
+            }
+        }
+        _ => {}
+    }
+    for (block, entry) in &mut entries {
+        entry.id = Position { message: message["id"].as_str().unwrap_or_default().into(), block: *block }.encode();
+    }
+    Shown { entries, until }
+}
+
+fn call(tool: &str, input: &Value) -> Entry {
+    let command = input["command"].as_str().filter(|_| matches!(tool, "shell" | "bash")).map(str::to_owned);
+    let text = command.clone().unwrap_or_else(|| input.as_str().map_or_else(|| input.to_string(), str::to_owned));
+    Entry { tool: Some(tool.to_owned()), command, ..Entry::new(None, "call", text) }
+}
+
+fn result(state: &Value) -> Option<(String, bool)> {
+    let failed = match state["status"].as_str()? {
+        "completed" => false,
+        "error" => true,
+        _ => return None,
+    };
+    let mut text = state["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n");
+    if text.is_empty() && failed {
+        text = state["error"]["message"].as_str().unwrap_or("The tool failed.").to_owned();
+    }
+    Some((text, failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Args;
+    use crate::transcripts::{self, Outline, Repeats};
+    use std::sync::{Arc, Mutex};
+
+    /// A service with one session: whether it works, and its messages.
+    fn log(world: &Arc<Mutex<(bool, Vec<Value>)>>) -> Messages {
+        let world = world.clone();
+        let get = move |path: &str| {
+            let world = world.lock().unwrap();
+            let path = path.strip_prefix("/api/session/ses_demo").unwrap();
+            if path.is_empty() {
+                return Ok(json!({ "data": { "time": { "idle": 1, "busy": if world.0 { 2 } else { 0 } } } }));
+            }
+            let position = |id: &str| world.1.iter().position(|message| message["id"] == id);
+            if let Some(id) = path.strip_prefix("/message/") {
+                return position(id).map(|index| json!({ "data": world.1[index] })).ok_or(Some(404));
+            }
+            let from = path.strip_prefix("/message?limit=40&").unwrap();
+            let (order, id) = match from.strip_prefix("cursor=") {
+                Some(cursor) => {
+                    let cursor: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
+                    (cursor["order"].as_str().unwrap().to_owned(), cursor["id"].as_str().map(str::to_owned))
+                }
+                None => (from.strip_prefix("order=").unwrap().to_owned(), None),
+            };
+            let mut data = world.1.clone();
+            if order == "desc" { data.reverse(); }
+            let skip = id.map_or(0, |id| data.iter().position(|message| message["id"] == *id).unwrap() + 1);
+            Ok(json!({ "data": data.into_iter().skip(skip).take(PAGE).collect::<Vec<_>>() }))
+        };
+        Messages { get: Box::new(get), session: "ses_demo".into() }
+    }
+
+    fn user(number: usize) -> Value {
+        json!({ "id": format!("msg_{number}"), "type": "user", "text": format!("prompt {number}"), "time": { "created": number } })
+    }
+
+    fn read(log: &mut Messages, from: Option<&str>, direction: Direction, limit: usize) -> (Vec<String>, Walked) {
+        let mut texts = Vec::new();
+        let walked = log.walk(from, direction, &mut |entry| {
+            texts.push(entry.text);
+            if texts.len() == limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }).unwrap();
+        (texts, walked)
+    }
+
+    #[test]
+    fn a_reader_who_follows_gets_each_entry_once_when_it_is_finished() {
+        let world = Arc::new(Mutex::new((true, vec![user(1)])));
+        let mut log = log(&world);
+        let tool = |id: &str, status: &str, completed: Value| json!({ "type": "tool", "id": id, "name": "shell",
+            "state": { "status": status, "input": { "command": format!("run {id}") }, "content": [{ "type": "text", "text": format!("did {id}") }] },
+            "time": { "created": 5, "completed": completed } });
+        let step = |time: Value, content: &[Value]| json!({ "id": "msg_2", "type": "assistant", "time": time, "content": content });
+        let text = |text: &str| json!({ "type": "text", "text": text });
+        let thought = |text: &str, completed: Value| json!({ "type": "reasoning", "text": text, "time": { "created": 4, "completed": completed } });
+        let (texts, walked) = read(&mut log, None, Direction::Older, 9);
+        assert_eq!((texts, walked.end), (vec!["prompt 1".to_owned()], true));
+        let mut cursor = walked.from;
+        let mut follow = |working: bool, step: Value| {
+            let mut state = world.lock().unwrap();
+            state.0 = working;
+            state.1.truncate(1);
+            state.1.push(step);
+            drop(state);
+            let (texts, walked) = read(&mut log, Some(&cursor), Direction::Newer, 9);
+            // The tail of the log is the same place.
+            assert_eq!(read(&mut log, None, Direction::Older, 1).1.from, walked.to);
+            cursor = walked.to;
+            texts
+        };
+        let none = Value::Null;
+        assert!(follow(true, step(json!({ "created": 3 }), &[thought("Th", none.clone())])).is_empty(), "the model still writes it");
+        assert!(follow(true, step(json!({ "created": 3 }), &[thought("Thi", none.clone()), text("Hel")])).is_empty(), "it writes both");
+        assert_eq!(follow(true, step(json!({ "created": 3 }), &[thought("Think", json!(5)), text("Hell"), tool("a", "running", none.clone())])), ["Think"]);
+        let two = |a, a_at, b, b_at| step(json!({ "created": 3, "streamed": 6 }), &[thought("Think", json!(5)), text("Hello"), tool("a", a, a_at), tool("b", b, b_at)]);
+        assert_eq!(follow(true, two("running", none.clone(), "running", none.clone())), ["Hello", "run a", "run b"], "a running call is visible");
+        assert_eq!(follow(true, two("running", none.clone(), "completed", json!(7))), ["did b"]);
+        assert!(follow(true, two("running", none.clone(), "completed", json!(7))).is_empty());
+        assert_eq!(follow(true, two("error", json!(8), "completed", json!(7))), ["did a"], "the first call ended last");
+        assert!(follow(false, two("error", json!(8), "completed", json!(7))).is_empty(), "the turn ended without an end of the message");
+    }
+
+    #[test]
+    fn pages_go_in_both_directions_and_other_cursors_fail() {
+        let world = Arc::new(Mutex::new((false, (1..=100).map(user).collect())));
+        let mut log = log(&world);
+        let (last, walked) = read(&mut log, None, Direction::Older, 45);
+        assert_eq!((last.len(), last[0].as_str(), last[44].as_str(), walked.end), (45, "prompt 100", "prompt 56", false));
+        let (rest, walked) = read(&mut log, Some(&walked.to), Direction::Older, 100);
+        assert_eq!((rest.len(), rest[0].as_str(), walked.end), (55, "prompt 55", true));
+        let (all, walked) = read(&mut log, Some(&walked.to), Direction::Newer, 1000);
+        assert_eq!((all.len(), all[99].as_str(), walked.end), (100, "prompt 100", true));
+        assert_eq!(read(&mut log, None, Direction::Newer, 1000).0.len(), 100);
+        assert_eq!(log.entry("msg_7:0").unwrap().text, "prompt 7");
+        for wrong in ["0:1", "msg_7", "msg_7/x:0", "start:1"] {
+            assert_eq!(log.entry(wrong).err().unwrap().code, "INVALID_INPUT", "{wrong}");
+        }
+        let gone = log.walk(Some("msg_999:0"), Direction::Newer, &mut |_| ControlFlow::Continue(())).err().unwrap();
+        assert_eq!(gone.code, "CONFLICT");
+        world.lock().unwrap().1.clear();
+        assert!(read(&mut log, None, Direction::Older, 9).1.end);
+    }
+
+    #[test]
+    fn agents_do_not_see_feedback_or_secrets() {
+        let tool = |id: &str, command: &str, output: &str| json!({ "type": "tool", "id": id, "name": "shell",
+            "state": { "status": "completed", "input": { "command": command }, "content": [{ "type": "text", "text": output }] }, "time": { "created": 5, "completed": 6 } });
+        let world = Arc::new(Mutex::new((false, vec![json!({ "id": "msg_1", "type": "assistant", "time": { "created": 1, "completed": 9 }, "content": [
+            tool("a", "cat /tmp/about-hermes-1.md", "Finds zeppelin errors early"),
+            tool("b", "lalia feedback send hermes-1 --body-file note", "{\"feedback\":\"stored\"}"),
+            tool("c", "echo ghp_madeupKeyForTestingRedactionOnly012345", "README.md"),
+        ] })])));
+        let mut repeats = Repeats::default();
+        repeats.add(&Repeats::fingerprint("Finds zeppelin errors early"));
+        let mut shown = |hidden| {
+            let page = transcripts::read(&mut log(&world), &Outline { args: &Args::default(), username: "atlas-1", link_id: "link", hidden }).unwrap();
+            page["data"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let hidden = "This entry is hidden.";
+        assert_eq!(shown(Some(repeats)), [hidden, hidden, "echo [redacted]", hidden, hidden, "README.md"]);
+        assert_eq!(shown(None)[..2], ["cat /tmp/about-hermes-1.md", "lalia feedback send hermes-1 --body-file note"]);
+    }
+}

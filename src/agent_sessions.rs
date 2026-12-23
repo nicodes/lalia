@@ -90,14 +90,9 @@ impl Sessions {
             "linked_at": link.linked_at })
     }
 
-    fn open(&self, link: &Link) -> Option<Box<dyn Log>> {
-        self.program(&link.program)?.open(&link.session)
-    }
-
-    /// Why a link has no log, if its program never gives one to Lalia.
-    fn without_log(&self, link: &Link) -> Option<String> {
-        self.program(&link.program).filter(|program| !program.has_logs())
-            .map(|program| format!("Lalia can show the state of this {} session, but cannot read its log.", program.name()))
+    /// The log of a link, or one line that says why it is not available.
+    fn open(&self, link: &Link) -> Result<Box<dyn Log>, String> {
+        self.program(&link.program).ok_or("This version of Lalia does not know the program of this session.")?.open(&link.session)
     }
 
     pub fn call(&self, store: &Store, token: Option<&str>, op: &str, input: Value) -> Res<Value> {
@@ -118,10 +113,8 @@ impl Sessions {
                 result["linked"] = (linked == Linked::Yes).into();
                 result["note"] = if linked != Linked::Yes {
                     format!("{name} did not confirm this session. Lalia still looks for the link code in the logs of other programs.")
-                } else if program.has_logs() {
-                    format!("Linked to this {name} session.")
                 } else {
-                    format!("Lalia shows the state of this {name} session, but cannot read its log. If another program keeps a copy of the log, Lalia finds it with the link code.")
+                    format!("Linked to this {name} session. If another program also keeps a log of it, Lalia finds that log with the link code.")
                 }.into();
             }
             if args.opt("program") == Some(programs::UNKNOWN) {
@@ -141,15 +134,19 @@ impl Sessions {
             .optional()?.ok_or_else(|| not_found("Agent"))?;
         if op == "session.view" {
             let links = list(store, user, None)?;
-            let newest = links.iter().filter(|link| link.linked_at == links[0].linked_at).collect::<Vec<_>>();
-            let (link, state) = match newest.iter().find(|link| self.open(link).is_some()) {
-                Some(link) => (Some(*link), "ok"),
-                None => {
-                    let link = newest.first().copied();
-                    (link, if link.is_some_and(|link| self.without_log(link).is_some()) { "state_only" } else { "missing" })
+            // The programs that know this session, in the order of preference.
+            let newest = links.iter().take_while(|link| link.linked_at == links[0].linked_at);
+            let mut problem = None;
+            for link in newest {
+                match self.open(link) {
+                    Ok(_) => {
+                        let note = problem.map(|problem| format!("{problem} This is the log that {} keeps.", self.json(link)["program"].as_str().unwrap_or_default()));
+                        return Ok(json!({ "link": self.json(link), "state": "ok", "note": note }));
+                    }
+                    Err(reason) => problem = problem.or(Some(reason)),
                 }
-            };
-            return Ok(json!({ "link": link.map(|link| self.json(link)), "state": state }));
+            }
+            return Ok(json!({ "link": links.first().map(|link| self.json(link)), "state": "missing", "note": problem }));
         }
         let link_id = args.str("link_id");
         if op == "session.unlink" {
@@ -172,10 +169,7 @@ impl Sessions {
             return Ok(json!({ "unlinked": true }));
         }
         let link = list(store, user, Some(link_id))?.pop().ok_or_else(changed)?;
-        if let Some(reason) = self.without_log(&link) {
-            return Err(Error::new("CONFLICT", reason));
-        }
-        let mut log = self.open(&link).ok_or_else(|| not_found("Transcript"))?;
+        let mut log = self.open(&link).map_err(unavailable)?;
         let outline = Outline { args: &args, username, link_id: &link.id, hidden: hidden_feedback(store, &actor, &link)? };
         let answer = match op {
             "session.read" => transcripts::read(log.as_mut(), &outline),
@@ -236,49 +230,54 @@ impl Sessions {
         let _scan = self.looking.try_lock().map_err(|_| Error::new("CONFLICT", "A transcript time lookup is running. Try again shortly."))?;
         let explicit = args.opt("link_id");
         let links = list(store, moment.user, explicit)?;
-        if explicit.is_some() {
-            let link = links.first().ok_or_else(changed)?;
-            if let Some(reason) = self.without_log(link) {
-                return missing(&reason);
-            }
+        if explicit.is_some() && links.is_empty() {
+            return Err(changed());
         }
-        let mut unavailable = HashSet::new();
+        let mut closed = HashMap::new();
         let mut covering = Vec::new();
         let mut seen = HashSet::new();
-        for link in links.iter().filter(|link| self.without_log(link).is_none()) {
+        // Links that started together show the same session, so one log of them is enough.
+        for same in links.chunk_by(|a, b| a.linked_at == b.linked_at) {
             // A session that was linked again has the same file or, without one, the same ID.
-            let identity = (&link.program, link.session.file.as_ref().unwrap_or(&link.session.id));
-            if seen.contains(&identity) {
-                continue;
+            let identities = same.iter().map(|link| (&link.program, link.session.file.as_ref().unwrap_or(&link.session.id))).collect::<Vec<_>>();
+            if !identities.iter().any(|identity| seen.contains(identity)) {
+                let mut problem = None;
+                let opened = same.iter().find_map(|link| match self.open(link) {
+                    Ok(log) => Some((link, log)),
+                    Err(reason) => {
+                        problem.get_or_insert(reason);
+                        None
+                    }
+                });
+                let Some((link, mut log)) = opened else {
+                    let problem = problem.expect("a link");
+                    closed.extend(identities.into_iter().map(|identity| (identity, problem.clone())));
+                    continue;
+                };
+                if let Some(anchor) = transcripts::locate(log.as_mut(), &moment)? {
+                    covering.push((link, anchor));
+                }
             }
-            let Some(mut log) = self.open(link) else {
-                unavailable.insert(identity);
-                continue;
-            };
-            seen.insert(identity);
-            unavailable.remove(&identity);
-            if let Some(anchor) = transcripts::locate(log.as_mut(), &moment)? {
-                covering.push((link, anchor));
+            for identity in identities {
+                closed.remove(&identity);
+                seen.insert(identity);
             }
         }
         if list(store, moment.user, explicit)? != links {
             return Err(changed());
         }
-        let unavailable = !unavailable.is_empty();
+        let problem = closed.into_values().next();
         if covering.is_empty() {
-            if unavailable {
-                return missing("The log of a linked session is gone or unavailable.");
-            }
-            return match links.iter().find_map(|link| self.without_log(link)) {
-                Some(reason) => missing(&format!("No readable log covers this time. {reason}")),
-                None => missing("No linked session covers this time."),
-            };
+            return missing(&match problem {
+                Some(problem) => format!("No readable log covers this time. {problem}"),
+                None => "No linked session covers this time.".into(),
+            });
         }
         let mut confirmed = covering.iter().filter(|(_, anchor)| anchor.confirmed);
         let unique_match = confirmed.next().filter(|_| confirmed.next().is_none());
-        let selected = unique_match.or_else(|| (covering.len() == 1 && !unavailable).then(|| &covering[0]));
+        let selected = unique_match.or_else(|| (covering.len() == 1 && problem.is_none()).then(|| &covering[0]));
         if let Some((link, anchor)) = selected {
-            let mut log = self.open(link).ok_or_else(|| not_found("Transcript"))?;
+            let mut log = self.open(link).map_err(unavailable)?;
             let outline = Outline { args, username: &moment.username, link_id: &link.id, hidden: hidden_feedback(store, actor, link)? };
             let page = transcripts::around(log.as_mut(), anchor, &outline)?;
             if list(store, moment.user, Some(&link.id))?.is_empty() {
@@ -294,7 +293,7 @@ impl Sessions {
         let end = (start + 16).min(covering.len());
         let candidates = covering[start..end].iter().map(|(link, _)| self.json(link)).collect();
         let next = (end < covering.len()).then(|| covering[end - 1].0.id.as_str());
-        let reason = if unavailable { "A linked log is unavailable. Choose a candidate to inspect it." }
+        let reason = if problem.is_some() { "A linked log is unavailable. Choose a candidate to inspect it." }
             else { "More than one session covers this time. Choose a candidate with --link-id." };
         Ok(reply("ambiguous", Some(reason), None, None, candidates, next))
     }
@@ -359,6 +358,10 @@ fn save(store: &Store, user: i64, login: Option<i64>, program: &str, session: &S
                 ELSE EXISTS (SELECT 1 FROM sessions WHERE id = ?7 AND user_id = ?1 AND revoked_at IS NULL) END",
         params![user, secret(), program, session.id, session.file, stamp(at), login],
     )? != 0)
+}
+
+fn unavailable(reason: String) -> Error {
+    Error::new("CONFLICT", reason)
 }
 
 fn changed() -> Error {
@@ -498,30 +501,52 @@ mod tests {
     }
 
     #[test]
-    fn an_opencode_link_offers_state_but_no_log() {
+    fn a_program_that_does_not_answer_leaves_the_log_of_the_other_one() {
         let home = std::env::temp_dir().join(format!("lalia-native-{}", secret()));
-        fs::create_dir_all(&home).unwrap();
+        let project = home.join(".claude/projects/demo");
+        fs::create_dir_all(&project).unwrap();
         let store = Store::open(&home.join("store.db")).unwrap();
         let agent = store.register_role("atlas").unwrap();
+        let user = agent.user["id"].as_i64().unwrap();
         let sessions = Sessions::new(Some(&home));
         let call = |op, args| sessions.call(&store, Some(&agent.token), op, args);
-        store.db().execute("INSERT INTO session_links (user_id, link_id, program, session, linked_at) VALUES (?1, 'native', 'opencode', 'ses_demo', ?2)",
-            params![agent.user["id"].as_i64(), stamp(Utc::now())]).unwrap();
-        let view = call("session.view", json!({ "username": "atlas-1" })).unwrap();
-        assert_eq!((&view["state"], &view["link"]["program"]), (&json!("state_only"), &json!("OpenCode")));
-        let read = call("session.read", json!({ "username": "atlas-1", "link_id": "native" })).err().unwrap();
-        assert_eq!(read.code, "CONFLICT");
-        assert!(read.message.contains("cannot read its log"));
-        for link in [None, Some("native")] {
-            let mut args = json!({ "username": "atlas-1", "at": stamp(Utc::now()) });
+        let at = Utc::now();
+        assert!(save(&store, user, None, "opencode", &Session { id: "ses_demo".into(), file: None }, at).unwrap());
+        let native = list(&store, user, None).unwrap()[0].id.clone();
+        let around = |link: Option<&str>| {
+            let mut args = json!({ "username": "atlas-1", "at": stamp(at) });
             if let Some(link) = link {
                 args["link_id"] = link.into();
             }
-            let around = call("session.around", args).unwrap();
+            call("session.around", args).unwrap()
+        };
+
+        let view = call("session.view", json!({ "username": "atlas-1" })).unwrap();
+        assert_eq!((&view["state"], &view["link"]["program"]), (&json!("missing"), &json!("OpenCode")));
+        assert!(view["note"].as_str().unwrap().contains("does not answer"));
+        let read = call("session.read", json!({ "username": "atlas-1", "link_id": native })).err().unwrap();
+        assert_eq!((read.code, read.message.contains("does not answer")), ("CONFLICT", true));
+        for link in [None, Some(native.as_str())] {
+            let around = around(link);
             assert_eq!(around["state"], "missing");
-            assert!(around["reason"].as_str().unwrap().contains("OpenCode session"));
+            assert!(around["reason"].as_str().unwrap().contains("does not answer"));
         }
         assert!(call("session.read", json!({ "username": "atlas-1", "link_id": "other" })).err().unwrap().message.contains("changed"));
+
+        // Claude Code mirrors the same session.
+        let log = project.join("mirror.jsonl");
+        let line = |seconds| json!({ "type": "user", "timestamp": stamp(at + TimeDelta::seconds(seconds)), "message": { "content": "mirrored" } });
+        fs::write(&log, format!("{}\n{}\n", line(-5), line(5))).unwrap();
+        let metadata = fs::metadata(&log).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let file = Some(format!("{}:{}", metadata.dev(), metadata.ino()));
+        assert!(save(&store, user, None, "claude", &Session { id: "demo/mirror".into(), file }, at).unwrap());
+        let view = call("session.view", json!({ "username": "atlas-1" })).unwrap();
+        assert_eq!((&view["state"], &view["link"]["program"]), (&json!("ok"), &json!("Claude Code")));
+        assert!(view["note"].as_str().unwrap().ends_with("This is the log that Claude Code keeps."));
+        let page = call("session.read", json!({ "username": "atlas-1", "link_id": view["link"]["id"] })).unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), 2);
+        assert_eq!(around(None)["link"]["program"], "Claude Code");
         drop(store);
         fs::remove_dir_all(home).unwrap();
     }

@@ -65,9 +65,10 @@ impl Program for Claude {
         Box::new(Watcher { home: self.home.clone(), owners: HashMap::new(), logs: HashMap::new(), starts: HashMap::new() })
     }
 
-    fn open(&self, session: &Session) -> Option<Box<dyn Log>> {
-        let file = Location::parse(&session.id)?.open(&self.home, session).ok()?;
-        Some(Box::new(Lines { file, entries }))
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
+        let file = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok())
+            .ok_or("Claude Code moved or deleted the log of this session.")?;
+        Ok(Box::new(Lines { file, entries }))
     }
 }
 

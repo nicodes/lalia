@@ -24,7 +24,7 @@ function Person(props: { name: string }) {
   const reviews = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { reviewer: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
-  const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" | "state_only" }>("session.view", { username }), (c) => c.type === "people");
+  const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing"; note?: string | null }>("session.view", { username }), (c) => c.type === "people");
   // Nothing on the shared stream says that an agent linked a session, so look now and then.
   const looking = setInterval(() => document.visibilityState === "visible" && void session.refresh(), 10_000);
   onCleanup(() => clearInterval(looking));
@@ -98,12 +98,9 @@ function Person(props: { name: string }) {
           {(id) => (
             // Hidden, not removed: coming back to it keeps the place and what was opened.
             <div class="pane" hidden={shown() !== "session"}>
-              <Show when={session.value()?.state !== "missing" && session.value()?.state !== "state_only"} fallback={
-                session.value()?.state === "state_only"
-                  ? <Empty title="No log for this session">Lalia shows the state of a session in {link()?.program}, but cannot read its log.</Empty>
-                  : <Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>
-              }>
-                <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} onStale={session.refresh} shown={shown() === "session"} />
+              <Show when={session.value()?.state !== "missing"} fallback={<Empty title="This log is not available">{session.value()?.note}</Empty>}>
+                <Show when={session.value()?.note}>{(note) => <p class="fine">{note()}</p>}</Show>
+                <Transcript name={props.name} by={user()!.started_by} link={id} onStale={session.refresh} shown={shown() === "session"} />
               </Show>
             </div>
           )}
@@ -178,7 +175,7 @@ interface Part { data: Entry[]; older: string | null; newer: string }
 const PART = 100;
 
 /** The session's log, the end first. It is asked for again and again, so that nothing about it goes over the shared stream. */
-function Transcript(props: { name: string; started: boolean; by: string | null; link: string; shown: boolean; onStale: () => unknown }) {
+function Transcript(props: { name: string; by: string | null; link: string; shown: boolean; onStale: () => unknown }) {
   const [entries, setEntries] = createSignal<Entry[]>();
   const [older, setOlder] = createSignal<string | null>(null);
   const [unseen, setUnseen] = createSignal(0);
@@ -247,8 +244,8 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
   const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call").map((e) => e.tool_id)));
   const results = createMemo(() => new Map((entries() ?? []).filter((e) => e.kind === "result").map((e) => [e.tool_id, e])));
   const rows = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
-  /** What an agent was started with: the first prompt of a subagent, once the start of the log is here. */
-  const birth = createMemo(() => (props.started && !older() ? entries()?.find((e) => e.kind === "prompt") : undefined));
+  /** What an agent was started with: its first prompt, once the start of the log is here. */
+  const birth = createMemo(() => (props.by && !older() ? entries()?.find((e) => e.kind === "prompt") : undefined));
   const full = async (id: string) => {
     const parts: string[] = [];
     let offset: number | null = 0;
@@ -270,7 +267,7 @@ function Transcript(props: { name: string; started: boolean; by: string | null; 
               {(e) => (
                 <li class={`entry ${e.kind}`}>
                   <Switch>
-                    <Match when={e.kind === "prompt"}><p class="byline"><b>{e === birth() ? (props.by ? `${props.by} created ${props.name}` : `Created ${props.name}`) : `Message to ${props.name}`}</b> <Show when={e.at}>{(at) => <Time at={at()} />}</Show></p><Clip entry={e} lines={8} full={full} /></Match>
+                    <Match when={e.kind === "prompt"}><p class="byline"><b>{e === birth() ? `${props.by} created ${props.name}` : `Message to ${props.name}`}</b> <Show when={e.at}>{(at) => <Time at={at()} />}</Show></p><Clip entry={e} lines={8} full={full} /></Match>
                     <Match when={e.kind === "text"}><Written entry={e} full={full} /></Match>
                     <Match when={e.kind === "thinking"}><details><summary>Thinking</summary><Clip entry={e} lines={40} full={full} /></details></Match>
                     <Match when={e.kind === "call"}><Tool call={e} result={results().get(e.tool_id)} full={full} /></Match>

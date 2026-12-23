@@ -1,5 +1,7 @@
 //! The local OpenCode v2 service owns native session and shell state.
 
+mod log;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -50,10 +52,14 @@ impl Program for OpenCode {
         Box::new(Watcher { home: self.home.clone() })
     }
 
-    // Lalia cannot read these logs yet.
-    fn has_logs(&self) -> bool { false }
-
-    fn open(&self, _: &Session) -> Option<Box<dyn Log>> { None }
+    fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
+        let server = Server::local(&self.home).ok_or_else(|| log::no_answer().message)?;
+        match server.log(&format!("/api/session/{}", session.id)) {
+            Ok(_) => Ok(Box::new(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone() })),
+            Err(Some(404)) => Err("OpenCode does not have this session any more.".into()),
+            Err(_) => Err(log::no_answer().message),
+        }
+    }
 }
 
 struct Watcher {
@@ -132,6 +138,21 @@ impl Server {
             .header("Authorization", &self.credentials).call().ok()?;
         let bytes = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_vec().ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Read a part of a log, which can be long. An error has the HTTP status, if there is one.
+    fn log(&self, path: &str) -> Result<Value, Option<u16>> {
+        if !listens(self.pid, self.port) {
+            return Err(None);
+        }
+        let mut response = self.client.get(format!("{}{path}", self.url))
+            .header("Authorization", &self.credentials)
+            // Pictures and files stay out of the answer.
+            .header("x-opencode-capabilities", "experimental-media-uri")
+            .config().timeout_global(Some(Duration::from_secs(10))).build()
+            .call().map_err(|error| if let ureq::Error::StatusCode(status) = error { Some(status) } else { None })?;
+        let bytes = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|_| None)?;
+        serde_json::from_slice(&bytes).map_err(|_| None)
     }
 
     fn session(&self, id: &str) -> Option<Value> {

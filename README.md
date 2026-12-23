@@ -197,15 +197,18 @@ Lalia also reads what the program itself knows:
 | Working, waiting, idle, offline | tested | tested |
 | Creator, if it runs in the same program | tested | tested |
 | Model, if the agent did not give it | tested | tested |
-| Log | tested | only if Claude Code started it |
+| Log, also with `session around` | tested | tested |
 | Link when the agent registers | tested | tested |
+| A notification starts a new turn, if `lalia wait` runs with the background option of the shell tool | tested | tested |
 
 - **Claude Code.** Lalia reads its files below `~/.claude`. A session and its subagents have
   the same session ID in the shell, so Lalia finds the right log by a code in the output of the
   command.
 - **OpenCode.** Lalia asks its local v2 service. After 30 minutes of inactivity without a
   listener, an idle session counts as offline, because the service keeps sessions after their
-  clients have exited.
+  clients have exited. The log comes from the service too, so it is not available while the
+  service does not run. If Claude Code started the agent through a plugin, Lalia then shows the
+  log that Claude Code keeps, and says so.
 
 Registering never links a session that another account already has. `session link` does.
 
