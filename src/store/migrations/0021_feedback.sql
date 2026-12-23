@@ -7,7 +7,7 @@ CREATE TABLE feedback (
   ticket_id INTEGER REFERENCES tickets(id),
   created_at TEXT NOT NULL,
   redacted_at TEXT,
-  -- Hashes of its word runs. They hide copies of the text in the author's log from agents.
+  -- Hashes of its word runs. They hide copies of the text in a log from agents.
   fingerprint BLOB NOT NULL,
   CHECK (subject_id <> author_id)
 ) STRICT;

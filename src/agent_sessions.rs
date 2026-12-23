@@ -49,8 +49,8 @@ impl Link {
     }
 }
 
-fn hidden_feedback(store: &Store, reader: &Actor, link: &Link) -> Res<Option<transcripts::Repeats>> {
-    (!reader.human).then(|| feedback::repeats(&store.db(), &link.location.session)).transpose()
+fn hidden_feedback(store: &Store, reader: &Actor) -> Res<Option<transcripts::Hidden>> {
+    (!reader.human).then(|| Ok(transcripts::Hidden::new(feedback::repeats(&store.db())?))).transpose()
 }
 
 pub(crate) struct Sessions {
@@ -160,7 +160,7 @@ impl Sessions {
             });
         };
         let mut file = self.home.as_ref().and_then(|home| link.location.open(home).ok()).ok_or_else(|| not_found("Transcript"))?;
-        let outline = Outline { args: &args, username, link_id: &link.id, feedback: hidden_feedback(store, &actor, &link)? };
+        let outline = Outline { args: &args, username, link_id: &link.id, hidden: hidden_feedback(store, &actor)? };
         let answer = match op {
             "session.read" => transcripts::read(&mut file, &outline),
             "session.entry" => transcripts::entry(&mut file, &outline),
@@ -224,7 +224,7 @@ impl Sessions {
         let selected = unique_match.or_else(|| (covering.len() == 1 && !unavailable).then(|| &covering[0]));
         if let Some((link, anchor)) = selected {
             let mut file = link.location.open(home).map_err(|_| not_found("Transcript"))?;
-            let outline = Outline { args, username: &moment.username, link_id: &link.id, feedback: hidden_feedback(store, &actor, &link)? };
+            let outline = Outline { args, username: &moment.username, link_id: &link.id, hidden: hidden_feedback(store, &actor)? };
             let page = transcripts::around(&mut file, *anchor, &outline)?;
             if load(store, moment.user, Some(&link.id))?.is_none() {
                 return Err(changed());

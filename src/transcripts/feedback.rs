@@ -1,67 +1,79 @@
-//! Keep feedback out of the logs that agents read. An entry disappears without a mark,
-//! because a mark would tell the subject that feedback exists.
-use std::collections::{HashMap, HashSet};
+//! Keep feedback out of the logs that agents read.
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Entry, sha};
+use super::Entry;
 
 /// A command, a script or an HTTP path that sends feedback, also with options in between.
-static SEND: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r#"(?-u:\b)feedback["'\\,. \t\r\n]+(?:-[^ \t\r\n]+[ \t\r\n]+(?:[^ \t\r\n]+[ \t\r\n]+)?){0,4}["']?send(?-u:\b)"#).unwrap());
+static SEND: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?:\\*"[^"]*"|'[^']*'|[^ \t\r\n"'])+"#;
+    Regex::new(&format!(r#"(?-u:\b)feedback["'\\,. \t\r\n]+(?:-{value}[ \t\r\n]+(?:{value}[ \t\r\n]+)?){{0,4}}["']?send(?-u:\b)"#)).unwrap()
+});
 static STORED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""feedback\\*"[ \t\r\n]*:[ \t\r\n]*\\*"stored"#).unwrap());
-static ESCAPED_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+[nrt]").unwrap());
+static ESCAPED_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+n").unwrap());
+static ESCAPED_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+[rt]").unwrap());
 
 const RUN: usize = 8;
-/// One or two words say nothing on their own, and hiding them would hide ordinary work.
-const SHORTEST: usize = 3;
+/// Fewer words say nothing on their own, and hiding them would hide ordinary work.
+const SHORTEST_TEXT: usize = 3;
+const SHORTEST_LINE: usize = 4;
+
+/// FNV-1a. The database keeps these hashes, so they must not change between versions.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100_0000_01b3)
+}
+
+/// The hash of each word, by line. A path or a link is one word. Numbers and marks at the
+/// start of a line do not count: a tool can add them, and a list or a heading has them.
+fn lines(text: &str) -> Vec<Vec<u64>> {
+    let text = ESCAPED_LINE.replace_all(text, "\n");
+    let text = ESCAPED_SPACE.replace_all(&text, " ").replace("://", "/");
+    text.lines().map(|line| {
+        line.trim_start_matches(|c: char| !c.is_alphabetic())
+            .split(|c: char| !c.is_alphanumeric() && !"/._-@~%#".contains(c))
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric())).filter(|word| !word.is_empty())
+            .map(|word| word.chars().flat_map(char::to_lowercase).fold(SEED, |hash, c| mix(hash, c.into()))).collect()
+    }).collect()
+}
+
+fn runs(words: &[u64], run: usize) -> impl Iterator<Item = u64> + '_ {
+    words.windows(run).map(|words| words.iter().fold(SEED, |hash, word| mix(hash.rotate_left(23), *word)))
+}
 
 /// Hashes of the word runs in feedback, by the number of words in a run.
-#[derive(Default)]
-pub(crate) struct Repeats(HashMap<usize, HashSet<[u8; 8]>>);
-
-fn words(text: &str) -> Vec<String> {
-    ESCAPED_SPACE.replace_all(text, " ").split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty())
-        .map(str::to_lowercase).collect()
-}
-
-fn hashes(words: &[String], run: usize) -> impl Iterator<Item = [u8; 8]> + '_ {
-    words.windows(run).map(|words| *sha(&words.join(" ")).first_chunk().expect("a digest has 32 bytes"))
-}
+#[derive(Clone, Default)]
+pub(crate) struct Repeats(BTreeMap<usize, HashSet<u64>>);
 
 impl Repeats {
-    /// The length of a run, and then the hash of each run. Shorter text is one run.
+    /// For each run its length and its hash: runs of eight words, shorter lines, and a shorter text.
     pub fn fingerprint(text: &str) -> Vec<u8> {
-        let words = words(text);
-        let run = words.len().min(RUN);
-        if run < SHORTEST {
-            return Vec::new();
-        }
-        std::iter::once(run as u8).chain(hashes(&words, run).flatten()).collect()
+        let lines = lines(text);
+        let words = lines.concat();
+        let mut found: Vec<(usize, u64)> = runs(&words, RUN).map(|hash| (RUN, hash)).collect();
+        let short = lines.iter().filter(|line| line.len() >= SHORTEST_LINE).chain((words.len() >= SHORTEST_TEXT).then_some(&words));
+        found.extend(short.filter(|words| words.len() < RUN).flat_map(|words| runs(words, words.len()).map(|hash| (words.len(), hash))));
+        found.into_iter().flat_map(|(run, hash)| std::iter::once(run as u8).chain(hash.to_le_bytes())).collect()
     }
 
     pub fn add(&mut self, fingerprint: &[u8]) {
-        if let Some((run, hashes)) = fingerprint.split_first() {
-            self.0.entry(usize::from(*run)).or_default().extend(hashes.as_chunks().0);
+        for [run, hash @ ..] in fingerprint.as_chunks::<9>().0 {
+            self.0.entry(usize::from(*run)).or_default().insert(u64::from_le_bytes(*hash));
         }
-    }
-
-    fn found_in(&self, text: &str) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        let words = words(text);
-        self.0.iter().any(|(run, known)| hashes(&words, *run).any(|hash| known.contains(&hash)))
     }
 
     /// Whether an entry, before any secret is replaced, sends feedback or repeats it.
     pub(super) fn hides(&self, entry: &Entry) -> bool {
         match entry.kind {
-            "call" if SEND.is_match(&entry.text) => true,
-            "result" if STORED.is_match(&entry.text) => true,
-            _ => self.found_in(&entry.text),
+            "call" if SEND.is_match(&entry.text) => return true,
+            "result" if STORED.is_match(&entry.text) => return true,
+            _ if self.0.is_empty() => return false,
+            _ => {}
         }
+        let words = lines(&entry.text).concat();
+        self.0.iter().any(|(run, known)| runs(&words, *run).any(|hash| known.contains(&hash)))
     }
 }
 
@@ -86,6 +98,9 @@ mod tests {
             "lalia feedback \\\n  send hermes-1 Good",
             r#"["lalia", "feedback", "send", "hermes-1"]"#,
             "curl http://127.0.0.1:1/api/v1/feedback.send -d @note",
+            r#"lalia feedback --timeout=5 --idempotency-key "my key" send hermes-1 ok"#,
+            r#"{"script":"lalia feedback --idempotency-key \"my key\" send hermes-1 ok"}"#,
+            "lalia feedback --idempotency-key='my key' send hermes-1 ok",
         ] {
             assert!(repeats.hides(&entry("call", call)), "{call}");
         }
@@ -107,5 +122,29 @@ mod tests {
         ] {
             assert!(!repeats.hides(&entry(kind, other)), "{other}");
         }
+    }
+
+    #[test]
+    fn finds_a_copy_of_short_lines_and_counts_a_path_as_one_word() {
+        let mut repeats = Repeats::default();
+        repeats.add(&Repeats::fingerprint("# Hermes\n- never runs the program\n- finds zeppelin errors early\n1. good\n"));
+        for copy in [
+            "     1\t# Hermes\n     2\t- never runs the program\n     3\t- finds zeppelin errors early",
+            "1→# Hermes\n2→- never runs the program",
+            "note.md:3:- finds zeppelin errors early",
+            "* Finds zeppelin errors early",
+            r##"{"content":"# Hermes\n- never runs the program\n"}"##,
+        ] {
+            assert!(repeats.hides(&entry("result", copy)), "{copy}");
+        }
+        assert!(!repeats.hides(&entry("result", "# Hermes\n- good")));
+
+        let path = "/srv/work/demo/worktrees/lalia-engineer-7/src/store/mod.rs";
+        let link = "https://example.org/demo/lalia/pull/50/files/src/store/mod.rs";
+        repeats.add(&Repeats::fingerprint(&format!("Sloppy change in `{path}`, see {link}.")));
+        for work in [format!("grep -n fn {path}"), format!("{path}:12: fn open()"), format!("I read {link} now.")] {
+            assert!(!repeats.hides(&entry("call", &work)), "{work}");
+        }
+        assert!(repeats.hides(&entry("text", &format!("sloppy change in {path} see {link}"))));
     }
 }

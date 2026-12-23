@@ -4,7 +4,7 @@ use super::*;
 use crate::transcripts::Repeats;
 
 pub(super) fn send(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    // The author's log can show the answer to other agents, so errors do not repeat the arguments.
+    // A log can show the answer to other agents, so errors do not repeat the arguments.
     let (subject, human): (i64, bool) = ctx.tx
         .query_row("SELECT id, kind = 'human' FROM users WHERE name = ?1", [args.str("username").trim_start_matches('@')], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?.ok_or_else(|| not_found("The agent"))?;
@@ -41,7 +41,7 @@ pub(super) fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         })))
 }
 
-/// The fingerprint stays, because the author's log still has the text.
+/// The fingerprint stays, because a log can still have the text.
 pub(super) fn redact(ctx: &mut Ctx, id: i64) -> Res<Value> {
     let subject: i64 = ctx.tx.query_row("SELECT subject_id FROM feedback WHERE id = ?1", [id], |r| r.get(0))
         .optional()?.ok_or_else(|| not_found(format!("The feedback {id}")))?;
@@ -59,12 +59,11 @@ fn announce(ctx: &mut Ctx, subject: i64) -> Res<()> {
     Ok(())
 }
 
-/// What the authors in one harness session wrote. A log can hold the work of several
-/// accounts: an agent that registered again, or a main agent and its subagents.
-pub(crate) fn repeats(db: &Connection, session: &str) -> Res<Repeats> {
-    let mut query = db.prepare_cached("SELECT fingerprint FROM feedback WHERE author_id IN (SELECT user_id FROM transcript_links WHERE session = ?1)")?;
+/// What all authors wrote. A log can hold the work of an account that has no link to it.
+pub(crate) fn repeats(db: &Connection) -> Res<Repeats> {
+    let mut query = db.prepare_cached("SELECT fingerprint FROM feedback")?;
     let mut repeats = Repeats::default();
-    for fingerprint in query.query_map([session], |r| r.get::<_, Vec<u8>>(0))? {
+    for fingerprint in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
         repeats.add(&fingerprint?);
     }
     Ok(repeats)

@@ -892,7 +892,7 @@ fn agents_do_not_see_feedback_in_a_log() {
         out.out
     };
     call(&["init", "owner"]);
-    for role in ["atlas", "hermes"] {
+    for role in ["atlas", "hermes", "maker"] {
         call(&["auth", "register", role, "--model", "unknown"]);
     }
     let line = |role: &str, block: Value| json!({
@@ -912,6 +912,9 @@ fn agents_do_not_see_feedback_in_a_log() {
     let text = "The subject finds zeppelin errors early, but does not run the program before the handover.";
     let sent = call(&["--as", "atlas-1", "feedback", "send", "hermes-1", text]);
     assert_eq!(sent["feedback"], "stored");
+    let list = "# Hermes\n- never runs the program\n- answers each question late\n";
+    // This account has no link to the log, for example because it is a subagent.
+    call(&["--as", "maker-1", "feedback", "send", "hermes-1", list]);
     let lines = [
         line("assistant", json!({ "type": "text", "text": "Before: I answered the feedback on the pull request." })),
         line("assistant", json!({ "type": "thinking", "thinking": format!("I want to say: {text}") })),
@@ -923,6 +926,9 @@ fn agents_do_not_see_feedback_in_a_log() {
         result("t3", r#"{"error":{"code":"RATE_LIMITED","message":"hermes-1"}}"#),
         tool("t4", "mcp__opencode__action", json!({ "action": "shell printf %s \"$TEXT\" | lalia feedback send hermes-1 --body-file -" })),
         result("t4", &sent.to_string()),
+        line("assistant", json!({ "type": "thinking", "thinking": list })),
+        tool("t5", "Read", json!({ "file_path": "/tmp/about-hermes-1.md" })),
+        result("t5", "     1\t# Hermes\n     2\t- never runs the program\n     3\t- answers each question late"),
         line("assistant", json!({ "type": "text", "text": "After: the work continues." })),
     ];
     let start = fs::metadata(&log).unwrap().len();
@@ -942,25 +948,28 @@ fn agents_do_not_see_feedback_in_a_log() {
     let draft: Value = serde_json::from_str(&lines[2]).unwrap();
     let at = draft["timestamp"].as_str().unwrap();
     for who in ["hermes-1", "atlas-1"] {
-        for page in [read(who, &["--after", &after]), read(who, &["--limit", "2"]), read(who, &["--after", &after, "--limit", "2"])] {
-            let shown: Vec<_> = page["data"].as_array().unwrap().iter().map(|entry| &entry["text"].as_str().unwrap()[..6]).collect();
-            assert_eq!(shown, ["Before", "After:"], "{page}");
+        for page in [read(who, &[]), read(who, &["--limit", "2"]), read(who, &["--after", &after, "--limit", "2"])] {
+            assert!(!page.to_string().contains("hermes-1") && !page.to_string().contains("zeppelin"), "{page}");
         }
+        let page = read(who, &["--after", &after, "--limit", "32"]);
+        let shown: Vec<_> = page["data"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap()).collect();
+        assert_eq!(shown.len(), lines.len(), "no entry disappears");
+        assert!(shown[0].starts_with("Before") && shown[lines.len() - 1].starts_with("After:"));
+        assert!(shown[1..lines.len() - 1].iter().all(|text| *text == "This entry is hidden."), "{page}");
         for query in ["zeppelin", "hermes-1", "feedback send", "stored"] {
             assert_eq!(read(who, &["--text", query])["data"], json!([]), "{query}");
         }
         for id in &hidden {
             let entry = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", id]);
-            let none = run(&["--as", who, "session", "entry", "atlas-1", "--link-id", &link, "--id", &format!("{after}9")]);
-            assert_eq!((entry.code, &entry.err), (5, &none.err), "a hidden entry looks like a missing one");
+            assert_eq!((&entry.out["kind"], &entry.out["text"]), (&json!("hidden"), &json!("This entry is hidden.")));
         }
         let around = call(&["--as", who, "session", "around", "--username", "atlas-1", "--at", at, "--limit", "16"]);
         assert_eq!(around["state"], "ok", "{around}");
-        assert!(around.to_string().contains("After: the work"));
+        assert!(around["page"]["data"].as_array().unwrap().iter().any(|entry| entry["id"] == around["page"]["anchor"]));
         assert!(!around.to_string().contains("hermes-1") && !around.to_string().contains("zeppelin"), "{around}");
     }
     // A human administrator can read feedback, and sees the complete log.
-    assert_eq!(read("owner", &["--after", &after])["data"].as_array().unwrap().len(), lines.len());
+    assert_eq!(read("owner", &["--after", &after, "--limit", "32"])["data"].as_array().unwrap().len(), lines.len());
     // After a redaction the log still has the text, so it stays hidden.
     call(&["--as", "owner", "admin", "redact", "feedback", "1"]);
     assert_eq!(read("hermes-1", &["--text", "zeppelin"])["data"], json!([]));
