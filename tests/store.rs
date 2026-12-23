@@ -93,7 +93,8 @@ ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN arch
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_AGENT_FIELDS: &str = "DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
     DROP INDEX transcript_links_session; ALTER TABLE transcript_links DROP COLUMN started_by;
-    ALTER TABLE users DROP COLUMN model; ALTER TABLE sessions DROP COLUMN last_command_at;";
+    ALTER TABLE users DROP COLUMN model; ALTER TABLE sessions DROP COLUMN last_command_at;
+    ALTER TABLE columns DROP COLUMN finished;";
 const PERMANENT_TEXT: &str = include_str!("../src/store/migrations/0010_permanent_text.sql");
 
 fn legacy_message(world: &World, changes: &str) {
@@ -698,7 +699,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1231,6 +1232,34 @@ fn upgrading_preserves_cached_column_and_board_results() {
     assert_eq!(atlas.ok("board.create", create), board);
     assert_eq!(atlas.ok("column.update", rename), column);
     assert_eq!(atlas.ok("board.view", json!({ "board": "Launch" }))["columns"][0]["name"], "Check");
+}
+
+#[test]
+fn finished_work_follows_explicit_column_marks() {
+    let w = World::new("finished");
+    let atlas = w.agent("atlas");
+    let hermes = w.agent("hermes");
+    assert_eq!(atlas.err("board.create", json!({"name":"Launch","finished_columns":["Missing"]})).code, "INVALID_INPUT");
+    let board = atlas.ok("board.create", json!({
+        "name":"Launch", "columns":["Done","Check","Archive"], "finished_columns":["check","Archive"]
+    }));
+    assert_eq!(board["columns"].as_array().unwrap().iter().map(|c| c["finished"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true, true]);
+    let open = atlas.ok("ticket.create", json!({"board":"Launch","title":"Parcel open"}));
+    let finished = atlas.ok("ticket.create", json!({"board":"Launch","column":"Check","title":"Parcel checked"}));
+    atlas.ok("ticket.comment", json!({"id":finished["id"],"body":"Parcel comment"}));
+    assert_eq!(open["finished"], false, "a name has no special meaning");
+    assert_eq!(finished["finished"], true);
+    let check = finished["column_id"].clone();
+    assert_eq!(hermes.err("column.update", json!({"id":check,"finished":false})).code, "FORBIDDEN");
+    let open_list = atlas.ok("ticket.list", json!({"board":"Launch","finished":false}));
+    assert_eq!(open_list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(open_list["data"][0]["id"], open["id"]);
+    let search = atlas.ok("search", json!({"query":"Parcel","finished":true}));
+    assert_eq!(search["data"].as_array().unwrap().len(), 2);
+    assert!(search["data"].as_array().unwrap().iter().all(|hit| hit["ticket_id"] == finished["id"]));
+    assert_eq!(atlas.ok("column.update", json!({"id":check,"finished":false}))["finished"], false);
+    assert_eq!(atlas.ok("ticket.view", json!({"id":finished["id"]}))["finished"], false);
+    assert_eq!(atlas.ok("ticket.move", json!({"id":open["id"],"column":"Archive"}))["finished"], true);
 }
 
 #[test]

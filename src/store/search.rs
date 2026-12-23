@@ -8,7 +8,8 @@ const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, documents_fts.content
     LEFT JOIN channels c ON c.id = m.channel_id
     LEFT JOIN comments k ON d.kind = 'comment' AND k.id = d.item_id
     LEFT JOIN tickets t ON t.id = CASE d.kind WHEN 'ticket' THEN d.item_id WHEN 'comment' THEN k.ticket_id END
-    LEFT JOIN boards b ON b.id = t.board_id";
+    LEFT JOIN boards b ON b.id = t.board_id
+    LEFT JOIN columns tc ON tc.id = t.column_id";
 
 fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     let mut filter = Filter::default();
@@ -18,7 +19,7 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     if let Some(author) = args.opt("author") {
         filter.and("d.author_id = ?", ctx.user_id(author)?);
     }
-    let ticket_scope = ["board", "ticket", "column", "assignee", "tags"].iter().any(|name| args.0.contains_key(*name));
+    let ticket_scope = ["board", "ticket", "column", "assignee", "tags", "finished"].iter().any(|name| args.0.contains_key(*name));
     let channel = args.opt("channel").map(|name| ctx.container("channels", name)).transpose()?;
     if let Some(channel) = channel {
         if !ticket_scope { filter.raw("d.kind = 'message'"); }
@@ -38,6 +39,9 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     }
     if let Some(assignee) = args.opt("assignee") {
         filter.and("(d.kind = 'message' OR t.assignee_id = ?)", ctx.user_id(assignee)?);
+    }
+    if let Some(finished) = args.opt_bool("finished") {
+        filter.and("(d.kind = 'message' OR tc.finished = ?)", finished);
     }
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("(d.kind = 'message' OR EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?))", tag.to_owned());

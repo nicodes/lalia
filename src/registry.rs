@@ -22,6 +22,7 @@ pub enum Kind {
     Ids,
     Int(i64, i64),
     Flag,
+    Bool,
     Csv,
     Tags,
     Choices(&'static [&'static str]),
@@ -213,6 +214,10 @@ fn ranged(own: Vec<Param>) -> Vec<Param> {
     paged(all)
 }
 
+fn finished_filter() -> Param {
+    opt("finished", Kind::Bool, "Only finished tickets (true) or open tickets (false)")
+}
+
 pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     use Auth::{Admin, None as Anyone, User};
     use Effect::*;
@@ -327,15 +332,18 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("message view", User, Read, vec![id("Message ID")], "message", "Show one message in full"),
         cmd("message search", User, Read, ranged(vec![pos("query", Line(300), "Words that must all appear"), channel_filter(), author()]), "page<hit>", "Search messages"),
         // Boards
-        cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done")], "board", "Create a board"),
+        cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done"),
+            opt("finished_columns", Csv, "Names of finished columns; by default all columns are open")], "board", "Create a board"),
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
         cmd("board archive", User, Write, vec![board()], "board", "Make a board and its tickets read-only (creator or administrator)"),
         cmd("board restore", User, Write, vec![board()], "board", "Reopen an archived board (creator or administrator)"),
-        cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board"), opt("description", Line(300), "What belongs in this column")], "column", "Add a column at the end (board creator or administrator)"),
+        cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board"), opt("description", Line(300), "What belongs in this column"),
+            opt("finished", Bool, "Whether tickets in this column are finished")], "column", "Add a column at the end (board creator or administrator)"),
         cmd("column list", User, Read, vec![board()], "page<column>", "List a board's columns in order"),
-        cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it")], "column", "Give a name, description or both (board creator or administrator)"),
+        cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it"),
+            opt("finished", Bool, "Mark or unmark the column as finished")], "column", "Change a column (board creator or administrator)"),
         cmd("column move", User, Write, vec![id("Column ID"), need("position", Int(0, 1000), "0 is leftmost")], "column", "Reorder a column (board creator or administrator)"),
         cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Column name or ID on the same board; required when tickets remain")], "board", "Remove a column other than the last (board creator or administrator)"),
         // Tickets
@@ -348,7 +356,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             Param { required: false, ..board() }, opt("column", Line(80), "Column name or ID; requires a board"),
             opt("assignee", Line(33), "Assigned to this user"), opt("unassigned", Flag, "Only tickets with no assignee"),
             opt("tags", Tags, "Only tickets with all of these tags"),
-            opt("archived", Flag, "Only individually archived tickets"), author(),
+            opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and up to five newest comment previews"),
         cmd("ticket work view", User, Read, vec![id("Ticket ID")], "ticket_work", "Show the ticket's branch or pull request and resolve the current local commit"),
@@ -369,7 +377,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket comments", User, Read, ranged(vec![id("Ticket ID"), author()]), "page<comment>", "List comments (CLI: newest first; use --order asc for oldest)"),
         cmd("comment view", User, Read, vec![id("Comment ID")], "comment", "Show one ticket comment in full"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
-        cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
+        cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author(), finished_filter()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
         cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify the assignee if it is someone else"),
         cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
@@ -406,7 +414,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
         ], "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket or channel"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
-            opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter()], ticket_filters().into()].concat()), "page<hit>",
+            opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
         // Administration
         cmd("admin user suspend", Admin, Credential, vec![name("username", "Who")], "user", "Block an account and end its sessions; its name and inbox are kept"),
@@ -456,10 +464,10 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~")]),
     ("move_note", &[("comment_id", "integer~"), ("notified", "[string]~"), ("notified_online", "[string]~"), ("unresolved_mentions", "[string]~"),
         ("undeliverable_mentions", "[string]~"), ("delivery_hint", "string~")]),
-    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer")]),
+    ("column", &[("id", "integer"), ("board_id", "integer"), ("name", "string"), ("description", "string"), ("position", "integer"), ("ticket_count", "integer"), ("archived_count", "integer"), ("finished", "boolean")]),
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignee", "string?"), ("created_by", "string"), ("finished", "boolean"),
         ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("command", "string~")]),
@@ -568,7 +576,10 @@ impl Args {
         self.opt_int("id").unwrap_or_default()
     }
     pub fn flag(&self, name: &str) -> bool {
-        self.0.get(name).and_then(Value::as_bool).unwrap_or(false)
+        self.opt_bool(name).unwrap_or(false)
+    }
+    pub fn opt_bool(&self, name: &str) -> Option<bool> {
+        self.0.get(name).and_then(Value::as_bool)
     }
     pub fn list(&self, name: &str) -> Option<Vec<&str>> {
         self.0.get(name)?.as_array().map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -660,6 +671,7 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         }
         Kind::Int(min, max) => value.as_i64().filter(|n| (min..=max).contains(n)).map(Value::from).ok_or_else(|| bad(&format!("a whole number from {min} to {max}"))),
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
+        Kind::Bool => value.as_bool().or_else(|| text?.parse().ok()).map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
         Kind::Csv | Kind::Choices(_) | Kind::Tags => {
             let mut items: Vec<String> = match &value {
@@ -781,6 +793,7 @@ fn describe(c: &Command) -> Value {
             Kind::Ids => ("list", json!({ "separator": ",", "items": { "type": "integer", "minimum": 1 } })),
             Kind::Int(min, max) => ("integer", json!({ "minimum": min, "maximum": max })),
             Kind::Flag => ("boolean", json!({ "default": false })),
+            Kind::Bool => ("boolean", json!({})),
             Kind::Csv => ("list", json!({ "separator": "," })),
             Kind::Tags => ("list", json!({ "separator": ",", "item_pattern": "^[a-z0-9][a-z0-9.:_/-]{0,39}$", "normalization": "trim and lowercase" })),
             Kind::Choices(o) => ("list", json!({ "separator": ",", "values": o })),
