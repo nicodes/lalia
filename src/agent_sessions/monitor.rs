@@ -56,8 +56,9 @@ impl Monitor {
                 if let Some(creator) = creator.filter(|_| !account.has_creator) {
                     creators.push((account.user, link, creator));
                 }
-                if let Some(model) = model.filter(|_| !account.has_model) {
-                    models.entry(account.user).or_insert(model);
+                // A program that only mirrors a session gives the model of its own agent.
+                if let Some(model) = model.filter(|_| !account.has_model && account.links[0].id == link.id) {
+                    models.insert(account.user, model);
                 }
             }
         }

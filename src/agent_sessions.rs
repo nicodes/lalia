@@ -34,6 +34,10 @@ struct Pending {
     /// The login that asked. If it ends, the link does not happen. A registration has
     /// none: nobody asked, so its link never takes the session of another account.
     login: Option<i64>,
+    /// The program that the agent runs in, if its shell said so. Then a code in another
+    /// program only counts if that program mirrors the session. If its own tool printed
+    /// the code, that is the log of the agent that started this one.
+    program: Option<&'static str>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -194,8 +198,9 @@ impl Sessions {
     fn link(&self, store: &Store, user: i64, login: Option<i64>, program: Option<&str>, session: Option<&str>) -> Res<(String, Option<Linked>)> {
         let issued = Utc::now();
         let mut linked = None;
+        let known = program.and_then(|key| self.program(key));
         if let Some(session) = session {
-            let program = program.and_then(|key| self.program(key))
+            let program = known
                 .ok_or_else(|| invalid("Lalia does not know this program.").with("argument", "program"))?;
             linked = Some(if !program.confirm(session) {
                 Linked::Unknown
@@ -207,7 +212,7 @@ impl Sessions {
         }
         let code = secret();
         if linked != Some(Linked::Taken) {
-            self.pending.lock().expect("session links mutex").insert(user, Pending { code: code.clone(), issued, login });
+            self.pending.lock().expect("session links mutex").insert(user, Pending { code: code.clone(), issued, login, program: known.map(|program| program.key()) });
         }
         Ok((code, linked))
     }
@@ -308,10 +313,11 @@ impl Sessions {
         let first_record = DateTime::from_timestamp_millis(first.timestamp_millis()).expect("valid issuance time");
         let mut matches = HashMap::<(i64, &str), HashSet<Session>>::new();
         for program in &self.programs {
-            let complete = program.find_codes(since, first_record, &mut |Found { session, code, at }| {
+            let complete = program.find_codes(since, first_record, &mut |Found { session, code, at, own_tool }| {
                 if let Some((user, p)) = active.get(&code)
                     && at.timestamp_millis() >= p.issued.timestamp_millis()
                     && at.timestamp_millis() < (p.issued + DISCOVERY_WINDOW).timestamp_millis()
+                    && !(own_tool && p.program.is_some_and(|key| key != program.key()))
                 {
                     matches.entry((*user, program.key())).or_default().insert(session);
                 }
@@ -405,6 +411,29 @@ mod tests {
         fs::remove_file(parent).unwrap();
         sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
         assert!(list(&store, user, None).unwrap().is_empty(), "an ambiguous code cannot later be replayed");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_log_of_an_agent_that_only_started_another_program_is_not_linked() {
+        let home = std::env::temp_dir().join(format!("lalia-started-{}", secret()));
+        let project = home.join(".claude/projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        let store = Store::open(&home.join("store.db")).unwrap();
+        let sessions = Sessions::new(Some(&home));
+        // No OpenCode answers here. The code alone must not lead to the wrong log.
+        for (name, result, links) in [("shell", json!({ "stdout": "", "stderr": "" }), 0), ("mirror", json!("text of a plugin"), 1)] {
+            let user = store.register(name, false).unwrap().user["id"].as_i64().unwrap();
+            let (code, linked) = sessions.register(&store, user, "opencode", Some("ses_demo")).unwrap();
+            assert!(!linked);
+            let issued = sessions.pending.lock().unwrap()[&user].issued;
+            let record = json!({ "type": "user", "timestamp": stamp(issued), "toolUseResult": result, "message": { "content": [
+                { "type": "tool_result", "tool_use_id": "tool", "content": json!({ "link_code": code }).to_string() }] } });
+            fs::write(project.join(format!("{name}.jsonl")), format!("{record}\n")).unwrap();
+            sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
+            assert_eq!(list(&store, user, None).unwrap().len(), links, "{name}");
+        }
         drop(store);
         fs::remove_dir_all(home).unwrap();
     }

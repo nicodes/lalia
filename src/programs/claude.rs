@@ -43,8 +43,8 @@ impl Program for Claude {
     fn find_codes(&self, since: SystemTime, first: DateTime<Utc>, found: &mut dyn FnMut(Found)) -> bool {
         let mut complete = true;
         candidates(&self.home, since, |location, mut file| match codes(&mut file, first) {
-            Ok(codes) => for (code, at) in codes {
-                found(Found { session: location.session(&file), code, at });
+            Ok(codes) => for (code, at, own_tool) in codes {
+                found(Found { session: location.session(&file), code, at, own_tool });
             },
             Err(_) => complete = false,
         });
@@ -166,7 +166,7 @@ fn candidates(home: &Path, since: SystemTime, mut visit: impl FnMut(Location, Fi
 
 /// Search a file's recent append-only records for link codes in successful tool
 /// results. Normal prompts, assistant text and quoted JSON do not count.
-fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateTime<Utc>)>> {
+fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateTime<Utc>, bool)>> {
     let len = file.metadata()?.len();
     let start = len.saturating_sub(LINK_SCAN_BYTES);
     file.seek(SeekFrom::Start(start))?;
@@ -184,6 +184,8 @@ fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateT
             continue;
         }
         let Some(at) = timestamp(&line).filter(|at| *at >= since) else { continue };
+        // The tools of a plugin, which can stand for another program, leave a text or a list.
+        let own_tool = line["toolUseResult"].is_object();
         for block in line["message"]["content"].as_array().into_iter().flatten()
             .filter(|b| b["type"] == "tool_result" && b["is_error"] != true)
         {
@@ -191,7 +193,7 @@ fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(String, DateT
                 if let Ok(Value::Object(value)) = serde_json::from_str(output.trim())
                     && let Some(code) = value.get("link_code").and_then(Value::as_str).filter(|s| s.len() == 35)
                 {
-                    found.push((code.into(), at));
+                    found.push((code.into(), at, own_tool));
                 }
             }
         }

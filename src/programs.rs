@@ -43,6 +43,8 @@ pub(crate) struct Found {
     pub session: Session,
     pub code: String,
     pub at: DateTime<Utc>,
+    /// A tool of the program itself printed it, and not another program that it mirrors.
+    pub own_tool: bool,
 }
 
 /// What a program says about a session now. Each part can be unknown.
