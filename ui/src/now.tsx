@@ -15,15 +15,18 @@ export function NowPage() {
   const agents = () => users().filter((u) => u.kind === "agent" && !u.suspended);
   const tickets = live(() => 1, () => all<Ticket>("ticket.list", { finished: false }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   /** The open tickets of each agent, the last changed first. */
-  const assigned = createMemo(() => {
+  const byAgent = (names: (t: Ticket) => string[]) => createMemo(() => {
     const map = new Map<string, Ticket[]>();
-    for (const t of (tickets.value() ?? []).toSorted((a, b) => b.updated_at.localeCompare(a.updated_at))) if (t.assignee) map.set(t.assignee, [...(map.get(t.assignee) ?? []), t]);
+    for (const t of (tickets.value() ?? []).toSorted((a, b) => b.updated_at.localeCompare(a.updated_at))) for (const n of names(t)) map.set(n, [...(map.get(n) ?? []), t]);
     return map;
   });
+  const assigned = byAgent((t) => t.assignees);
+  const reviewed = byAgent((t) => t.reviewers);
   const by = (state: AgentState) => agents().filter((u) => stateOf(u) === state).toSorted((a, b) => a.username.localeCompare(b.username, undefined, { numeric: true }));
   // An agent with no tickets that has left is done, whatever is still in its inbox.
-  const left = () => by("offline").filter((u) => assigned().has(u.username));
-  const done = () => by("offline").filter((u) => !assigned().has(u.username));
+  const busy = (u: User) => assigned().has(u.username) || reviewed().has(u.username);
+  const left = () => by("offline").filter(busy);
+  const done = () => by("offline").filter((u) => !busy(u));
 
   return (
     <>
@@ -37,7 +40,7 @@ export function NowPage() {
                 <section>
                   <h2><Dot state={state} /> {state[0]!.toUpperCase() + state.slice(1)} <span>{by(state).length}</span></h2>
                   <ul class="agents">
-                    <For each={state === "offline" ? left() : by(state)}>{(u) => <Agent user={u} assigned={assigned().get(u.username) ?? []} />}</For>
+                    <For each={state === "offline" ? left() : by(state)}>{(u) => <Agent user={u} assigned={assigned().get(u.username) ?? []} reviewed={reviewed().get(u.username) ?? []} />}</For>
                   </ul>
                   <Show when={state === "offline" && done().length}>
                     <details class="quiet-fold">
@@ -60,7 +63,10 @@ export function NowPage() {
   );
 }
 
-function Agent(props: { user: User; assigned: Ticket[] }) {
+function Agent(props: { user: User; assigned: Ticket[]; reviewed: Ticket[] }) {
+  const { users } = useSession();
+  /** Its tickets that no other assignee can go on with now. */
+  const alone = () => props.assigned.filter((t) => !t.assignees.some((n) => n !== props.user.username && users().some((u) => u.username === n && u.online)));
   const last = live(() => props.user.username, (username) => call<Page<Activity>>("user.activity", { username, limit: 1 }), tells);
   const state = () => stateOf(props.user);
   const slow = () => !!props.user.oldest_unread_at && now() - Date.parse(props.user.oldest_unread_at) > PATIENCE;
@@ -73,19 +79,22 @@ function Agent(props: { user: User; assigned: Ticket[] }) {
         <Show when={state() === "offline"} fallback={
           <Show when={last.value()?.data[0]}>{(a) => <small class="line">{a().type === "message" ? <>Wrote in #{a().channel}</> : <>Was last on #{a().ticket_id}</>}, <Time at={a().at} /></small>}</Show>
         }><small class="line">Last seen <Show when={props.user.last_seen_at} fallback="never"><Time at={props.user.last_seen_at!} /></Show></small></Show>
-        <Show when={state() === "offline" && props.assigned.length}><p class="warning">Offline, but still has {props.assigned.length === 1 ? "a ticket" : `${props.assigned.length} tickets`}</p></Show>
+        <Show when={state() === "offline" && props.assigned.length}>
+          <Show when={alone().length} fallback={<small class="line">Another assignee is online</small>}><p class="warning">Offline, but still has {alone().length === 1 ? "a ticket" : `${alone().length} tickets`}</p></Show>
+        </Show>
         <Show when={slow()}><p class="warning">{props.user.unread} unread, the oldest from <Time at={props.user.oldest_unread_at!} /></p></Show>
-        <Show when={props.assigned.length}><Assigned tickets={props.assigned} /></Show>
+        <Show when={props.assigned.length}><Tickets tickets={props.assigned} more={`open=1&assignee=${props.user.username}`} /></Show>
+        <Show when={props.reviewed.length}><Tickets tickets={props.reviewed} more={`open=1&reviewer=${props.user.username}`} label="Reviews" /></Show>
       </div>
     </li>
   );
 }
 
-function Assigned(props: { tickets: Ticket[] }) {
+function Tickets(props: { tickets: Ticket[]; more: string; label?: string }) {
   return (
     <ul class="assigned">
-      <For each={props.tickets.slice(0, SHOWN)}>{(t) => <li><A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title}</A> <small>{t.column}</small></li>}</For>
-      <Show when={props.tickets.length > SHOWN}><li><A href={`/tickets?assignee=${props.tickets[0]!.assignee}`}><small>and {props.tickets.length - SHOWN} more</small></A></li></Show>
+      <For each={props.tickets.slice(0, SHOWN)}>{(t) => <li><Show when={props.label}><small>{props.label} </small></Show><A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title}</A> <small>{t.column}</small></li>}</For>
+      <Show when={props.tickets.length > SHOWN}><li><A href={`/tickets?${props.more}`}><small>and {props.tickets.length - SHOWN} more</small></A></li></Show>
     </ul>
   );
 }

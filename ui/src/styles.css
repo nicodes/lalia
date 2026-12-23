@@ -239,6 +239,23 @@ button.quote:hover { border-color: var(--link); }
 .card > a:focus-visible::before { outline: 2px solid var(--link); outline-offset: 1px; }
 .card > a .number { color: var(--soft); font-weight: 400; }
 .crews { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.7rem; margin-top: 0.5rem; }
+/* The agents of a ticket: filled for those who do it, outlined for those who review it */
+.crew { position: relative; display: inline-flex; align-items: center; flex: none; color: var(--soft); font-size: 0.82rem; }
+.crew .avatar { box-shadow: 0 0 0 2px var(--raised); }
+.crew .avatar + .avatar { margin-left: -2px; }
+.crew.reviewers .avatar + .avatar { margin-left: 0; }
+/* The first one lies on top, so that every dot stays in sight. */
+.crew .avatar:nth-of-type(1) { z-index: 3; } .crew .avatar:nth-of-type(2) { z-index: 2; } .crew .avatar:nth-of-type(3) { z-index: 1; }
+.crew .name { min-width: 0; margin-left: 0.65rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crew:has(.name) { flex: 0 1 auto; min-width: 0; }
+.crew .rest { margin-left: 0.4rem; font-weight: 600; }
+.crew .glyph { margin-right: 0.35rem; }
+.reviewers .avatar { background: var(--raised); color: light-dark(oklch(0.45 0.115 var(--hue)), oklch(0.8 0.09 var(--hue))); outline: 1.5px solid currentColor; outline-offset: -1.5px; }
+.crew.reviewers .avatar { width: 22px; height: 22px; font-size: 0.6rem; }
+.crew.reviewers .dot { --size: 9px; }
+.crew-list { display: grid; gap: 0.5rem; }
+.crew-list .person { overflow-wrap: anywhere; }
+.facts .reviewers .avatar { background: var(--paper); }
 .comment-count { display: flex; margin-top: 0.5rem; color: var(--soft); font-size: 0.82rem; }
 .comment-count > span { position: relative; display: inline-flex; align-items: center; gap: 0.3rem; }
 .glyph { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
@@ -268,7 +285,10 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .create .tag-field { flex: 1 1 14rem; max-width: 28rem; }
 .tags-in-use { margin-bottom: 1.4rem; }
 .tags-in-use h2 { margin-bottom: 0.5rem; }
-.rows.tickets li > a { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 13rem); }
+.rows.tickets li > a { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 10rem) 13rem; align-items: center; min-height: 3.2rem; padding-block: 0.4rem; }
+.rows.tickets small { text-align: left; }
+.rows .crews { margin: 0; }
+.create select { flex: 0 1 11.5rem; min-width: 0; }
 .tickets .number { color: var(--soft); font-weight: 400; }
 .tickets small { text-align: right; }
 
@@ -330,7 +350,7 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .rows li + li { border-top: 1px solid var(--line); }
 .rows li > a { display: grid; grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr) auto; gap: 1rem; align-items: baseline; margin-inline: -0.6rem; padding: 0.7rem 0.6rem; border-radius: var(--radius); }
 .rows li > a:hover { background: var(--wash); }
-.rows span { min-width: 0; overflow-wrap: anywhere; color: var(--soft); }
+.rows span:where(:not(.avatar, .avatar *)) { min-width: 0; overflow-wrap: anywhere; color: var(--soft); }
 
 /* One person */
 .person-page { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 270px; min-height: 0; }
@@ -421,7 +441,9 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .bar:has(.primary, .switch + .menu):not(:has(.state)) h1 { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .archived-note { margin-inline: 1rem; }
   .tickets small { text-align: left; }
-  .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }
+  .create select { flex: 1 1 9rem; }
+  .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.4rem; padding-block: 0.7rem; }
+  .rows .tags:empty { display: none; }
   .actions { position: static; align-self: start; opacity: 1; background: none; box-shadow: none; }
   .actions > button { display: none; }
   .message .menu-items { min-width: 11rem; }
@@ -431,8 +453,9 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .column { scroll-snap-align: center; }
   .ticket { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
   .facts { order: -1; }
-  .facts dl { grid-template-columns: auto 1fr; gap: 0.4rem 1rem; align-items: center; margin: 0; }
+  .facts dl { grid-template-columns: auto 1fr; gap: 0.7rem 1rem; align-items: center; margin: 0; }
   .facts dd { margin: 0; }
+  .crew-list { display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem; font-size: 0.92rem; }
   .facts > h2, .history { display: none; }
   .person-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .person-page > .facts { grid-column: 1; max-height: 30dvh; padding: 0.7rem 1rem; border-left: 0; border-bottom: 1px solid var(--line); }
