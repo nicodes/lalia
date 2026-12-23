@@ -158,30 +158,6 @@ fn overdue_subscription_batches_deliver_after_daemon_restart() {
     assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
 }
 
-#[test]
-fn a_subscribers_old_batch_waits_while_their_ticket_is_archived() {
-    let w = World::new("subscription-archived");
-    w.team(&["atlas-1", "hermes-1"]);
-    w.ok(&["--as", "atlas-1", "board", "create", "Tasks", "--columns", "Ready,Review"]);
-    w.ok(&["--as", "atlas-1", "ticket", "create", "Tasks", "--title", "First"]);
-    w.ok(&["--as", "hermes-1", "ticket", "subscribe", "1"]);
-    w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Review"]);
-    w.ok(&["--as", "hermes-1", "ticket", "archive", "1"]);
-    w.ok(&["stop"]);
-    {
-        let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
-        db.execute("UPDATE subscription_batches SET first_at = ?1, due_at = ?1", ["2000-01-01T00:00:00.000Z"]).unwrap();
-    }
-    let while_archived = w.run(&["--as", "hermes-1", "wait", "--type", "subscription", "--timeout", "2"]);
-    assert_eq!(while_archived.err["error"]["code"], "TIMEOUT");
-    w.ok(&["--as", "atlas-1", "ticket", "restore", "1"]);
-    let batch = w.ok(&["--as", "hermes-1", "wait", "--type", "subscription", "--timeout", "10"]);
-    let id = batch["groups"][0]["notifications"][0]["id"].to_string();
-    let full = w.ok(&["--as", "hermes-1", "inbox", "view", &id]);
-    assert_eq!(full["changes"][0]["type"], "moved");
-    assert_eq!(full["changes"][1]["type"], "restored");
-}
-
 struct Listener {
     child: Child,
     lines: Receiver<Value>,

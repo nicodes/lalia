@@ -553,6 +553,7 @@ fn archiving_flushes_another_authors_pending_ticket_change() {
     atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review" }));
     atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
     hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    iris.ok("ticket.subscribe", json!({ "id": 1 }));
     atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
     iris.ok("ticket.archive", json!({ "id": 1 }));
     let inbox = hermes.ok("inbox.list", json!({ "order": "asc", "full": true }));
@@ -562,6 +563,28 @@ fn archiving_flushes_another_authors_pending_ticket_change() {
     assert_eq!(inbox["data"][0]["changes"][0]["type"], "moved");
     assert_eq!(inbox["data"][0]["changes"][1]["actor"], "iris");
     assert_eq!(inbox["data"][0]["changes"][1]["type"], "archived");
+    let own_inbox = iris.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(own_inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(own_inbox["data"][0]["from"], "atlas");
+    assert_eq!(own_inbox["data"][0]["change_count"], 1);
+    assert_eq!(own_inbox["data"][0]["changes"][0]["type"], "moved");
+    assert_eq!(w.store.db().query_row("SELECT count(*) FROM subscription_batches", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn archiving_a_board_delivers_its_pending_ticket_changes() {
+    let w = World::new("subscription-board-archive");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
+    assert!(hermes.inbox().is_empty());
+    atlas.ok("board.archive", json!({ "board": "Tasks" }));
+    let inbox = hermes.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["data"][0]["changes"][0]["data"]["to"], "Review");
+    assert_eq!(w.store.db().query_row("SELECT count(*) FROM subscription_batches", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[test]

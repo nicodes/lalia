@@ -133,10 +133,38 @@ pub(super) fn collect_for_archive(ctx: &Ctx, ticket: i64) -> Res<()> {
     ctx.tx.execute("DELETE FROM subscription_batches WHERE ticket_id = ?1 AND user_id <> ?2", params![ticket, ctx.me.id])?;
     for (user, changes) in pending {
         ctx.tx.execute(
-            "INSERT INTO subscription_batches (ticket_id, author_id, user_id, first_at, due_at, event_ids, archive_notice)
+            "INSERT INTO subscription_batches (ticket_id, author_id, user_id, first_at, due_at, event_ids, archive_flush)
              VALUES (?1, ?2, ?3, ?4, ?4, ?5, 1)",
             params![ticket, ctx.me.id, user, ctx.now, changes],
         )?;
+    }
+    Ok(())
+}
+
+pub(super) enum ArchiveScope {
+    Ticket(i64),
+    Board(i64),
+}
+
+/// Flush older changes at the archive boundary. If delivery is limited, the
+/// worker can still retry these batches after the scope becomes read-only.
+pub(super) fn flush_on_archive(ctx: &mut Ctx, scope: ArchiveScope) -> Res<()> {
+    let (ticket, board) = match scope {
+        ArchiveScope::Ticket(ticket) => (Some(ticket), None),
+        ArchiveScope::Board(board) => (None, Some(board)),
+    };
+    let batches: Vec<(i64, i64, i64, String)> = ctx.tx.prepare_cached(
+        "SELECT p.ticket_id, p.author_id, p.user_id, b.name
+         FROM subscription_batches p JOIN tickets t ON t.id = p.ticket_id JOIN boards b ON b.id = t.board_id
+         WHERE p.archive_flush = 0 AND (?1 IS NULL OR p.ticket_id = ?1) AND (?2 IS NULL OR b.id = ?2)
+         ORDER BY p.first_at, p.ticket_id, p.author_id, p.user_id",
+    )?.query_map(params![ticket, board], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (ticket, author, user, board) in batches {
+        ctx.tx.execute("UPDATE subscription_batches SET archive_flush = 1 WHERE ticket_id = ?1 AND author_id = ?2 AND user_id = ?3",
+            params![ticket, author, user])?;
+        let source = json!({ "kind": "ticket", "id": ticket, "board": board });
+        ctx.events.extend(deliver_batch(ctx.store, ctx.tx, ctx.time, author, user, source)?);
     }
     Ok(())
 }
@@ -152,7 +180,7 @@ fn deliver_batch(store: &Store, tx: &Transaction, time: DateTime<Utc>, author: i
 impl Store {
     pub(crate) fn flush_subscriptions(&self, time: DateTime<Utc>) -> Res<()> {
         const DUE: &str = "FROM subscription_batches p JOIN tickets t ON t.id = p.ticket_id JOIN boards b ON b.id = t.board_id
-            WHERE p.due_at <= ?1 AND (p.archive_notice = 1 OR (t.archived_at IS NULL AND b.archived_at IS NULL))";
+            WHERE p.due_at <= ?1 AND (p.archive_flush = 1 OR (t.archived_at IS NULL AND b.archived_at IS NULL))";
         let mut db = self.db();
         let now = stamp(time);
         if !db.query_row(&format!("SELECT EXISTS (SELECT 1 {DUE})"), [&now], |row| row.get::<_, bool>(0))? {

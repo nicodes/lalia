@@ -108,7 +108,9 @@ pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     if archives::set_container(ctx, "boards", board, archived)? {
-        if !archived {
+        if archived {
+            subscriptions::flush_on_archive(ctx, subscriptions::ArchiveScope::Board(board))?;
+        } else {
             release_human_holds(ctx.tx, &ctx.now, Some(board), None)?;
         }
         board_changed(ctx, board);
@@ -610,6 +612,7 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
         subscriptions::recipients(ctx, "ticket", ticket.id, &mut recipients)?;
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
         ctx.deliver(json!({}), ticket.source(), &content, recipients, MentionFailures::default())?;
+        subscriptions::flush_on_archive(ctx, subscriptions::ArchiveScope::Ticket(ticket.id))?;
     }
     Ok(load(ctx, ticket.id)?.json)
 }
