@@ -1305,7 +1305,7 @@ fn cursors_belong_to_their_query() {
         atlas.ok("channel.create", json!({ "name": format!("room{i}") }));
     }
     let cursor = atlas.ok("channel.list", json!({ "limit": 1 }))["next_cursor"].clone();
-    assert_eq!(atlas.ok("channel.list", json!({ "limit": 2, "cursor": cursor }))["next_cursor"], Value::Null);
+    assert_eq!(atlas.ok("channel.list", json!({ "limit": 3, "cursor": cursor }))["next_cursor"], Value::Null);
     for (op, args) in [("board.list", json!({ "cursor": cursor })), ("channel.list", json!({ "cursor": cursor, "order": "desc" })), ("channel.list", json!({ "cursor": "junk" }))] {
         assert_eq!(atlas.err(op, args).code, "INVALID_INPUT");
     }
@@ -1571,7 +1571,9 @@ fn archived_channels_keep_their_messages_and_names() {
     let archived = atlas.ok("channel.archive", json!({ "channel": "general" }));
     assert!(archived["archived_at"].is_string());
     assert_eq!(atlas.ok("channel.archive", json!({ "channel": "general" })), archived);
-    assert_eq!(atlas.ok("channel.list", json!({}))["data"], json!([]));
+    let active = atlas.ok("channel.list", json!({}));
+    assert_eq!(active["data"].as_array().unwrap().len(), 1);
+    assert_eq!(active["data"][0]["name"], "global");
     assert_eq!(atlas.ok("channel.list", json!({ "archived": true }))["data"][0]["id"], archived["id"]);
     assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["archived_at"], archived["archived_at"]);
     assert_eq!(hermes.err("channel.create", json!({ "name": "general" })).extra["archived"], true);
