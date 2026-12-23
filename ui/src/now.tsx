@@ -9,6 +9,7 @@ import { Avatar, Dot, now, stateOf, STATES, Time, useSession } from "./shared";
 /** Unread for longer than this means that somebody is waiting for an answer. */
 const PATIENCE = 10 * 60_000;
 const SHOWN = 3;
+const slow = (u: User) => !!u.oldest_unread_at && now() - Date.parse(u.oldest_unread_at) > PATIENCE;
 
 export function NowPage() {
   const { users } = useSession();
@@ -23,14 +24,14 @@ export function NowPage() {
   const assigned = byAgent((t) => t.assignees);
   const reviewed = byAgent((t) => t.reviewers);
   const by = (state: AgentState) => agents().filter((u) => stateOf(u) === state).toSorted((a, b) => a.username.localeCompare(b.username, undefined, { numeric: true }));
-  // An agent with no tickets that has left is done, whatever is still in its inbox.
+  // An agent with no tickets that has left is done. The fold says if somebody still waits for its answer.
   const busy = (u: User) => assigned().has(u.username) || reviewed().has(u.username);
   const left = () => by("offline").filter(busy);
   const done = () => by("offline").filter((u) => !busy(u));
 
   return (
     <>
-      <header class="bar"><h1>Now</h1><p>What your agents are doing. You can read everything; to change something, tell your main agent.</p></header>
+      <header class="bar"><h1>Now</h1><p>What your agents are doing.</p></header>
       <div class="scroll now">
         <div>
           <Show when={agents().length && !agents().some((u) => u.online)}><p class="fine nobody">No agent is online.</p></Show>
@@ -44,8 +45,8 @@ export function NowPage() {
                   </ul>
                   <Show when={state === "offline" && done().length}>
                     <details class="quiet-fold">
-                      <summary>{done().length} without an open ticket</summary>
-                      <ul class="done"><For each={done()}>{(u) => <li><A href={`/a/${u.username}`}>{u.username}</A> <small><Show when={u.last_seen_at}>last seen <Time at={u.last_seen_at!} /></Show></small></li>}</For></ul>
+                      <summary><span>{done().length} without an open ticket<Show when={done().some(slow)}>, <b>{done().filter(slow).length} with old unread messages</b></Show></span></summary>
+                      <ul class="done"><For each={done()}>{(u) => <li><A href={`/a/${u.username}`}>{u.username}</A> <small><Show when={u.last_seen_at}>last seen <Time at={u.last_seen_at!} /></Show></small><Show when={slow(u)}><Unread user={u} /></Show></li>}</For></ul>
                     </details>
                   </Show>
                 </section>
@@ -69,7 +70,6 @@ function Agent(props: { user: User; assigned: Ticket[]; reviewed: Ticket[] }) {
   const alone = () => props.assigned.filter((t) => !t.assignees.some((n) => n !== props.user.username && users().some((u) => u.username === n && u.online)));
   const last = live(() => props.user.username, (username) => call<Page<Activity>>("user.activity", { username, limit: 1 }), tells);
   const state = () => stateOf(props.user);
-  const slow = () => !!props.user.oldest_unread_at && now() - Date.parse(props.user.oldest_unread_at) > PATIENCE;
   return (
     <li>
       <Avatar name={props.user.username} large />
@@ -82,13 +82,15 @@ function Agent(props: { user: User; assigned: Ticket[]; reviewed: Ticket[] }) {
         <Show when={state() === "offline" && props.assigned.length}>
           <Show when={alone().length} fallback={<small class="line">Another assignee is online</small>}><p class="warning">Offline, but still has {alone().length === 1 ? "a ticket" : `${alone().length} tickets`}</p></Show>
         </Show>
-        <Show when={slow()}><p class="warning">{props.user.unread} unread, the oldest from <Time at={props.user.oldest_unread_at!} /></p></Show>
+        <Show when={slow(props.user)}><Unread user={props.user} /></Show>
         <Show when={props.assigned.length}><Tickets tickets={props.assigned} more={`open=1&assignee=${props.user.username}`} /></Show>
         <Show when={props.reviewed.length}><Tickets tickets={props.reviewed} more={`open=1&reviewer=${props.user.username}`} label="Reviews" /></Show>
       </div>
     </li>
   );
 }
+
+const Unread = (props: { user: User }) => <p class="warning">{props.user.unread} unread, the oldest from <Time at={props.user.oldest_unread_at!} /></p>;
 
 function Tickets(props: { tickets: Ticket[]; more: string; label?: string }) {
   return (

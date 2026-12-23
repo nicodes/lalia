@@ -1,6 +1,6 @@
 /** Small charts of tickets over time, drawn as plain SVG. */
 import { createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
-import { marks } from "./stats";
+import { marks, type Mark } from "./stats";
 
 export interface Series { name: string; values: number[]; /** Filled bars, or a line with a light area. */ as: "bars" | "area"; second?: boolean }
 
@@ -10,7 +10,7 @@ const [LEFT, RIGHT, TOP, BOTTOM] = [30, 6, 8, 20];
  * Series over the same periods. The pointer, a finger or the arrow keys choose a period, and
  * `at` and `onAt` let several charts of one page choose the same one.
  */
-export function TimeChart(props: { label: string; periods: string[]; series: Series[]; height: number; max?: number; at?: number; onAt: (at?: number) => void; small?: boolean }) {
+export function TimeChart(props: { label: string; periods: string[]; series: Series[]; height: number; max?: number; at?: number; onAt: (at?: number) => void; small?: boolean; /** Marks for the time axis, at most as many as given. Without it, the names of periods. */ marks?: (most: number) => Mark[] }) {
   const [width, setWidth] = createSignal(0);
   /** The pointer or the keyboard is in this chart, so its numbers are shown here. */
   const [here, setHere] = createSignal(false);
@@ -27,12 +27,15 @@ export function TimeChart(props: { label: string; periods: string[]; series: Ser
   const x = (i: number) => LEFT + step() * (i + 0.5);
   const y = (value: number) => TOP + plot().h * (1 - value / axis().at(-1)!);
   /** As many dates as fit beside each other, always with the first. */
-  const dates = createMemo(() => {
-    const every = Math.max(1, Math.ceil(props.periods.length / Math.max(1, Math.floor(plot().w / 74))));
+  const dates = createMemo((): Mark[] => {
+    const fit = Math.max(1, Math.floor(plot().w / 74));
+    if (props.marks) return props.marks(fit);
+    const every = Math.max(1, Math.ceil(props.periods.length / fit));
     return props.periods.map((text, i) => ({ text, i })).filter(({ i }) => i % every === 0 && LEFT + step() * i + 44 < width());
   });
   const bars = () => props.series.filter((s) => s.as === "bars");
-  const thick = () => Math.max(1, Math.min(12, (step() * 0.72 - 2 * (bars().length - 1)) / Math.max(1, bars().length)));
+  const gap = () => Math.min(2, step() * 0.1);
+  const thick = () => Math.max(0.6, Math.min(12, (step() * 0.72 - gap() * (bars().length - 1)) / Math.max(1, bars().length)));
   const bar = (left: number, value: number) => {
     const [top, w] = [y(value), thick()], r = Math.min(3, w / 2, y(0) - top);
     return `M${left} ${y(0)}V${top + r}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}V${y(0)}Z`;
@@ -59,7 +62,7 @@ export function TimeChart(props: { label: string; periods: string[]; series: Ser
       <svg width={width()} height={props.height} role="slider" aria-label={props.label} aria-describedby={id} tabIndex={0} aria-valuemin={0} aria-valuemax={props.periods.length - 1} aria-valuenow={props.at ?? props.periods.length - 1} aria-valuetext={said(props.at ?? props.periods.length - 1)}
         onPointerMove={choose} onPointerDown={choose} onPointerLeave={(e) => e.pointerType === "mouse" && leave()} onKeyDown={(e) => { setHere(true); keys(e); }} onBlur={leave}>
         <For each={axis()}>{(value) => <><line class="grid" x1={LEFT} x2={width() - RIGHT} y1={y(value)} y2={y(value)} /><text class="tick" x={LEFT - 6} y={y(value)} dy="0.32em" text-anchor="end">{value.toLocaleString()}</text></>}</For>
-        <For each={dates()}>{(d) => <text class="tick" x={LEFT + step() * d.i} y={props.height - 5}>{d.text}</text>}</For>
+        <For each={dates()}>{(d) => <><Show when={d.day && d.i}><line class="grid" x1={LEFT + step() * d.i} x2={LEFT + step() * d.i} y1={TOP} y2={props.height - 5} /></Show><Show when={LEFT + step() * d.i + 44 < width()}><text class="tick" x={LEFT + step() * d.i + (d.day && d.i ? 4 : 0)} y={props.height - 5}>{d.text}</text></Show></>}</For>
         <Show when={props.at !== undefined && props.at < props.periods.length}><rect class="chosen" x={LEFT + step() * props.at!} y={TOP} width={step()} height={plot().h} /></Show>
         <For each={props.series.filter((s) => s.as === "area")}>
           {(s) => (
@@ -70,7 +73,7 @@ export function TimeChart(props: { label: string; periods: string[]; series: Ser
             </g>
           )}
         </For>
-        <For each={bars()}>{(s, n) => <g classList={{ second: s.second }}><For each={s.values}>{(v, i) => <Show when={v}><path class="bar" d={bar(x(i()) - (thick() * bars().length + 2 * (bars().length - 1)) / 2 + n() * (thick() + 2), v)} /></Show>}</For></g>}</For>
+        <For each={bars()}>{(s, n) => <g classList={{ second: s.second }}><For each={s.values}>{(v, i) => <Show when={v}><path class="bar" d={bar(x(i()) - (thick() * bars().length + gap() * (bars().length - 1)) / 2 + n() * (thick() + gap()), v)} /></Show>}</For></g>}</For>
       </svg>
       <span id={id} class="hidden">Use the arrow keys to read each period.</span>
       <Show when={here() && props.at !== undefined && props.at < props.periods.length}>

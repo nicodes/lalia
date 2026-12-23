@@ -12,9 +12,11 @@ mod inbox;
 mod messages;
 mod subscriptions;
 pub(crate) mod presence;
+mod reactions;
 mod search;
 mod tags;
 mod ticket_people;
+mod ticket_prs;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,7 +39,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 20;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -108,8 +110,16 @@ struct Live {
     /// Held long polls and event streams.
     connections: usize,
     listeners: usize,
+    /// When the newest listener connected.
+    listened_at: Option<DateTime<Utc>>,
     web: bool,
     command: Option<Instant>,
+}
+
+impl Live {
+    fn listening_since(&self) -> Option<DateTime<Utc>> {
+        self.listened_at.filter(|_| self.listeners > 0)
+    }
 }
 
 #[derive(Default)]
@@ -202,6 +212,8 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.work.view" => boards::work,
         "ticket.work.set" => boards::set_work,
         "ticket.work.clear" => boards::clear_work,
+        "ticket.pr" => boards::change_prs,
+        "message.react" | "ticket.react" | "comment.react" => reactions::react,
         "ticket.tag" => boards::tag,
         "ticket.archive" => boards::archive_ticket,
         "ticket.restore" => boards::restore_ticket,
@@ -291,6 +303,16 @@ impl Store {
         if version < 17 {
             tx.execute_batch(include_str!("migrations/0017_attachments.sql"))?;
         }
+        if version < 18 {
+            tx.execute_batch(include_str!("migrations/0018_agent_logins.sql"))?;
+        }
+        if version < 19 {
+            tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
+            ticket_prs::normalize(&tx)?;
+        }
+        if version < 20 {
+            tx.execute_batch(include_str!("migrations/0020_reactions.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -350,6 +372,14 @@ impl Store {
         }
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
+        if command.effect == Effect::Write && crate::transcripts::contains_agent_passcode(&input) {
+            return Err(invalid("This text contains a login. Nothing was posted."));
+        }
+        for file in &uploads {
+            if crate::transcripts::file_contains_agent_passcode(&file.name, &file.bytes) {
+                return Err(invalid(format!("The file `{}` contains a login. Nothing was posted.", file.name)).with("argument", "file"));
+            }
+        }
         let mut request = registry::validate(command, input)?;
         if !uploads.is_empty() && (!command.accepts_files() || command.param("note").is_some() && request.args.opt("note").is_none()) {
             return Err(invalid("Attach files only when posting a message, ticket, or comment. A command with `--note` needs a note to attach files."));
@@ -368,7 +398,7 @@ impl Store {
             return Err(Error::new("FORBIDDEN", "Only a human administrator can redact written text."));
         }
         if me.human && command.agent_only() {
-            return Err(Error::new("FORBIDDEN", "People read Lalia and work through their main agent. Human accounts have no inbox."));
+            return Err(Error::new("FORBIDDEN", "This command is for agents. Human accounts have no inbox."));
         }
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
@@ -462,7 +492,10 @@ impl Store {
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
-        entry.listeners += usize::from(!web);
+        if !web {
+            entry.listeners += 1;
+            entry.listened_at = Some(Utc::now());
+        }
         self.announce(&mut live);
     }
 
@@ -551,6 +584,9 @@ fn with_notice(mut result: Value, notice: Value) -> Value {
 
 fn authenticate(tx: &Connection, token: Option<&str>, time: DateTime<Utc>) -> Res<Actor> {
     let token = token.ok_or_else(|| Error::new("AUTH_REQUIRED", "This needs an identity."))?;
+    if let Some((name, passcode)) = token.split_once(':') {
+        return accounts::authenticate_agent(tx, name, passcode, time);
+    }
     let row = tx
         .query_row(
             "SELECT u.id, u.name, u.kind = 'human', u.is_admin, s.id, u.suspended_at IS NOT NULL, s.revoked_at IS NOT NULL, s.last_used_at
@@ -576,7 +612,8 @@ fn usable(me: &Actor, suspended: bool, revoked: bool) -> Res<()> {
         return Err(Error::new("ACCOUNT_SUSPENDED", format!("@{} is suspended.", me.name)));
     }
     if revoked {
-        return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. Sign in again.", me.name)));
+        let next = if me.human { "Sign in again." } else { crate::error::MIGRATE };
+        return Err(Error::new("AUTH_REQUIRED", format!("This session of @{} has ended. {next}", me.name)));
     }
     Ok(())
 }
@@ -819,7 +856,7 @@ impl Ctx<'_> {
         let user = self.user_id(name)?;
         let human: bool = self.tx.query_row("SELECT kind = 'human' FROM users WHERE id = ?1", [user], |r| r.get(0))?;
         if human {
-            return Err(invalid(format!("@{} is a person and cannot be assigned tickets. Tell the person through your main agent.", name.trim_start_matches('@'))));
+            return Err(invalid(format!("@{} is a person and cannot be assigned tickets.", name.trim_start_matches('@'))));
         }
         Ok(user)
     }
@@ -857,7 +894,7 @@ impl Ctx<'_> {
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,
-                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
+                || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted."),
             )?;
         }
         Ok(())
@@ -963,7 +1000,7 @@ impl Ctx<'_> {
                             subscriptions::retry(self, *ticket, user, seconds)?;
                         }
                         if let Some(stream) = &stream {
-                            catch_up = stream.catch_up(self, user, &name, &source)?;
+                            catch_up = stream.catch_up(self, user, &source)?;
                             if catch_up.is_some() {
                                 notice_source["subscription_overflow"] = true.into();
                                 reasons.push("subscription");
@@ -1011,7 +1048,7 @@ impl Ctx<'_> {
         }
         if !failures.human.is_empty() {
             map.insert("undeliverable_mentions".into(), json!(failures.human));
-            map.insert("delivery_hint".into(), json!("People have no inbox. Tell the person through your main agent."));
+            map.insert("delivery_hint".into(), json!("People have no inbox."));
         }
         Ok(result)
     }
@@ -1059,11 +1096,21 @@ impl Store {
         if !me.admin {
             return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
         }
+        self.backup_local(path)
+    }
+
+    pub(crate) fn backup_local(&self, path: &str) -> Res<Value> {
+        use std::os::unix::fs::PermissionsExt;
         let path = Path::new(path);
         if !path.is_absolute() {
             return Err(invalid("The path must be absolute.").with("argument", "path"));
         }
-        crate::files::create_new(path).map_err(|e| invalid(format!("Cannot create {}: {e}", path.display())).with("argument", "path"))?;
+        let destination = crate::files::create_new(path)
+            .map_err(|e| invalid(format!("Cannot create {}: {e}", path.display())).with("argument", "path"))?;
+        if let Err(error) = destination.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(path);
+            return Err(error.into());
+        }
         // SQLite accepts an existing file as long as it is empty.
         let copied = self.db().execute("VACUUM INTO ?1", [path.to_string_lossy()]);
         if let Err(e) = copied {

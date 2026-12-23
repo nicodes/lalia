@@ -108,17 +108,38 @@ impl Monitor {
         self.logs.retain(|location, _| locations.contains(location));
         self.starts.retain(|location, _| locations.contains(location));
 
+        let listening = store.listening();
         let db = store.db();
         let mut changed = false;
         for (user, link, start, parent) in parents {
             changed |= resolve_parent(&db, user, link, &start, parent)?;
         }
+        name_children(&db, &mut observations, &listening)?;
+        drop(db);
         store.observe_harnesses(observations);
         if changed {
             store.emit(serde_json::json!({ "type": "people" }));
         }
         Ok(())
     }
+}
+
+fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, listening: &HashMap<i64, DateTime<Utc>>) -> Res<()> {
+    let mut query = db.prepare("SELECT p.parent_id, u.id, u.name FROM agent_parents p JOIN users u ON u.id = p.user_id
+        WHERE p.parent_id IS NOT NULL ORDER BY u.id")?;
+    let mut names = HashMap::<i64, Vec<String>>::new();
+    for row in query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
+        let (parent, child, name) = row?;
+        if observations.get(&child).is_some_and(|child_state| child_state.works(listening.get(&child).copied())) {
+            names.entry(parent).or_default().push(name);
+        }
+    }
+    for (parent, names) in names {
+        if let Some(observation) = observations.get_mut(&parent) {
+            observation.name_agents(&names);
+        }
+    }
+    Ok(())
 }
 
 fn linked_accounts(db: &Connection) -> Res<HashMap<i64, Links>> {
@@ -297,12 +318,18 @@ mod tests {
         let observer = w.store.register("observer", false).unwrap();
         let at = w.now - Duration::hours(2);
         w.owner("busy", true);
+        w.append(None, tool(at, "build", "Bash", json!({ "command": "do-work" })));
         w.append(None, tool(at, "agent", "Agent", json!({})));
         w.link(&atlas, None, at);
         w.refresh();
         let working = w.view(&observer, "atlas");
         assert_eq!(working["state"], "working", "a long foreground tool has no time-to-live");
         assert_eq!(working["state_since"], stamp(at));
+        w.append(None, result(at, "build", json!({})));
+        w.refresh();
+        let blocked = w.view(&observer, "atlas");
+        assert_eq!((blocked["state"].as_str(), blocked["waiting_for"].as_str()), (Some("waiting"), Some("1 subagent")),
+            "only the foreground subagent works");
         w.append(None, result(at, "agent", json!({ "agentId": "child", "status": "async_launched", "isAsync": true })));
         let before = at - Duration::hours(2);
         w.append(None, tool(before, "old", "Bash", json!({ "command": "old-job" })));
@@ -373,6 +400,10 @@ mod tests {
         w.refresh();
         assert_eq!(w.view(&parent, "child")["started_by"], "atlas", "choose the account linked when the child started");
         assert_eq!(w.view(&parent, "nested")["started_by"], "child", "a parent can link after its child");
+        w.append(Some("agent-child"), result(at, "bash", json!({})));
+        w.append(Some("agent-child"), tool(at, "spawn", "Agent", json!({})));
+        w.refresh();
+        assert_eq!(w.view(&parent, "child")["waiting_for"], "1 subagent (nested)", "a linked child has a name");
         assert_eq!(w.view(&parent, "nested")["state"], "working");
         for (name, would_be_parent) in [("agent-direct-cycle", "child"), ("agent-indirect-cycle", "nested")] {
             w.append(Some(name), tool(now, "bash", "Bash", json!({})));
@@ -429,6 +460,29 @@ mod tests {
     }
 
     #[test]
+    fn a_foreground_listener_ends_the_work_when_it_connects() {
+        let mut w = World::new();
+        let atlas = w.store.register("atlas", false).unwrap();
+        let observer = w.store.register("observer", false).unwrap();
+        let actor = w.store.authenticate(Some(&atlas.token)).unwrap();
+        let at = w.now;
+        w.owner("busy", true);
+        // An older listener in the background says nothing about this command.
+        w.store.connect(&actor, false);
+        let later = Utc::now() + Duration::milliseconds(50);
+        w.append(None, tool(later, "shell", "Bash", json!({ "command": "lalia message send demo \"$(make)\"; lalia wait | tail" })));
+        w.link(&atlas, None, at);
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "working", "the build runs");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        w.store.connect(&actor, false);
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
+        w.store.disconnect(&actor, false);
+        w.store.disconnect(&actor, false);
+        assert_eq!(w.view(&observer, "atlas")["state"], "working", "the rest of the command runs");
+    }
+
+    #[test]
     fn task_stop_removes_only_successfully_stopped_work() {
         let mut w = World::new();
         let atlas = w.store.register("atlas", false).unwrap();
@@ -443,6 +497,18 @@ mod tests {
             stopped["message"]["content"][0]["is_error"] = (id == "keep").into();
             w.append(None, stopped);
         }
+        // A notice can arrive during a turn, or start one after an explanation.
+        for id in ["during", "after"] {
+            w.append(None, tool(at, id, "Bash", json!({ "command": "do-work" })));
+            w.append(None, result(at, id, json!({ "backgroundTaskId": id })));
+        }
+        let notice = |id| format!("<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n</task-notification>");
+        w.append(None, json!({ "type": "attachment", "timestamp": stamp(at),
+            "attachment": { "type": "queued_command", "commandMode": "task-notification", "prompt": notice("during") } }));
+        w.append(None, json!({ "type": "user", "timestamp": stamp(at), "isMeta": true, "origin": { "kind": "task-notification" },
+            "message": { "content": format!("This is an automatic event.\n\n{}", notice("after")) } }));
+        // Nobody else can end the work of an agent by writing the same words.
+        w.append(None, json!({ "type": "user", "timestamp": stamp(at), "message": { "content": format!("Explain this: {}", notice("keep")) } }));
         w.append(None, json!({ "type": "system", "subtype": "turn_duration", "timestamp": stamp(at) }));
         w.link(&atlas, None, at);
         w.refresh();

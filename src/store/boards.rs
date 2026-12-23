@@ -239,7 +239,8 @@ const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.po
     u.name, (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at,
     (SELECT json_group_array(p.user_id ORDER BY p.id) FROM ticket_people p WHERE p.ticket_id = t.id AND p.role = 'assignee'), t.author_id,
     (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, c.finished,
-    (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'reviewer')
+    (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'reviewer'),
+    (SELECT json_group_array(url ORDER BY id) FROM ticket_prs WHERE ticket_id = t.id)
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
     JOIN users u ON u.id = t.author_id";
 
@@ -251,12 +252,13 @@ fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
         "assignees": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).map_err(internal)?,
         "reviewers": serde_json::from_str::<Value>(&r.get::<_, String>(20)?).map_err(internal)?,
+        "prs": serde_json::from_str::<Value>(&r.get::<_, String>(21)?).map_err(internal)?,
         "created_by": r.get::<_, String>(9)?, "comment_count": r.get::<_, i64>(10)?,
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
         "finished": r.get::<_, bool>(19)?,
-        "files": attachments::list(ctx, "ticket", id)?,
+        "files": attachments::list(ctx, "ticket", id)?, "reactions": reactions::list(ctx, "ticket", id)?,
     }))
 }
 
@@ -316,6 +318,14 @@ fn load(ctx: &Ctx, id: i64) -> Res<Ticket> {
         .ok_or_else(|| not_found(format!("Ticket {id}")))?
 }
 
+/// Check that the ticket is not archived. Return the event for a change to it or its
+/// comments, and whether its own text was redacted.
+pub(super) fn require_open(ctx: &Ctx, id: i64) -> Res<(Value, bool)> {
+    let ticket = load(ctx, id)?;
+    ticket.require_active()?;
+    Ok((json!({ "type": "ticket", "id": id, "board_id": ticket.board }), !ticket.json["redacted_at"].is_null()))
+}
+
 /// Add to a ticket's history and tell everyone watching.
 pub fn record(ctx: &mut Ctx, ticket: i64, kind: &str, data: Value) -> Res<()> {
     ctx.tx.execute(
@@ -366,6 +376,7 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     record(ctx, id, "created", json!({ "column": created["column"], "column_id": column,
         "assignees": created["assignees"], "reviewers": created["reviewers"] }))?;
     tags::change(ctx, id, &[], args.list("tags").unwrap_or_default(), vec![])?;
+    ticket_prs::change(ctx, id, args.list("pr").unwrap_or_default(), vec![])?;
     let recipients = assignees.into_iter().map(|u| (u, Role::Assignee.reason()))
         .chain(reviewers.into_iter().map(|u| (u, Role::Reviewer.reason()))).collect();
     describe(ctx, id, recipients)
@@ -415,6 +426,9 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?)", tag.to_owned());
     }
+    if let Some(pr) = args.opt("pr") {
+        filter.and("EXISTS (SELECT 1 FROM ticket_prs p WHERE p.ticket_id = t.id AND p.url = ?)", pr.to_owned());
+    }
     let full = args.flag("full");
     ctx.page(args, TICKET, "t.id", filter, false, |ctx, r| ticket_json(ctx, r, full))
 }
@@ -437,6 +451,7 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
+    ticket["reactions"] = reactions::all(ctx, "ticket", args.id())?;
     let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT 5"))?;
     let rows = query.query_map([args.id()], |r| Ok(comment_json(ctx, r)))?;
     let comments = rows.map(|row| {
@@ -458,23 +473,19 @@ pub fn work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     use crate::git_refs::{Commit, commit};
 
     let ticket = load(ctx, args.id())?;
-    let Some((repo, common, device, inode, branch, pr)) = ctx.tx.query_row(
-        "SELECT repo, common_dir, device, inode, branch, pr FROM ticket_work WHERE ticket_id = ?1", [ticket.id],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?,
-            r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
+    let Some((repo, common, device, inode, branch)) = ctx.tx.query_row(
+        "SELECT repo, common_dir, device, inode, branch FROM ticket_work WHERE ticket_id = ?1", [ticket.id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
     ).optional()? else {
-        return Ok(json!({ "repo": null, "branch": null, "pr": null, "commit": null, "state": null }));
+        return Ok(json!({ "repo": null, "branch": null, "commit": null, "state": null }));
     };
-    let (current, state) = match (&common, device, inode, &branch) {
-        (Some(common), Some(device), Some(inode), Some(branch)) => match commit(Path::new(common), device, inode, branch) {
-            Commit::Current(id) => (Some(id), Some("current")),
-            Commit::BranchMissing => (None, Some("branch_missing")),
-            Commit::RepoMissing => (None, Some("repo_missing")),
-            Commit::Unresolved => (None, Some("unresolved")),
-        },
-        _ => (None, None),
+    let (current, state) = match commit(Path::new(&common), device, inode, &branch) {
+        Commit::Current(id) => (Some(id), "current"),
+        Commit::BranchMissing => (None, "branch_missing"),
+        Commit::RepoMissing => (None, "repo_missing"),
+        Commit::Unresolved => (None, "unresolved"),
     };
-    Ok(json!({ "repo": repo, "branch": branch, "pr": pr, "commit": current, "state": state }))
+    Ok(json!({ "repo": repo, "branch": branch, "commit": current, "state": state }))
 }
 
 fn editable_work(ctx: &Ctx, id: i64) -> Res<Ticket> {
@@ -487,55 +498,40 @@ fn editable_work(ctx: &Ctx, id: i64) -> Res<Ticket> {
 }
 
 fn work_snapshot(ctx: &Ctx, id: i64) -> Res<Value> {
-    Ok(ctx.tx.query_row("SELECT repo, branch, pr FROM ticket_work WHERE ticket_id = ?1", [id], |r| {
-        Ok(json!({ "repo": r.get::<_, Option<String>>(0)?, "branch": r.get::<_, Option<String>>(1)?, "pr": r.get::<_, Option<String>>(2)? }))
+    Ok(ctx.tx.query_row("SELECT repo, branch FROM ticket_work WHERE ticket_id = ?1", [id], |r| {
+        Ok(json!({ "repo": r.get::<_, String>(0)?, "branch": r.get::<_, String>(1)? }))
     }).optional()?.unwrap_or(Value::Null))
 }
 
 pub fn set_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = editable_work(ctx, args.id())?;
-    let (repo, branch, pr) = (args.opt("repo"), args.opt("branch"), args.opt("pr"));
-    if branch.is_none() && pr.is_none() {
-        return Err(invalid("Give a branch or a pull request; use `ticket work clear` to remove them."));
+    let (repo, branch) = (args.str("repo"), args.str("branch"));
+    if !crate::git_refs::valid_branch(branch) {
+        return Err(invalid("Use a valid Git branch name.").with("argument", "branch"));
     }
-    if let Some(url) = pr {
-        let valid = url.parse::<axum::http::Uri>().is_ok_and(|uri| {
-            matches!(uri.scheme_str(), Some("http" | "https")) && !url.contains('\\') &&
-                uri.authority().is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-        });
-        if !valid {
-            return Err(invalid("A pull request must be an HTTP or HTTPS link without credentials.").with("argument", "pr"));
-        }
+    let path = Path::new(repo);
+    if repo.is_empty() {
+        return Err(invalid("Give the local repository.").with("argument", "repo"));
     }
-    let (checkout, common, device, inode) = match (repo, branch) {
-        (Some(repo), Some(branch)) => {
-            if !crate::git_refs::valid_branch(branch) {
-                return Err(invalid("Use a valid Git branch name.").with("argument", "branch"));
-            }
-            let path = Path::new(repo);
-            if !path.is_absolute() {
-                return Err(invalid("Use an absolute path to the local repository.").with("argument", "repo"));
-            }
-            let found = crate::git_refs::repository(path).map_err(|_| invalid("No readable Git repository at that path.").with("argument", "repo"))?;
-            let owned_path = |path: std::path::PathBuf| path.into_os_string().into_string().map_err(|_| invalid("This repository path is not UTF-8.").with("argument", "repo"));
-            (Some(owned_path(found.checkout)?), Some(owned_path(found.common)?), Some(found.device), Some(found.inode))
-        }
-        (None, None) => (None, None, None, None),
-        _ => return Err(invalid("A branch and its repository must be set together.")),
-    };
+    if !path.is_absolute() {
+        return Err(invalid("Use an absolute path to the local repository.").with("argument", "repo"));
+    }
+    let found = crate::git_refs::repository(path).map_err(|_| invalid("No readable Git repository at that path.").with("argument", "repo"))?;
+    let owned_path = |path: std::path::PathBuf| path.into_os_string().into_string().map_err(|_| invalid("This repository path is not UTF-8.").with("argument", "repo"));
+    let (checkout, common) = (owned_path(found.checkout)?, owned_path(found.common)?);
     let from = work_snapshot(ctx, ticket.id)?;
     ctx.tx.execute(
-        "INSERT INTO ticket_work (ticket_id, repo, common_dir, device, inode, branch, pr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO ticket_work (ticket_id, repo, common_dir, device, inode, branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(ticket_id) DO UPDATE SET repo=excluded.repo, common_dir=excluded.common_dir, device=excluded.device,
-           inode=excluded.inode, branch=excluded.branch, pr=excluded.pr",
-        params![ticket.id, checkout, common, device, inode, branch, pr],
+           inode=excluded.inode, branch=excluded.branch",
+        params![ticket.id, checkout, common, found.device, found.inode, branch],
     )?;
-    let to = json!({ "repo": checkout, "branch": branch, "pr": pr });
+    let to = json!({ "repo": checkout, "branch": branch });
     if from != to {
-        record(ctx, ticket.id, "work_set", json!({ "branch": branch, "pr": pr, "from": from, "to": to }))?;
+        record(ctx, ticket.id, "work_set", json!({ "branch": branch, "from": from, "to": to }))?;
     }
     // A retry can replay this metadata. Only a fresh read returns a current commit.
-    Ok(json!({ "id": ticket.id, "repo": checkout, "branch": branch, "pr": pr }))
+    Ok(json!({ "id": ticket.id, "repo": checkout, "branch": branch }))
 }
 
 pub fn clear_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -544,7 +540,18 @@ pub fn clear_work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if ctx.tx.execute("DELETE FROM ticket_work WHERE ticket_id = ?1", [ticket.id])? > 0 {
         record(ctx, ticket.id, "work_cleared", json!({ "from": from, "to": null }))?;
     }
-    Ok(json!({ "id": ticket.id, "repo": null, "branch": null, "pr": null }))
+    Ok(json!({ "id": ticket.id, "repo": null, "branch": null }))
+}
+
+pub fn change_prs(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = editable_work(ctx, args.id())?;
+    let add = args.list("add").unwrap_or_default();
+    let remove = args.list("remove").unwrap_or_default();
+    if add.is_empty() && remove.is_empty() {
+        return Err(invalid("Give `--add`, `--remove`, or both."));
+    }
+    ticket_prs::change(ctx, ticket.id, add, remove)?;
+    Ok(load(ctx, ticket.id)?.json)
 }
 
 pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -798,7 +805,7 @@ fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     Ok(json!({
         "id": id, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
         "truncated": false, "created_at": r.get::<_, String>(4)?, "redacted_at": r.get::<_, Option<String>>(5)?,
-        "files": attachments::list(ctx, "comment", id)?,
+        "files": attachments::list(ctx, "comment", id)?, "reactions": reactions::list(ctx, "comment", id)?,
     }))
 }
 
@@ -827,8 +834,10 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'s
 }
 
 pub fn view_comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(ctx, r)))
-        .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))?
+    let mut comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [args.id()], |r| Ok(comment_json(ctx, r)))
+        .optional()?.ok_or_else(|| not_found(format!("Comment {}", args.id())))??;
+    comment["reactions"] = reactions::all(ctx, "comment", args.id())?;
+    Ok(comment)
 }
 
 pub fn comments(ctx: &mut Ctx, args: &Args) -> Res<Value> {

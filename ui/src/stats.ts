@@ -7,10 +7,11 @@ export interface StatsColumn { key: string; id: number | null; name: string; pos
 export interface OpenTicket { id: number; column_key: string; created_at: string; entered_at: string; age_seconds: number; seconds_without_move: number }
 export interface PeopleMetrics { finished: Count | null; open: Count; rework_tickets: Count; comments: Count; assignment_to_review: Duration | null; assignment_to_finished: Duration | null; review_request_to_response: Duration }
 export interface Group { name: string; metrics: PeopleMetrics }
+export type Interval = "hour" | "day" | "week" | "month";
 export interface Stats {
   board_id: number; board: string; since: string; until: string; has_finished_columns: boolean; min_trend_tickets: number; work_start: "first_assignment" | "column_entry";
   work_column_id: number | null; review_column_id: number | null; ticket_count: number; unmapped_columns: string[]; summary: Summary;
-  bucket: "day" | "week" | "month" | "year"; series: Bucket[]; columns: StatsColumn[]; bottleneck_column_key: string | null; oldest_open: OpenTicket[]; longest_without_move: OpenTicket[];
+  bucket: Interval | "year"; timezone: string; series: Bucket[]; columns: StatsColumn[]; bottleneck_column_key: string | null; oldest_open: OpenTicket[]; longest_without_move: OpenTicket[];
   agents: { username: string; model: string | null; role: string | null; metrics: PeopleMetrics }[]; models: Group[]; roles: Group[];
   tags: { name: string; summary: Summary; columns: { column_key: string; time_in_column: Duration }[] }[];
 }
@@ -36,8 +37,34 @@ export function marks(max: number, most = 4): number[] {
 
 export const tickets = (n: number) => `${n} ${n === 1 ? "ticket" : "tickets"}`;
 
-/** What a period of the chart is called. Periods are in UTC. */
-export function period(bucket: Pick<Bucket, "since">, unit: Stats["bucket"]): string {
-  const options: Intl.DateTimeFormatOptions = unit === "year" ? { year: "numeric" } : unit === "month" ? { month: "short", year: "numeric" } : { day: "numeric", month: "short" };
-  return new Date(bucket.since).toLocaleDateString([], { ...options, timeZone: "UTC" });
+/** What each point of the chart is called, in the time zone that the points follow. */
+export function periods(stats: Pick<Stats, "series" | "bucket" | "timezone">): string[] {
+  const { bucket: unit, timezone: timeZone } = stats;
+  if (unit === "hour") {
+    // To the last minute, so that the hour before midnight stays on its day.
+    const write = new Intl.DateTimeFormat([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone });
+    return stats.series.map((b) => write.formatRange(new Date(b.since), new Date(Date.parse(b.until) - 1)));
+  }
+  const write = new Intl.DateTimeFormat([], { ...(unit === "year" ? { year: "numeric" } : unit === "month" ? { month: "short", year: "numeric" } : { day: "numeric", month: "short" }), timeZone });
+  return stats.series.map((b) => write.format(new Date(b.since)));
 }
+
+export interface Mark { i: number; text: string; day?: boolean }
+/** At most `most` marks for an axis of hours: round hours, and the date where a day begins. */
+export function hourMarks(stats: Pick<Stats, "series" | "timezone">, most: number): Mark[] {
+  const timeZone = stats.timezone;
+  const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone });
+  const [date, time] = [new Intl.DateTimeFormat([], { day: "numeric", month: "short", timeZone }), new Intl.DateTimeFormat([], { hour: "numeric", timeZone })];
+  const full = stats.series.flatMap(({ since }, i) => {
+    const [hour, minute] = clock.format(new Date(since)).split(":").map(Number);
+    return minute === 0 ? [{ i, since: new Date(since), hour: hour! }] : [];
+  });
+  const days = full.filter((h) => h.hour === 0);
+  const chosen = [1, 2, 3, 6, 12].map((step) => full.filter((h) => h.hour % step === 0)).find((these) => these.length <= most)
+    ?? days.filter((_, n) => n % Math.ceil(days.length / Math.max(1, most)) === 0);
+  return chosen.map(({ i, since, hour }) => (hour === 0 ? { i, text: date.format(since), day: true } : { i, text: time.format(since) }));
+}
+
+const LENGTH: Record<Interval, number> = { hour: HOUR, day: DAY, week: 7 * DAY, month: 30 * DAY };
+/** The intervals that say something about a time of this length. The daemon gives at most 200 points. */
+export const intervals = (seconds: number) => (Object.keys(LENGTH) as Interval[]).filter((unit) => seconds >= 2 * LENGTH[unit] && seconds / LENGTH[unit] <= 195);

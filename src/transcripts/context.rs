@@ -92,8 +92,11 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
     if Path::new(words.next()?).file_name()?.to_str()? != "lalia" {
         return None;
     }
-    if words.next_if_eq(&"--as").is_some() && words.next()?.trim_matches(['\'', '"']) != username {
-        return None;
+    if words.next_if_eq(&"--as").is_some() {
+        let identity = words.next()?.trim_matches(['\'', '"']);
+        if identity.split(':').next()? != username {
+            return None;
+        }
     }
     let group = words.next()?;
     let verb = words.next()?;
@@ -103,7 +106,7 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
         Source::Ticket { event, .. } => match (group, event.as_str(), verb) {
             ("ticket", "created", "create") | ("ticket", "updated", "update") | ("ticket", "moved", "move") |
             ("ticket", "claimed", "claim") | ("ticket", "assigned", "assign") | ("ticket", "released", "release") |
-            ("ticket", "tagged", "tag") | ("ticket", "archived", "archive") | ("ticket", "restored", "restore") |
+            ("ticket", "tagged", "tag") | ("ticket", "prs_changed", "pr" | "create") | ("ticket", "archived", "archive") | ("ticket", "restored", "restore") |
             ("ticket", "work_set" | "work_cleared", "work") |
             ("ticket", "assignees_changed", "claim" | "join" | "assign" | "release") |
             ("ticket", "reviewers_changed", "review") | ("admin", "force_released" | "assignees_changed", "release") => true,
@@ -127,6 +130,8 @@ mod tests {
         assert_eq!(matching_call(&call("lalia --as atlas ticket join 42"), "atlas", &event("assignees_changed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas admin release 42 --username hermes"), "atlas", &event("assignees_changed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas ticket claim 42"), "atlas", &event("claimed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket pr 42 --add https://example.org/pull/1"), "atlas", &event("prs_changed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket create Tasks --title T --pr https://example.org/pull/1"), "atlas", &event("prs_changed")), Some("tool"));
         assert_eq!(matching_call(&call("lalia --as atlas ticket assign 42 hermes"), "atlas", &event("reviewers_changed")), None);
     }
 }

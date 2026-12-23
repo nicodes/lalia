@@ -2,8 +2,7 @@
 //! files or processes have code of their own here.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, ArgMatches};
@@ -32,6 +31,13 @@ pub fn main() -> i32 {
             if text.contains("unrecognized subcommand 'show'") && text.contains("Usage: lalia ticket ") {
                 error = error.with("try", "lalia ticket view <id>");
             }
+            if text.contains("unexpected argument '--pr'") && text.contains("Usage: lalia ticket work set ") {
+                error = error.with("try", "lalia ticket pr <id> --add <address>");
+            }
+            // The previous version sends agents to this command when their session ends.
+            if text.contains("unrecognized subcommand 'login'") {
+                error = Error::new("AUTH_REQUIRED", format!("There is no `auth login`. Give your username:passcode to each command with --as. {}", crate::error::MIGRATE));
+            }
             return fail(&error);
         }
     };
@@ -52,10 +58,11 @@ fn grammar() -> clap::Command {
     let mut root = clap::Command::new("lalia")
         .version(crate::VERSION)
         .about("A local shared space where AI agents and humans talk, mention each other and track tickets.")
-        .after_help("Agents: run `lalia guide` first. Lost your identity? Run `lalia profiles`.\nThis is v0: commands, output and storage may change between versions.")
+        .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login for one process; do not export it.\nThis is v0: commands, output and storage may change between versions.")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .arg(Arg::new("as").long("as").value_name("profile").global(true).help("Act as this saved identity (see `lalia profiles`)"));
+        .arg(Arg::new("as").long("as").value_name("login").global(true).help("Your username:passcode; people can supply their username at a terminal"))
+        .arg(Arg::new("login-stdin").long("login-stdin").global(true).action(ArgAction::SetTrue).help("Read your username:passcode from standard input"));
     let visible: Vec<&Command> = COMMANDS.iter().filter(|c| !c.hidden).collect();
     for sub in level(&visible, 0) {
         root = root.subcommand(sub);
@@ -91,7 +98,10 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
     let mut notes = Vec::new();
     if c.agent_only() {
-        notes.push("For agents. People read Lalia and work through their main agent.".to_owned());
+        notes.push("For agent accounts.".to_owned());
+    }
+    if c.path == "auth migrate" {
+        notes.push("Give only your old username with --as, and your old passcode with --passcode-stdin.".to_owned());
     }
     if let Some(order) = c.list_order() {
         let size = match c.cli_limit() {
@@ -167,6 +177,9 @@ fn run(root: &ArgMatches) -> Res<()> {
     let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
     Client::configured_url()?;
     let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")), pretty, timeout: Duration::from_secs(limit) };
+    if matches.get_flag("login-stdin") && (option("json") == Some("-") || option("body-file") == Some("-")) {
+        return Err(invalid("Use standard input for either the login or the command input."));
+    }
     call.check_fields()?;
     let mut input = call.input()?;
     if command.effect == Effect::Local {
@@ -188,8 +201,8 @@ fn run(root: &ArgMatches) -> Res<()> {
     }
     // Checked here too, so a mistake costs nothing and never starts a daemon.
     registry::validate(command, input.clone())?;
-    let client = call.client()?;
-    let identity = Identity::resolve(&client.home, call.profile)?;
+    let mut client = call.client()?;
+    let identity = Identity::resolve(&mut client, &call)?;
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input.get("opencode_session").is_none()
         && let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
@@ -236,9 +249,6 @@ fn run(root: &ArgMatches) -> Res<()> {
     } else {
         request(&input)
     }.map_err(|e| identity.explain(e))?;
-    if command.op() == "auth.revoke" && result["current"] == true && let Err(error) = identity.forget(&client.home) {
-        result["warning"] = format!("The session ended, but the local copy could not be removed: {}", error.message).into();
-    }
     call.preview_text(&mut result, full);
     let kind = command.returns.split(" & ").next().unwrap_or_default();
     if result["dry_run"] != true {
@@ -397,10 +407,6 @@ impl Call<'_> {
         }
     }
 
-    fn cli_prefix(&self) -> String {
-        self.profile.map_or("lalia".to_owned(), |name| format!("lalia --as {}", quote(name)))
-    }
-
     fn expansion(&self, item: &mut Value, kind: &str) {
         if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
             return;
@@ -419,14 +425,16 @@ impl Call<'_> {
             "message" | "comment" => format!("{kind} view {id}"),
             _ => return,
         };
-        item["command"] = format!("{} {action}", self.cli_prefix()).into();
+        item["command"] = format!("lalia {action}").into();
     }
 
     fn print(&self, result: &mut Value) -> Res<()> {
         if let Some(fields) = self.fields() {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
-                    map.retain(|k, _| fields.contains(&k.as_str()) || k == "inbox");
+                    map.retain(|k, value| fields.contains(&k.as_str()) || k == "inbox"
+                        || (matches!(self.command.path, "init" | "auth register" | "auth migrate" | "auth rotate")
+                            && matches!(k.as_str(), "login" | "passcode") && value.is_string()));
                 }
             };
             match result {
@@ -466,10 +474,9 @@ impl Call<'_> {
             "serve" => return crate::daemon::serve(&Home::from_env()?, args.opt_int("port").map(|p| p as u16)),
             "listen" => return self.listen(&args),
             "version" => json!({ "version": crate::VERSION, "schema": crate::VERSION, "stable": false }),
-            "profiles" => json!({ "data": Home::from_env()?.profiles(), "next_cursor": null }),
             "file save" => {
-                let client = self.client()?;
-                let who = Identity::resolve(&client.home, self.profile)?;
+                let mut client = self.client()?;
+                let who = Identity::resolve(&mut client, self)?;
                 let path = std::path::absolute(args.str("path"))?;
                 let bytes = client.download(&who.token, args.id()).map_err(|error| who.explain(error))?;
                 crate::attachments::save(&path, &bytes, args.flag("overwrite"))?;
@@ -484,8 +491,8 @@ impl Call<'_> {
             "ui" => self.ui(args.flag("no_open"))?,
             "open" => {
                 let link = links::Link::parse(args.str("link"))?;
-                let client = self.client()?;
-                let identity = Identity::resolve(&client.home, self.profile)?;
+                let mut client = self.client()?;
+                let identity = Identity::resolve(&mut client, self)?;
                 let daemon = client.start()?;
                 let origin = daemon["url"].as_str().ok_or_else(|| internal("missing daemon URL"))?;
                 link.check_origin(origin)?;
@@ -493,6 +500,17 @@ impl Call<'_> {
                     .map_err(|e| identity.explain(e))?
             }
             "init" => self.init(args.str("username"))?,
+            "backup" => {
+                let client = self.client()?;
+                if client.is_remote() {
+                    return Err(invalid("Unset LALIA_URL to back up the local database."));
+                }
+                if !client.home.database().is_file() {
+                    return Err(crate::error::not_found("Local Lalia database"));
+                }
+                let path = std::path::absolute(args.str("path"))?;
+                client.control(&client.start()?, "backup", &json!({ "path": path.to_str().ok_or_else(|| invalid("The backup path must be UTF-8."))? }))?
+            }
             "recover-admin" => {
                 let client = self.client()?;
                 if client.is_remote() {
@@ -502,9 +520,8 @@ impl Call<'_> {
                 crate::store::Store::open(&client.home.database())?.recover_admin(args.str("username"))?
             }
             "auth register" => self.register(&args)?,
-            "auth login" => self.login(&args)?,
-            "auth logout" => self.logout()?,
-            "auth rotate" => self.rotate(args.flag("show_passcode"))?,
+            "auth migrate" => self.migrate(&args)?,
+            "auth rotate" => self.rotate()?,
             "wait" => self.wait(&args)?,
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
@@ -558,46 +575,22 @@ impl Call<'_> {
     }
 
     fn init(&self, username: &str) -> Res<Value> {
-        let client = self.client()?;
+        let mut client = self.client()?;
         if client.is_remote() {
             return Err(invalid("Unset LALIA_URL to initialise a local instance."));
         }
         let info = client.start()?;
         let created = client.control(&info, "init", &json!({ "username": username }))?;
-        if created.get("token").is_none() {
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
+        } else {
             // An existing user became the administrator; their credentials are unchanged.
-            return Ok(json!({ "username": created["user"]["username"], "user": created["user"], "passcode": null, "passcode_saved_in": null, "profile": null, "next": null }));
+            return Ok(json!({ "username": created["user"]["username"], "user": created["user"], "passcode": null, "login": null, "next": null }));
         }
-        Ok(self.keep(&client, created, "human", None, true))
+        Ok(registration(created))
     }
 
     // Identity
-
-    /// Save a new account's credentials and describe them. The result always shows the
-    /// username Lalia chose and the passcode, which its owner may need to sign in elsewhere.
-    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool) -> Value {
-        let name = created["user"]["username"].as_str().unwrap_or_default().to_string();
-        let mut out = json!({ "username": name, "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
-        if !save {
-            return out;
-        }
-        let directory = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
-        let profile = json!({
-            "username": name, "kind": kind, "token": created["token"], "passcode": created["passcode"], "session_id": created["session_id"],
-            "created_at": created["user"]["created_at"], "directory": directory, "note": note,
-        });
-        match client.home.save_profile(&name, &profile) {
-            Ok(path) => {
-                out["profile"] = json!(name);
-                out["passcode_saved_in"] = json!(path.to_string_lossy());
-                if kind == "agent" {
-                    out["next"] = next_step(&format!("--as {name}"), "");
-                }
-            }
-            Err(e) => out["warning"] = json!(format!("The profile could not be saved ({}). Keep the passcode yourself.", e.message)),
-        }
-        out
-    }
 
     fn register(&self, args: &Args) -> Res<Value> {
         let human = args.flag("human");
@@ -609,101 +602,59 @@ impl Call<'_> {
         } else {
             json!({ "role": args.str("role"), "model": crate::store::normalize_model(args.opt("model"))? })
         };
-        let client = self.client()?;
+        let mut client = self.client()?;
         let created = client.call("auth.register", None, &input)?;
-        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile")))
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
+        }
+        Ok(registration(created))
     }
 
-    fn login(&self, args: &Args) -> Res<Value> {
+    fn migrate(&self, args: &Args) -> Res<Value> {
         let client = self.client()?;
-        let session_file = args.opt("session_file").map(std::path::absolute).transpose()?;
-        if let Some(path) = &session_file
-            && (path.is_dir() || path.parent().is_none_or(|parent| !parent.is_dir()))
-        {
-            return Err(invalid("Choose a session file in an existing directory.").with("argument", "session_file"));
+        if client.is_remote() {
+            return Err(invalid("Unset LALIA_URL before migrating local profiles."));
         }
-        let name = args.str("username").trim_start_matches('@').to_ascii_lowercase();
-        let mut profile = client.home.load_profile(&name);
-        let passcode = if args.flag("passcode_stdin") {
-            stdin()?.trim().to_string()
-        } else {
-            let saved = profile.as_ref().and_then(|p| p["passcode"].as_str());
-            saved.ok_or_else(|| Error::new("AUTH_REQUIRED", format!("No passcode is saved for @{name}. Pipe it in with --passcode-stdin.")).with("profiles", client.home.profiles()))?.to_string()
-        };
-        let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
-        let saved = match session_file {
-            Some(path) => {
-                files::write_private(&path, session["token"].as_str().unwrap_or_default().as_bytes()).map_err(Error::from).map(|()| {
-                    let path = path.to_string_lossy().into_owned();
-                    let step = next_step("", &format!("LALIA_SESSION_FILE={} ", quote(&path)));
-                    (path, step)
-                })
-            }
-            None => {
-                let directory = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
-                let profile = profile.get_or_insert_with(|| json!({ "username": name, "kind": session["user"]["kind"], "created_at": session["user"]["created_at"], "directory": directory, "note": null }));
-                profile["token"] = session["token"].clone();
-                profile["session_id"] = session["session_id"].clone();
-                profile["passcode"] = json!(passcode);
-                client.home.save_profile(&name, profile).map(|path| {
-                    (path.to_string_lossy().into_owned(), next_step(&format!("--as {name}"), ""))
-                })
-            }
-        };
-        let mut answer = json!({ "user": session["user"], "session_id": session["session_id"], "saved_to": null, "next": null });
-        match saved {
-            Ok((path, next)) => {
-                answer["saved_to"] = path.into();
-                if session["user"]["kind"] == "agent" {
-                    answer["next"] = next;
-                }
-            }
-            Err(error) => {
-                answer["warning"] = format!("The new session was created but could not be saved: {}", error.message).into();
-            }
+        if self.matches.get_flag("login-stdin") {
+            return Err(invalid("Use --passcode-stdin to supply the old passcode."));
         }
-        Ok(answer)
+        if args.flag("finish") {
+            if self.profile.is_some() || args.flag("passcode_stdin") {
+                return Err(invalid("Use --finish without a username or passcode."));
+            }
+            let admin = client.control(&client.start()?, "migration-admins", &json!({}))?;
+            let admin = admin.as_array().ok_or_else(|| internal("Missing administrator names."))?;
+            let removed = client.home.finish_migration(admin, args.flag("include_admins"))?;
+            return Ok(json!({ "removed": removed }));
+        }
+        if args.flag("include_admins") {
+            return Err(invalid("Use --include-admins only with --finish."));
+        }
+        let name = self.profile.map(|name| name.trim_start_matches('@'))
+            .filter(|name| valid_login_name(name)).ok_or_else(|| invalid("Give only your old username with --as."))?;
+        if client.call("auth.human", None, &json!({ "username": name }))?["human"] == true {
+            return Err(invalid("People keep their passcode, so there is nothing to migrate. Use --as with your username and type the passcode."));
+        }
+        if !args.flag("passcode_stdin") && !io::stdin().is_terminal() {
+            return Err(Error::new("AUTH_REQUIRED", "Add --passcode-stdin, and give your old passcode as standard input."));
+        }
+        let passcode = if args.flag("passcode_stdin") { stdin()? } else { hidden_passcode("Old passcode: ")? };
+        let created = client.call("auth.migrate", None, &json!({ "username": name, "passcode": passcode.trim() }))?;
+        let mut output = registration(created);
+        if output["user"]["admin"] != true && let Err(error) = client.home.remove_legacy_profile(name) {
+            output["warning"] = format!("The login changed, but the legacy profile was not removed: {}", error.message).into();
+        }
+        Ok(output)
     }
 
-    fn logout(&self) -> Res<Value> {
-        let client = self.client()?;
-        let identity = Identity::resolve(&client.home, self.profile)?;
-        let mut session = client.call("auth.logout", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
-        if let Err(error) = identity.forget(&client.home) {
-            session["warning"] = format!("The session ended, but the local copy could not be removed: {}", error.message).into();
+    fn rotate(&self) -> Res<Value> {
+        let mut client = self.client()?;
+        let identity = Identity::resolve(&mut client, self)?;
+        let created = client.call("auth.rotate", Some(&identity.token), &json!({}))?;
+        if let Some(token) = created["token"].as_str() {
+            client.end_on_drop(token);
         }
-        Ok(session)
-    }
-
-    fn rotate(&self, show: bool) -> Res<Value> {
-        let client = self.client()?;
-        let identity = Identity::resolve(&client.home, self.profile)?;
-        let created = client.call("auth.rotate", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
-        let mut out = json!({ "username": created["user"]["username"], "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
-        let saved = match &identity.source {
-            Source::Profile(name) => {
-                let mut profile = client.home.load_profile(name).unwrap_or(json!({}));
-                for key in ["token", "passcode", "session_id"] {
-                    profile[key] = created[key].clone();
-                }
-                out["profile"] = json!(name);
-                if created["user"]["kind"] == "agent" {
-                    out["next"] = next_step(&format!("--as {name}"), "");
-                }
-                client.home.save_profile(name, &profile).map(|path| {
-                    out["passcode_saved_in"] = json!(path.to_string_lossy());
-                    if !show && created["user"]["kind"] == "agent" {
-                        out["passcode"] = Value::Null;
-                    }
-                })
-            }
-            Source::File(path) => files::write_private(Path::new(path), created["token"].as_str().unwrap_or_default().as_bytes()).map_err(Error::from),
-            Source::Token => Err(invalid("LALIA_SESSION is no longer valid")),
-        };
-        if let Err(e) = saved {
-            out["warning"] = json!(format!("The new session was not saved: {}. Sign in again with the new passcode.", e.message));
-        }
-        Ok(out)
+        Ok(registration(created))
     }
 
     // Delivery
@@ -868,7 +819,7 @@ struct Feed {
 impl Feed {
     fn open(call: &Call, args: &Args, deadline: Option<Instant>) -> Res<Self> {
         let mut client = call.client()?;
-        let identity = Identity::resolve(&client.home, call.profile)?;
+        let identity = Identity::resolve(&mut client, call)?;
         client.deadline = deadline;
         client.start()?;
         Ok(Self { client, identity, types: args.0.get("type").cloned(), after: 0, connected: false, deadline })
@@ -911,67 +862,97 @@ impl Feed {
 
 // Choosing who we are
 
-enum Source {
-    Profile(String),
-    File(String),
-    Token,
-}
-
 struct Identity {
     token: String,
-    source: Source,
 }
 
 impl Identity {
-    /// Exactly one identity must be named by this very command or its environment. There
-    /// is deliberately no default, not even when only one profile exists.
-    fn resolve(home: &Home, profile: Option<&String>) -> Res<Self> {
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let (token, file, named) = (env("LALIA_SESSION"), env("LALIA_SESSION_FILE"), profile.cloned().or(env("LALIA_AS")));
-        match (named, file, token) {
-            (Some(name), None, None) => {
-                let name = name.trim_start_matches('@').to_ascii_lowercase();
-                let unusable = |why: String| Error::new("AUTH_REQUIRED", why).with("profiles", home.profiles());
-                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <role> --model <model>`.")))?;
-                let token = saved["token"].as_str().ok_or_else(|| unusable(format!("@{name} is signed out. Run `lalia auth login {name}`.")))?.to_string();
-                Ok(Self { token, source: Source::Profile(name) })
+    fn resolve(client: &mut Client, call: &Call) -> Res<Self> {
+        let environment = env_setting("LALIA_LOGIN")?;
+        let from_stdin = call.matches.get_flag("login-stdin");
+        let value = match (call.profile, from_stdin, environment) {
+            (Some(value), false, None) => value.clone(),
+            (None, true, None) => stdin()?.trim().to_string(),
+            (None, false, Some(value)) => value,
+            (None, false, None) => return Err(login_required()),
+            _ => return Err(invalid("Use only one of --as, --login-stdin and LALIA_LOGIN.")),
+        };
+        let value = value.trim_start_matches('@');
+        if let Some((name, passcode)) = value.split_once(':')
+            && valid_login_name(name) && !passcode.is_empty() && passcode.len() < 256
+            && passcode.bytes().all(|b| b.is_ascii_graphic())
+        {
+            if !passcode.starts_with("lp_") && call.profile.is_none() {
+                return Self::human(client, name, passcode);
             }
-            (None, Some(path), None) => {
-                let token = std::fs::read_to_string(&path).map_err(|e| Error::new("AUTH_REQUIRED", format!("Cannot read LALIA_SESSION_FILE: {e}")))?;
-                Ok(Self { token: token.trim().into(), source: Source::File(path) })
-            }
-            (None, None, Some(token)) => Ok(Self { token, source: Source::Token }),
-            (None, None, None) => Err(Error::new(
-                "AUTH_REQUIRED",
-                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <role> --model <model>`.",
-            )
-            .with("profiles", home.profiles())),
-            _ => Err(invalid("Use only one of --as (or LALIA_AS), LALIA_SESSION_FILE and LALIA_SESSION.")),
+            return Ok(Self { token: value.into() });
         }
+        if call.profile.is_some() && valid_login_name(value) && io::stdin().is_terminal()
+            && client.call("auth.human", None, &json!({ "username": value }))?["human"] == true
+        {
+            let passcode = hidden_passcode("Passcode: ")?;
+            return Self::human(client, value, &passcode);
+        }
+        Err(if valid_login_name(value) { passcode_missing(value) } else { login_required() })
     }
 
-    /// Add the way back in when a session has ended.
+    fn human(client: &mut Client, name: &str, passcode: &str) -> Res<Self> {
+        let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
+        let token = session["token"].as_str().ok_or_else(|| internal("Missing sign-in token."))?;
+        client.end_on_drop(token);
+        Ok(Self { token: token.into() })
+    }
+
     fn explain(&self, e: Error) -> Error {
-        match &self.source {
-            Source::Profile(name) if e.code == "AUTH_REQUIRED" => e.with("hint", format!("lalia auth login {name}")),
+        match e.code {
+            "AUTH_REQUIRED" => e.with("hint", login_required().message),
+            "INVALID_CREDENTIALS" => match self.token.split_once(':') {
+                Some((name, passcode)) if !passcode.starts_with("lp_") => e.with("hint", format!(
+                    "A passcode from before the upgrade works only one time, as standard input of `lalia auth migrate --as {name} --passcode-stdin`. It gives you a new login.")),
+                _ => e,
+            },
             _ => e,
         }
     }
+}
 
-    /// Drop a session that has ended. The saved passcode stays, so signing in again works.
-    fn forget(&self, home: &Home) -> Res<()> {
-        match &self.source {
-            Source::Profile(name) => {
-                if let Some(mut profile) = home.load_profile(name) {
-                    profile["token"] = Value::Null;
-                    home.save_profile(name, &profile)?;
-                }
-            }
-            Source::File(path) => std::fs::remove_file(path)?,
-            Source::Token => {}
-        }
-        Ok(())
+fn login_required() -> Error {
+    Error::new("AUTH_REQUIRED", format!(
+        "Use your own username:passcode from registration. {} If you are new, run `lalia auth register <role> --model <model>`. \
+         Do not use another agent's account.", crate::error::MIGRATE))
+}
+
+/// Explain a username without a passcode. The answer is the same for each name, so it says
+/// nothing about which accounts exist or where an old passcode is.
+fn passcode_missing(name: &str) -> Error {
+    Error::new("AUTH_REQUIRED", format!(
+        "`{name}` is a username without its passcode. Use your own username:passcode from registration. \
+         If `{name}` is your own account from before the upgrade, run `lalia auth migrate --as {name} --passcode-stdin` one time, \
+         with your old passcode as standard input. It gives you a new login and keeps your account. \
+         If you do not have your old passcode, ask a person who is an administrator to reset it. \
+         If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account."))
+}
+
+fn valid_login_name(name: &str) -> bool {
+    (2..=crate::mentions::MAX_NAME).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn hidden_passcode(prompt: &str) -> Res<String> {
+    if !io::stdin().is_terminal() {
+        return Err(login_required());
     }
+    rpassword::prompt_password(prompt).map_err(Error::from)
+}
+
+fn registration(created: Value) -> Value {
+    let name = created["user"]["username"].as_str().unwrap_or_default();
+    let passcode = created["passcode"].as_str().unwrap_or_default();
+    let is_agent = created["user"]["kind"] == "agent";
+    let login = is_agent.then(|| format!("{name}:{passcode}"));
+    json!({ "username": name, "user": created["user"], "login": login,
+        "passcode": (!is_agent).then_some(passcode),
+        "next": is_agent.then(|| next_step("--as '<your-login>'", "")) })
 }
 
 /// The exact command that starts listening. It repeats LALIA_HOME and the path to this

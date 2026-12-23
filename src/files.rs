@@ -1,4 +1,4 @@
-//! Everything Lalia keeps on disk: LALIA_HOME, private files and local profiles.
+//! Everything Lalia keeps on disk: LALIA_HOME, private files and migration cleanup.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::error::{Error, Res, internal, not_found};
 
@@ -74,44 +74,52 @@ impl Home {
         }
         Ok(lock)
     }
-    pub fn profile(&self, name: &str) -> PathBuf {
-        self.0.join("profiles").join(format!("{}.json", name.trim_start_matches('@').to_ascii_lowercase()))
-    }
-
-    pub fn load_profile(&self, name: &str) -> Option<Value> {
-        // The name becomes a file name, so it must not be able to leave the directory.
-        if name.contains(['/', '\\', '\0']) {
-            return None;
+    fn legacy_profiles(&self) -> Res<Option<PathBuf>> {
+        let dir = self.0.join("profiles");
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(dir)),
+            Ok(_) => Err(Error::new("FORBIDDEN", "The legacy profiles path is not a directory.")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        serde_json::from_slice(&fs::read(self.profile(name)).ok()?).ok()
     }
 
-    pub fn save_profile(&self, name: &str, profile: &Value) -> Res<PathBuf> {
-        let path = self.profile(name);
-        private_dir(&self.0.join("profiles"))?;
-        write_private(&path, format!("{profile:#}\n").as_bytes())?;
-        Ok(path)
+    pub fn remove_legacy_profile(&self, name: &str) -> Res<()> {
+        if let Some(dir) = self.legacy_profiles()? {
+            match fs::remove_file(dir.join(format!("{}.json", name.to_ascii_lowercase()))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            remove_empty_profiles(&dir)?;
+        }
+        Ok(())
     }
 
-    /// Saved identities without their secrets.
-    pub fn profiles(&self) -> Vec<Value> {
-        let here = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
-        let mut found: Vec<Value> = fs::read_dir(self.0.join("profiles"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = path.file_name()?.to_str()?.strip_suffix(".json")?.to_string();
-                let p = self.load_profile(&name)?;
-                Some(json!({
-                    "name": name, "signed_in": p["token"].is_string(), "kind": p["kind"], "note": p["note"], "directory": p["directory"],
-                    "here": here.is_some() && p["directory"].as_str() == here.as_deref(), "created_at": p["created_at"], "file": path.to_string_lossy(),
-                }))
-            })
-            .collect();
-        found.sort_by_key(|p| (!p["here"].as_bool().unwrap_or(false), p["name"].as_str().unwrap_or_default().to_string()));
-        found
+    pub fn finish_migration(&self, admins: &[Value], include_admins: bool) -> Res<usize> {
+        let Some(dir) = self.legacy_profiles()? else { return Ok(0) };
+        let mut removed = 0;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(name) = file.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+            if !entry.file_type()?.is_file() || (!include_admins && admins.iter().any(|admin| {
+                admin.as_str().is_some_and(|admin| admin.eq_ignore_ascii_case(name))
+            })) {
+                continue;
+            }
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+        remove_empty_profiles(&dir)?;
+        Ok(removed)
+    }
+}
+
+fn remove_empty_profiles(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir(dir) {
+        Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) => Ok(()),
+        result => result,
     }
 }
 

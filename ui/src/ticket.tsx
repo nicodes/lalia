@@ -1,12 +1,13 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { short } from "./address";
 import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
 import { People } from "./crew";
 import { toComment } from "./links";
 import { Files } from "./files";
 import { live } from "./live";
-import { WorkFacts } from "./work";
-import { ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { Branch, PullRequests } from "./work";
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 export function TicketPage() {
   const params = useParams<{ id: string; comment?: string }>();
@@ -77,10 +78,7 @@ export function TicketPage() {
                     <li class="message" id={`comment-${c.id}`}>
                       <Avatar name={c.author} />
                       <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /></div>
-                      <div class="actions">
-                        <CopyLink path={toComment(id(), c.id)} />
-                        <Show when={mayRedact() && !c.redacted_at}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></Show>
-                      </div>
+                      <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
                     </li>
                   )}
                 </For>
@@ -106,9 +104,12 @@ export function TicketPage() {
                 <dt>{t().reviewers.length === 1 ? "Reviewer" : "Reviewers"}</dt>
                 <dd class="reviewers"><People names={t().reviewers} /></dd>
               </Show>
-              <Show when={!t().redacted_at}>
-                <WorkFacts ticket={t().id} />
+              <Show when={t().subscribers?.length}>
+                <dt>Subscribed</dt>
+                <dd class="subscribed"><Few all={t().subscribers!.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }))}>{(name) => <A href={`/a/${name}`}>{name}</A>}</Few></dd>
               </Show>
+              <PullRequests all={t().prs} />
+              <Show when={!t().redacted_at}><Branch ticket={t().id} /></Show>
               <dt>Created by</dt>
               <dd><A class="person" href={`/a/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
             </dl>
@@ -149,7 +150,8 @@ export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string
       return said.join(" and ") || "changed the tags";
     }
     case "work_set": return `linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`;
-    case "work_cleared": return "removed the branch and PR";
+    case "work_cleared": return "removed the branch";
+    case "prs_changed": return [d.added?.length && `added ${names(d.added.map(short))}`, d.removed?.length && `removed ${names(d.removed.map(short))}`].filter(Boolean).join(" and ") || "changed the pull requests";
     case "assignees_changed":
       // Its actor is the one who was removed.
       if (d.automatic) return "is no longer an assignee, since people only read";
