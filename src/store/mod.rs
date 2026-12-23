@@ -829,9 +829,9 @@ impl Ctx<'_> {
         for (count, minutes) in self.store.limits.pair {
             self.window(
                 "SELECT created_at FROM notifications
-                 WHERE user_id = ?1 AND from_id = ?2 AND (source_kind IN ('message', 'comment')
-                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value IN ('here', 'subscription')))
-                   AND (?4 OR reasons <> '[\"subscription\"]')
+                 WHERE user_id = ?1 AND from_id = ?2 AND (
+                    (source_kind IN ('message', 'comment') AND reasons <> '[\"subscription\"]')
+                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here' OR (?4 AND value = 'subscription')))
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
                 &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,

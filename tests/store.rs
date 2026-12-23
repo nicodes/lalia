@@ -496,6 +496,21 @@ fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
 }
 
 #[test]
+fn a_review_with_a_subscription_does_not_spend_the_direct_message_limit() {
+    let w = World::new("subscription-review-limit").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.ok("board.create", json!({ "name": "Tasks" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.review", json!({ "id": 1, "username": "hermes" }));
+    atlas.send("@hermes Direct mention");
+    let inbox = hermes.inbox();
+    assert_eq!(inbox[0]["reasons"], json!(["review", "subscription"]));
+    assert_eq!(inbox[1]["reasons"], json!(["mention"]));
+}
+
+#[test]
 fn a_ticket_comment_carries_all_pending_changes_once_even_after_reopen() {
     let w = World::new("subscription-batches");
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));

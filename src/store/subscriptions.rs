@@ -133,7 +133,8 @@ pub(super) fn collect_for_archive(ctx: &Ctx, ticket: i64) -> Res<()> {
     ctx.tx.execute("DELETE FROM subscription_batches WHERE ticket_id = ?1 AND user_id <> ?2", params![ticket, ctx.me.id])?;
     for (user, changes) in pending {
         ctx.tx.execute(
-            "INSERT INTO subscription_batches (ticket_id, author_id, user_id, first_at, due_at, event_ids) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            "INSERT INTO subscription_batches (ticket_id, author_id, user_id, first_at, due_at, event_ids, archive_notice)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, 1)",
             params![ticket, ctx.me.id, user, ctx.now, changes],
         )?;
     }
@@ -150,17 +151,17 @@ fn deliver_batch(store: &Store, tx: &Transaction, time: DateTime<Utc>, author: i
 
 impl Store {
     pub(crate) fn flush_subscriptions(&self, time: DateTime<Utc>) -> Res<()> {
+        const DUE: &str = "FROM subscription_batches p JOIN tickets t ON t.id = p.ticket_id JOIN boards b ON b.id = t.board_id
+            WHERE p.due_at <= ?1 AND (p.archive_notice = 1 OR (t.archived_at IS NULL AND b.archived_at IS NULL))";
         let mut db = self.db();
         let now = stamp(time);
-        if !db.query_row("SELECT EXISTS (SELECT 1 FROM subscription_batches WHERE due_at <= ?1)", [&now], |row| row.get::<_, bool>(0))? {
+        if !db.query_row(&format!("SELECT EXISTS (SELECT 1 {DUE})"), [&now], |row| row.get::<_, bool>(0))? {
             return Ok(());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let due: Vec<(i64, i64, i64, String)> = tx.prepare_cached(
-            "SELECT p.ticket_id, p.author_id, p.user_id, b.name
-             FROM subscription_batches p JOIN tickets t ON t.id = p.ticket_id JOIN boards b ON b.id = t.board_id
-             WHERE p.due_at <= ?1 ORDER BY p.due_at LIMIT 100",
-        )?.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        let due: Vec<(i64, i64, i64, String)> = tx.prepare_cached(&format!(
+            "SELECT p.ticket_id, p.author_id, p.user_id, b.name {DUE} ORDER BY p.due_at LIMIT 100",
+        ))?.query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let mut events = Vec::new();
         for (ticket, author, user, board) in due {
