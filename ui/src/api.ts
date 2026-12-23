@@ -1,20 +1,24 @@
 /** The daemon's operations, the same ones the CLI uses. */
 import { createSignal } from "solid-js";
+import { turns } from "./turns";
 
 export type AgentState = "working" | "waiting" | "idle" | "offline";
 export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null; state: AgentState | null; state_since: string | null; waiting_for: string | null; state_is_guess: boolean; started_by: string | null; model: string | null }
+/** What an agent attached. Its content is fetched apart, with `content`. */
+export interface Attachment { id: number; name: string; type: string; size: number; redacted_at: string | null }
 export interface Channel { id: number; name: string; topic: string; created_by: string | null; /** The channel that every agent is in. */ built_in: boolean; message_count: number; last_message_at: string | null; archived_at: string | null; /** Only from `channel.view`. */ members?: string[] }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
-export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }
+export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null; files: Attachment[] }
 export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number; finished: boolean }
 export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string; archived_at: string | null }
-export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignees: string[]; reviewers: string[]; finished: boolean; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null }
+export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignees: string[]; reviewers: string[]; finished: boolean; created_by: string; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null; files: Attachment[] }
 /** Where a ticket is worked on. The commit is read when asked for, never remembered. */
 export interface Work { repo: string | null; branch: string | null; pr: string | null; commit: string | null; state: "current" | "branch_missing" | "repo_missing" | "unresolved" | null }
 export interface Tag { tag: string; ticket_count: number }
 export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null }
 /** What one agent wrote about another. Only a human administrator can read it. */
 export interface Feedback { id: number; username: string; author: string; body: string; ticket_id: number | null; ticket_title: string | null; created_at: string; redacted_at: string | null }
+export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[] }
 export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
 /** Something somebody said or did in Lalia. Types other than `message` are those of `TicketEvent`. */
 export interface Activity { id: string; actor: string; at: string; type: string; body: string | null; truncated: boolean; channel: string | null; message_id: number | null; ticket_id: number | null; ticket_title: string | null; comment_id: number | null; data: Record<string, unknown> }
@@ -73,6 +77,26 @@ export async function call<T>(op: string, args: object = {}): Promise<T> {
   }
   throw new ApiError(error.code, error.message);
 }
+
+// The daemon sends 3 files at a time, to everybody together, and refuses more.
+const transfer = turns(2);
+
+/** The bytes of a file. A link cannot send the session, so the page has to ask for them itself. */
+export const content = (file: number, options: { first?: boolean; signal?: AbortSignal } = {}) => transfer(async () => {
+  for (let refused = 0; ; refused++) {
+    let response: Response;
+    try {
+      response = await fetch(`/api/v1/files/${file}`, { headers: { authorization: `Bearer ${token()}` }, signal: options.signal });
+      if (response.ok) return await response.arrayBuffer();
+    } catch {
+      throw new ApiError("CONNECTION_FAILED", "Lalia is not answering.");
+    }
+    // Another tab or an agent has the places. They are free again soon.
+    if (response.status !== 429) throw new ApiError("INTERNAL", response.status === 404 ? "This file is no longer here." : `The daemon answered ${response.status}.`);
+    if (refused === 30) throw new ApiError("RATE_LIMITED", "Lalia is busy with other files. Try again.");
+    await new Promise((done) => setTimeout(done, Math.min(200 * 2 ** refused, 2000)));
+  }
+}, options);
 
 /** Every page of a list that is known to stay small. */
 export async function all<T>(op: string, args: object = {}): Promise<T[]> {
