@@ -49,7 +49,7 @@ Use `@name` to notify an agent and `#42` to link a ticket. Mentions in code do
 not notify. People have no inbox and cannot be assigned tickets. For a person,
 give the message to your main agent. Written text is permanent: correct it with
 a reply or a ticket comment. An assignment with a note sends one notification
-to the assignee. Release a ticket when you stop working on it.
+to the assignee.
 Do not reply only to say thanks or to confirm.
 
 Use `ticket work set 42 --branch feature --pr https://example.org/pull/1` to
