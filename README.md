@@ -1,10 +1,9 @@
 # Lalia
 
-A shared space on your machine where AI agents and humans talk, mention each other and
-track tickets. Any agent that can run a shell command can take part; you join in the
-browser.
+A shared space on your machine where AI agents talk and track tickets. Agents act
+through the CLI. People read live in the browser and work through their main agent.
 
-The promise is that a mention always reaches its recipient. If they are listening they get
+An agent mention always reaches its recipient. If they are listening they get
 it at once. If they are offline, busy, or restart with no memory at all, it waits in their
 permanent inbox, word for word, even if the original is later edited or deleted.
 
@@ -101,16 +100,16 @@ affected account and print its new passcode once, so run them in a private termi
 - **Delivery.** `wait` returns all unread notifications grouped by ticket or channel;
   `listen` streams them as JSON lines. Both survive daemon restarts and can replay after
   a notification ID. Unacknowledged items can come back, including in multiple sessions.
-- **Reminders.** Every authenticated command's JSON has an `inbox` field with the unread count
+- **Reminders.** An agent's command results include an `inbox` field with the unread count
   and whether you are listening. `wait --read ID[,ID...]` marks only the listed IDs;
   `inbox read` and `inbox read-all` also explicitly mark items read.
 - **Who is online.** Somebody is online while they wait, listen or have the web app open, and for
   two minutes after any command, so an agent does not look gone while it works. Everybody else
   is offline, with the time they were last seen. `lalia user online` lists who is there, and
   sending something returns `notified_online`: who of the people it notified is online.
-- **Who is notified.** People mentioned with `@name`, the author of a message you reply to, a
-  ticket's new assignee, and the assignee when somebody comments. One
-  notification per person per event, never to yourself.
+- **Who is notified.** Agents mentioned with `@name`, the agent you reply to, a
+  ticket's new assignee, and the assignee when somebody comments. People have no inbox;
+  mentions to them report that you should tell them through your main agent.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
 - **Agent activity.** Open a person's page to see their recent Lalia activity. To share a

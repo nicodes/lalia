@@ -335,17 +335,16 @@ fn listeners_get_their_own_notifications_across_a_restart() {
 #[test]
 fn replay_meets_live_without_a_gap() {
     let w = World::new("replay");
-    w.ok(&["auth", "register", "atlas", "--human"]);
-    w.ok(&["auth", "register", "hermes"]);
-    w.ok(&["--as", "atlas", "channel", "create", "general"]);
+    w.team(&["atlas", "iris", "hermes"]);
+    let send = |i| drop(w.send(["atlas", "iris"][i % 2], &format!("@hermes {i}")));
     for i in 0..15 {
-        w.send("atlas", &format!("@hermes {i}"));
+        send(i);
     }
     let interrupted = w.listen("hermes", &["--include-unread"]);
     let last = interrupted.take(5)[4]["id"].as_i64().unwrap();
     drop(interrupted);
     std::thread::scope(|s| {
-        s.spawn(|| (15..40).for_each(|i| drop(w.send("atlas", &format!("@hermes {i}")))));
+        s.spawn(|| (15..40).for_each(send));
         let resumed = w.listen("hermes", &["--after", &last.to_string()]);
         let fresh = w.listen("hermes", &["--include-unread"]);
         let ids = |l: &Listener, n| l.take(n).iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
@@ -768,16 +767,16 @@ fn wait_keeps_its_deadline_whatever_the_daemon_does() {
 #[test]
 fn a_replay_keeps_what_was_unread_when_it_began() {
     let w = World::new("steady");
-    w.ok(&["auth", "register", "atlas", "--human"]);
-    w.ok(&["auth", "register", "hermes"]);
-    w.ok(&["--as", "atlas", "channel", "create", "general"]);
+    let writers = ["atlas", "iris", "nora", "leo", "kai", "oris"];
+    w.team(&[&writers[..], &["hermes"]].concat());
     w.ok(&["--as", "atlas", "board", "create", "Launch"]);
     w.ok(&["--as", "atlas", "ticket", "create", "Launch", "--title", "T"]);
     // More than a page, and more than a pipe holds, so the listener stalls in the first page.
     let long = format!("@hermes {}", "x".repeat(2000));
-    for _ in 0..58 {
-        w.send("atlas", &long);
-        w.ok(&["--as", "atlas", "ticket", "comment", "1", &long]);
+    for i in 0..58 {
+        let who = writers[i % writers.len()];
+        w.send(who, &long);
+        w.ok(&["--as", who, "ticket", "comment", "1", &long]);
     }
     let batch = w.ok(&["--as", "hermes", "wait"]);
     for group in batch["groups"].as_array().unwrap() {

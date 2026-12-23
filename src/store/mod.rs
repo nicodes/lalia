@@ -29,7 +29,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -239,6 +239,9 @@ impl Store {
         if version < 7 {
             tx.execute_batch(include_str!("migrations/0007_ticket_work.sql"))?;
         }
+        if version < 8 {
+            boards::release_human_holds(&tx, &stamp(Utc::now()), None, None)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
@@ -297,6 +300,9 @@ impl Store {
         let me = authenticate(&tx, token, time)?;
         if command.auth == Auth::Admin && !me.admin {
             return Err(Error::new("FORBIDDEN", "Only an administrator can do that."));
+        }
+        if me.human && command.agent_only() {
+            return Err(Error::new("FORBIDDEN", "People read Lalia and work through their main agent. Human accounts have no inbox."));
         }
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
@@ -450,7 +456,7 @@ impl Store {
 }
 
 fn with_notice(mut result: Value, notice: Value) -> Value {
-    if let Some(map) = result.as_object_mut() {
+    if !notice.is_null() && let Some(map) = result.as_object_mut() {
         map.insert("inbox".into(), notice);
     }
     result
@@ -510,6 +516,24 @@ struct Filter {
     values: Vec<Box<dyn ToSql>>,
 }
 
+#[derive(Default)]
+struct MentionFailures {
+    unresolved: Vec<String>,
+    human: Vec<String>,
+}
+
+impl MentionFailures {
+    fn extend(&mut self, other: Self) {
+        for (names, more) in [(&mut self.unresolved, other.unresolved), (&mut self.human, other.human)] {
+            for name in more {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+}
+
 impl Filter {
     /// `clause` marks its one parameter with `?`.
     fn and(&mut self, clause: &str, value: impl ToSql + 'static) {
@@ -554,6 +578,9 @@ impl Ctx<'_> {
 
     /// The reminder added to every authenticated result.
     fn notice(&self) -> Res<Value> {
+        if self.me.human {
+            return Ok(Value::Null);
+        }
         let unread: i64 = self.tx.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [self.me.id], |r| r.get(0))?;
         Ok(json!({ "unread": unread, "listening": self.store.is_listening(self.me.id) }))
     }
@@ -636,10 +663,22 @@ impl Ctx<'_> {
             .ok_or_else(|| not_found(format!("User `{name}`")))
     }
 
-    /// Creators and administrators manage channels and boards.
+    fn agent_id(&self, name: &str) -> Res<i64> {
+        let user = self.user_id(name)?;
+        let human: bool = self.tx.query_row("SELECT kind = 'human' FROM users WHERE id = ?1", [user], |r| r.get(0))?;
+        if human {
+            return Err(invalid(format!("@{} is a person and cannot hold tickets. Tell the person through your main agent.", name.trim_start_matches('@'))));
+        }
+        Ok(user)
+    }
+
+    /// Agents can manage legacy human-owned containers without changing attribution.
     fn manage(&self, table: &str, id: i64) -> Res<()> {
-        let owner: i64 = self.tx.query_row(&format!("SELECT created_by FROM {table} WHERE id = ?1"), [id], |r| r.get(0))?;
-        if owner == self.me.id || self.me.admin {
+        let (owner, human): (i64, bool) = self.tx.query_row(
+            &format!("SELECT u.id, u.kind = 'human' FROM {table} c JOIN users u ON u.id = c.created_by WHERE c.id = ?1"),
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if owner == self.me.id || self.me.admin || (human && !self.me.human) {
             return Ok(());
         }
         Err(Error::new("FORBIDDEN", "Only its creator or an administrator can change that."))
@@ -657,9 +696,6 @@ impl Ctx<'_> {
 
     /// Stop two agents answering each other for ever.
     fn break_loop(&self, user: i64, name: &str) -> Res<()> {
-        if self.me.human {
-            return Ok(());
-        }
         for (count, minutes) in self.store.limits.pair {
             self.window(
                 "SELECT created_at FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_kind IN ('message', 'comment') ORDER BY id DESC LIMIT 1 OFFSET ?3",
@@ -684,30 +720,30 @@ impl Ctx<'_> {
         Err(Error::new("RATE_LIMITED", message()).with("retry_after_seconds", seconds))
     }
 
-    /// Record who `text` mentions. Returns users mentioned here for the first time, and
-    /// handles that match nobody.
-    fn mentions(&self, kind: &str, item: i64, text: &str) -> Res<(Vec<i64>, Vec<String>)> {
-        let (mut fresh, mut unresolved) = (Vec::new(), Vec::new());
+    /// Record newly mentioned agents and report undeliverable handles separately.
+    fn mentions(&self, kind: &str, item: i64, text: &str) -> Res<(Vec<i64>, MentionFailures)> {
+        let (mut fresh, mut failures) = (Vec::new(), MentionFailures::default());
         let handles = crate::mentions::parse(text);
         if handles.len() > 50 {
             return Err(invalid("One item can mention at most 50 users."));
         }
         for handle in handles {
-            match self.tx.query_row("SELECT id FROM users WHERE name = ?1", [&handle], |r| r.get::<_, i64>(0)).optional()? {
-                Some(user) => {
+            match self.tx.query_row("SELECT id, kind = 'human' FROM users WHERE name = ?1", [&handle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))).optional()? {
+                Some((user, false)) => {
                     if self.tx.execute("INSERT OR IGNORE INTO mentions VALUES (?1, ?2, ?3)", params![kind, item, user])? == 1 {
                         fresh.push(user);
                     }
                 }
-                None => unresolved.push(handle),
+                Some((_, true)) => failures.human.push(handle),
+                None => failures.unresolved.push(handle),
             }
         }
-        Ok((fresh, unresolved))
+        Ok((fresh, failures))
     }
 
     /// Store one permanent notification per recipient, merging their reasons, and add
     /// `notified` and `unresolved_mentions` to `result`.
-    fn deliver(&mut self, mut result: Value, source: Value, content: &str, mut recipients: Vec<(i64, &'static str)>, unresolved: Vec<String>) -> Res<Value> {
+    fn deliver(&mut self, mut result: Value, source: Value, content: &str, mut recipients: Vec<(i64, &'static str)>, failures: MentionFailures) -> Res<Value> {
         recipients.retain(|r| r.0 != self.me.id);
         let mut merged: Vec<(i64, Vec<&str>)> = Vec::new();
         for (user, reason) in recipients {
@@ -719,7 +755,9 @@ impl Ctx<'_> {
         }
         let mut notified = Vec::new();
         for (user, reasons) in merged {
-            let name: String = self.tx.query_row("SELECT name FROM users WHERE id = ?1", [user], |r| r.get(0))?;
+            let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
+                continue;
+            };
             if source["kind"] != "ticket" {
                 self.break_loop(user, &name)?;
             }
@@ -732,9 +770,16 @@ impl Ctx<'_> {
             self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
             notified.push(name);
         }
+        if !notified.is_empty() {
+            self.emit(json!({ "type": "online" }));
+        }
         let map: &mut Map<_, _> = result.as_object_mut().ok_or_else(|| internal("expected an object"))?;
         map.insert("notified".into(), json!(notified));
-        map.insert("unresolved_mentions".into(), json!(unresolved));
+        map.insert("unresolved_mentions".into(), json!(failures.unresolved));
+        if !failures.human.is_empty() {
+            map.insert("undeliverable_mentions".into(), json!(failures.human));
+            map.insert("delivery_hint".into(), json!("People have no inbox. Tell the person through your main agent."));
+        }
         Ok(result)
     }
 

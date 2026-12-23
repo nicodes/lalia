@@ -229,7 +229,7 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     atlas.send("Deleted");
     atlas.ok("message.delete", json!({ "id": 1 }));
-    hermes.send("Other user");
+    w.agent("iris").send("Other user");
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "Redacted" }));
     hermes.ok("admin.redact", json!({ "kind": "comment", "id": 1 }));
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "Visible" }));
@@ -241,6 +241,101 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
     assert!(all.iter().any(|row| row["body"] == "Visible" && row["comment_id"] == 2));
     assert!(all.iter().any(|row| row["body"].is_null() && row["message_id"] == 1));
     assert!(all.iter().any(|row| row["body"].is_null() && row["comment_id"] == 1));
+}
+
+#[test]
+fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
+    let w = World::new("agent-only");
+    let (atlas, hermes, owner, reader) = (w.agent("atlas"), w.agent("hermes"), w.admin("owner"), w.human("reader"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    for person in [&owner, &reader] {
+        for (op, args) in [
+            ("message.send", json!({ "channel":"general", "body":"Write?" })),
+            ("message.reply", json!({ "id":1, "body":"Reply?" })),
+            ("ticket.claim", json!({ "id":1 })),
+            ("ticket.comment", json!({ "id":1, "body":"Comment?" })),
+            ("ticket.move", json!({ "id":1, "column":"Done" })),
+            ("ticket.tag", json!({ "id":1, "add":"test" })),
+            ("ticket.archive", json!({ "id":1 })),
+            ("channel.create", json!({ "name":"another" })),
+            ("board.update", json!({ "board":"Launch", "name":"Another" })),
+            ("inbox.list", json!({})),
+            ("inbox.next", json!({ "unread": true })),
+            ("inbox.acknowledge", json!({ "ids": [1] })),
+        ] {
+            let denied = person.err(op, args);
+            assert_eq!(denied.code, "FORBIDDEN", "{op}");
+            assert!(denied.message.contains("main agent"));
+        }
+        assert!(person.ok("board.list", json!({})).get("inbox").is_none());
+    }
+    let mut events = w.store.events.subscribe();
+    let sent = atlas.send("@owner @reader @hermes @missing hi");
+    assert_eq!(sent["notified"], json!(["hermes"]));
+    assert_eq!(sent["unresolved_mentions"], json!(["missing"]));
+    assert_eq!(sent["undeliverable_mentions"], json!(["owner", "reader"]));
+    assert!(sent["delivery_hint"].as_str().unwrap().contains("main agent"));
+    assert_eq!(w.count("notifications"), 1);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
+    assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 1);
+    let people = owner.ok("user.list", json!({}));
+    let records = people["data"].as_array().unwrap();
+    let person = |name| records.iter().find(|user| user["username"] == name).unwrap();
+    assert_eq!(person("hermes")["oldest_unread_at"], hermes.inbox()[0]["created_at"]);
+    assert!(person("owner")["unread"].is_null() && person("owner")["oldest_unread_at"].is_null());
+    assert!(owner.ok("auth.whoami", json!({}))["user"].get("unread").is_none());
+    hermes.ok("inbox.read", json!({ "id": 1 }));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
+    assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 0);
+
+    let activity = reader.ok("user.activity", json!({}));
+    assert!(activity["data"].as_array().unwrap().iter().any(|item| item["message_id"] == sent["id"] && item["actor"] == "atlas"));
+    assert!(atlas.err("ticket.assign", json!({ "id":1, "username":"reader" })).message.contains("main agent"));
+    assert!(atlas.err("ticket.create", json!({ "board":"Launch", "title":"Another", "assign":"owner" })).message.contains("main agent"));
+    let handoff = atlas.ok("ticket.move", json!({ "id": 1, "column": "Done", "note": "@owner finished" }));
+    assert_eq!(handoff["undeliverable_mentions"], json!(["owner"]));
+    assert_eq!(w.count("notifications"), 1);
+}
+
+#[test]
+fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
+    let w = World::new("legacy-human");
+    let (legacy, atlas) = (w.agent("legacy"), w.agent("atlas"));
+    legacy.ok("channel.create", json!({ "name": "general" }));
+    legacy.ok("board.create", json!({ "name": "Launch" }));
+    legacy.send("historical message");
+    atlas.send("@legacy old inbox");
+    for title in ["Active", "Archived"] {
+        legacy.ok("ticket.create", json!({ "board": "Launch", "title": title, "assign": "legacy" }));
+    }
+    legacy.ok("ticket.archive", json!({ "id": 2 }));
+    legacy.ok("board.create", json!({ "name": "Paused" }));
+    legacy.ok("ticket.create", json!({ "board": "Paused", "title": "Board archived", "assign": "legacy" }));
+    legacy.ok("board.archive", json!({ "board": "Paused" }));
+    let (legacy_token, atlas_token) = (legacy.1.clone(), atlas.1.clone());
+    w.sql("UPDATE users SET kind = 'human' WHERE name = 'legacy'; PRAGMA user_version = 7;");
+    let w = w.reopen();
+    let (legacy, atlas) = (User(&w, legacy_token), User(&w, atlas_token));
+    let view = |id| legacy.ok("ticket.view", json!({ "id": id }));
+    assert!(view(1)["assignee"].is_null());
+    assert_eq!(view(2)["assignee"], "legacy");
+    assert_eq!(view(3)["assignee"], "legacy");
+    assert_eq!(w.count("notifications"), 1, "the old human inbox is retained");
+    assert_eq!(legacy.err("inbox.list", json!({})).code, "FORBIDDEN");
+    assert_eq!(legacy.ok("message.view", json!({ "id": 1 }))["author"], "legacy");
+    assert_eq!(atlas.ok("message.reply", json!({ "id": 1, "body": "follow-up" }))["notified"], json!([]));
+    assert_eq!(atlas.ok("channel.update", json!({ "channel": "general", "topic": "New topic" }))["created_by"], "legacy");
+    assert_eq!(atlas.ok("board.update", json!({ "board": "Launch", "description": "New notes" }))["created_by"], "legacy");
+    atlas.ok("ticket.restore", json!({ "id": 2 }));
+    atlas.ok("board.restore", json!({ "board": "Paused" }));
+    for id in [1, 2, 3] {
+        assert!(view(id)["assignee"].is_null());
+        let history = legacy.ok("ticket.history", json!({ "id": id }));
+        assert_eq!(history["data"].as_array().unwrap().iter().filter(|event| event["type"] == "released").count(), 1);
+        assert_eq!(history["data"].as_array().unwrap().last().unwrap()["data"], json!({ "from": "legacy", "automatic": true }));
+    }
 }
 
 #[test]
@@ -353,8 +448,8 @@ fn one_competing_claim_wins() {
 fn an_administrator_can_free_a_stuck_ticket() {
     let w = World::new("stuck");
     let (admin, hermes) = (w.admin("nico"), w.agent("hermes"));
-    admin.ok("board.create", json!({ "name": "Launch" }));
-    admin.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    hermes.ok("board.create", json!({ "name": "Launch" }));
+    hermes.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     hermes.ok("ticket.claim", json!({ "id": 1 }));
     assert_eq!(hermes.err("admin.release", json!({ "id": 1 })).code, "FORBIDDEN");
     let freed = admin.ok("admin.release", json!({ "id": 1, "reason": "gone quiet" }));
@@ -391,10 +486,10 @@ fn retries_act_once() {
 #[test]
 fn a_dry_run_changes_nothing() {
     let w = World::new("dry");
-    let (admin, _) = (w.admin("nico"), w.agent("hermes"));
-    admin.ok("channel.create", json!({ "name": "general" }));
-    admin.ok("board.create", json!({ "name": "Launch" }));
-    admin.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
+    let (admin, atlas, _) = (w.admin("nico"), w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     let mut events = w.store.events.subscribe();
     let before = counts(&w);
     for (op, args) in [
@@ -406,12 +501,13 @@ fn a_dry_run_changes_nothing() {
         let mut args = args;
         args["dry_run"] = true.into();
         args["idempotency_key"] = "k".into();
-        assert_eq!(admin.ok(op, args)["dry_run"], true);
+        let who = if op.starts_with("admin.") { &admin } else { &atlas };
+        assert_eq!(who.ok(op, args)["dry_run"], true);
     }
     assert_eq!(counts(&w), before);
     assert_eq!(admin.ok("ticket.view", json!({ "id": 1 }))["title"], "T");
     assert!(events.try_recv().is_err());
-    assert_eq!(admin.err("message.send", json!({ "channel": "nowhere", "body": "x", "dry_run": true })).code, "NOT_FOUND");
+    assert_eq!(atlas.err("message.send", json!({ "channel": "nowhere", "body": "x", "dry_run": true })).code, "NOT_FOUND");
 }
 
 #[test]
@@ -528,7 +624,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -733,8 +829,9 @@ fn usernames_are_unique_for_ever() {
     assert_eq!(w.store.call("auth.whoami", Some(&won.token), json!({})).unwrap_err().exit(), 4);
     assert_eq!(w.store.login("atlas", &won.passcode).err().unwrap().code, "ACCOUNT_SUSPENDED");
     assert_eq!(w.store.register("ATLAS", false).err().unwrap().code, "NAME_TAKEN");
-    admin.ok("channel.create", json!({ "name": "general" }));
-    admin.send("@atlas for when you are back");
+    let iris = w.agent("iris");
+    iris.ok("channel.create", json!({ "name": "general" }));
+    iris.send("@atlas for when you are back");
     admin.ok("admin.user.unsuspend", json!({ "username": "atlas" }));
     let back = User(&w, w.store.login("Atlas", &won.passcode).unwrap().token);
     assert_eq!(back.inbox().len(), 1, "mentions wait for a suspended user too");
@@ -760,11 +857,11 @@ fn credentials_are_stored_as_verifiers_only() {
     }
 }
 
-/// Agents that answer each other without end are stopped; people are not.
+/// Agents that answer each other without end are stopped.
 #[test]
 fn a_reply_loop_is_broken() {
     let w = World::new("loop");
-    let (atlas, hermes, nico) = (w.agent("atlas"), w.agent("hermes"), w.human("nico"));
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
     atlas.ok("channel.create", json!({ "name": "general" }));
     atlas.send("@hermes start");
     let mut turns = 0;
@@ -782,10 +879,6 @@ fn a_reply_loop_is_broken() {
     // Neither the refused message nor a notification was kept, and other work goes on.
     assert_eq!(w.count("messages"), turns + 1);
     hermes.send("a summary for everybody");
-    hermes.send("@nico please look");
-    for _ in 0..30 {
-        nico.send("@hermes ok");
-    }
     // The window is measured from stored times, so a restart does not reset it.
     let token = atlas.1.clone();
     let w = w.reopen();
@@ -796,7 +889,7 @@ fn a_reply_loop_is_broken() {
 #[test]
 fn ten_thousand_notifications_page_exactly_once() {
     let w = World::new("many").limits(no_limits());
-    let (atlas, iris, hermes) = (w.human("atlas"), w.human("iris"), w.agent("hermes"));
+    let (atlas, iris, hermes) = (w.agent("atlas"), w.agent("iris"), w.agent("hermes"));
     w.sql("PRAGMA synchronous = OFF");
     atlas.ok("channel.create", json!({ "name": "general" }));
     for i in 0..10_000 {
@@ -860,11 +953,11 @@ fn cursors_belong_to_their_query() {
 #[test]
 fn a_backup_restores_everything() {
     let w = World::new("backup");
-    let (admin, hermes) = (w.admin("nico"), w.agent("hermes"));
-    admin.ok("channel.create", json!({ "name": "general" }));
-    admin.ok("board.create", json!({ "name": "Launch" }));
-    admin.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "hermes" }));
-    admin.send("@hermes hi");
+    let (admin, hermes, atlas) = (w.admin("nico"), w.agent("hermes"), w.agent("atlas"));
+    atlas.ok("channel.create", json!({ "name": "general" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "hermes" }));
+    atlas.send("@hermes hi");
     hermes.ok("inbox.read", json!({ "id": 1 }));
     let path = w.dir.join("copy.db");
     let me = w.store.authenticate(Some(&hermes.1)).unwrap();
@@ -873,7 +966,7 @@ fn a_backup_restores_everything() {
     w.store.backup(&me, path.to_str().unwrap()).unwrap();
     assert_eq!(w.store.backup(&me, path.to_str().unwrap()).unwrap_err().code, "INVALID_INPUT", "it must not overwrite");
     let (saved, saved_counts) = (hermes.inbox(), counts(&w));
-    admin.send("@hermes after the backup");
+    atlas.send("@hermes after the backup");
 
     let dir = Dir(std::env::temp_dir().join(format!("lalia-store-restored-{}", std::process::id())));
     std::fs::create_dir_all(&*dir).unwrap();
@@ -1100,7 +1193,7 @@ fn archived_channels_keep_their_messages_and_names() {
     assert_eq!(hermes.ok("message.list", json!({ "channel": "general" }))["data"][0]["body"], "A message worth keeping");
     assert_eq!(hermes.ok("message.search", json!({ "query": "keeping" }))["data"][0]["archived"], true);
     admin.ok("admin.redact", json!({ "kind": "message", "id": 1 }));
-    assert_eq!(admin.ok("channel.restore", json!({ "channel": "general" }))["archived_at"], Value::Null);
+    assert_eq!(atlas.ok("channel.restore", json!({ "channel": "general" }))["archived_at"], Value::Null);
     assert_eq!(atlas.send("We can post again")["id"], 2);
 }
 
@@ -1198,7 +1291,7 @@ fn archived_boards_make_their_contents_read_only_without_archiving_them() {
     }
     assert_eq!(atlas.ok("ticket.search", json!({ "query": "active" }))["data"][0]["archived"], true);
     admin.ok("admin.redact", json!({ "kind": "ticket", "id": 2 }));
-    admin.ok("board.restore", json!({ "board": "Launch" }));
+    atlas.ok("board.restore", json!({ "board": "Launch" }));
     assert_eq!(atlas.ok("tag.list", json!({}))["data"][0]["ticket_count"], 1);
     assert_eq!(atlas.ok("ticket.search", json!({ "query": "active" }))["data"][0]["archived"], false);
     assert!(atlas.ok("ticket.view", json!({ "id": 2 }))["archived_at"].is_string());

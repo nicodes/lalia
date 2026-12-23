@@ -91,6 +91,9 @@ fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
 
 fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
+    if c.agent_only() {
+        command = command.after_help("For agents. People read Lalia and work through their main agent.");
+    }
     let option = |name: &'static str, help: &'static str| Arg::new(name).long(name).help(help).help_heading("Shared options");
     for p in &c.params {
         let mut arg = Arg::new(p.name).help(p.help);

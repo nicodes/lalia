@@ -98,6 +98,9 @@ pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     if archives::set_container(ctx, "boards", board, archived)? {
+        if !archived {
+            release_human_holds(ctx.tx, &ctx.now, Some(board), None)?;
+        }
         board_changed(ctx, board);
     }
     load_board(ctx, board)
@@ -320,7 +323,7 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         Some(column) => find_column(ctx, board, column)?,
         None => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
     };
-    let assignee = args.opt("assign").map(|name| ctx.user_id(name)).transpose()?;
+    let assignee = args.opt("assign").map(|name| ctx.agent_id(name)).transpose()?;
     ctx.tx.execute(
         "INSERT INTO tickets (board_id, column_id, position, title, description, assignee_id, author_id, created_at, updated_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?7)",
         params![board, column, args.str("title"), args.str("description"), assignee, ctx.me.id, ctx.now],
@@ -342,7 +345,7 @@ fn describe(ctx: &mut Ctx, id: i64, mut to: Vec<(i64, &'static str)>) -> Res<Val
     let (mut mentioned, mut unresolved) = ctx.mentions("ticket", id, ticket.text("title"))?;
     let (more, also) = ctx.mentions("ticket", id, ticket.text("description"))?;
     mentioned.extend(more);
-    unresolved.extend(also.into_iter().filter(|h| !unresolved.contains(h)).collect::<Vec<_>>());
+    unresolved.extend(also);
     to.extend(mentioned.into_iter().map(|u| (u, "mention")));
     let source = ticket.source();
     ctx.deliver(ticket.json, source, &text, to, unresolved)
@@ -419,9 +422,6 @@ pub fn work(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 fn editable_work(ctx: &Ctx, id: i64) -> Res<Ticket> {
-    if ctx.me.human {
-        return Err(Error::new("FORBIDDEN", "Set ticket work through your main agent."));
-    }
     let ticket = load(ctx, id)?;
     ticket.require_active()?;
     if !ticket.json["redacted_at"].is_null() {
@@ -518,8 +518,10 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut result = load(ctx, ticket.id)?.json;
     if let Some(mut comment) = note {
         result["comment_id"] = comment["id"].take();
-        for field in ["notified", "unresolved_mentions"] {
-            result[field] = comment[field].take();
+        for field in ["notified", "unresolved_mentions", "undeliverable_mentions", "delivery_hint"] {
+            if let Some(value) = comment.get_mut(field) {
+                result[field] = value.take();
+            }
         }
     }
     Ok(result)
@@ -547,11 +549,35 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
     ctx.tx.execute("UPDATE tickets SET archived_at = ?1, position = ?2 WHERE id = ?3", params![archived.then_some(&ctx.now), end, ticket.id])?;
     close_ticket_gap(ctx, &ticket)?;
     record(ctx, ticket.id, if archived { "archived" } else { "restored" }, json!({}))?;
+    if !archived {
+        release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
+    }
     if let Some(holder) = ticket.assignee.filter(|holder| archived && *holder != ctx.me.id) {
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
-        ctx.deliver(json!({}), ticket.source(), &content, vec![(holder, "archive")], vec![])?;
+        ctx.deliver(json!({}), ticket.source(), &content, vec![(holder, "archive")], MentionFailures::default())?;
     }
     Ok(load(ctx, ticket.id)?.json)
+}
+
+/// Old archived tickets keep their historical holder until they become active again.
+pub(super) fn release_human_holds(tx: &Connection, now: &str, board: Option<i64>, ticket: Option<i64>) -> Res<()> {
+    let mut statement = tx.prepare(
+        "SELECT t.id, u.id, u.name FROM tickets t
+         JOIN boards b ON b.id = t.board_id JOIN users u ON u.id = t.assignee_id
+         WHERE u.kind = 'human' AND t.archived_at IS NULL AND b.archived_at IS NULL
+           AND (?1 IS NULL OR b.id = ?1) AND (?2 IS NULL OR t.id = ?2) ORDER BY t.id",
+    )?;
+    let held = statement.query_map(params![board, ticket], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, holder, name) in held {
+        let data = json!({ "from": name, "automatic": true });
+        tx.execute("UPDATE tickets SET assignee_id = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        tx.execute(
+            "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, 'released', ?3, ?4)",
+            params![id, holder, data.to_string(), now],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn archive_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -604,10 +630,10 @@ pub fn release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    let user = ctx.user_id(args.str("username"))?;
+    let user = ctx.agent_id(args.str("username"))?;
     if ticket.assignee == Some(user) {
         let source = ticket.source();
-        return ctx.deliver(ticket.json, source, "", vec![], vec![]);
+        return ctx.deliver(ticket.json, source, "", vec![], MentionFailures::default());
     }
     if ticket.assignee.is_some_and(|holder| holder != ctx.me.id) {
         return Err(held(&ticket));
@@ -616,7 +642,7 @@ pub fn assign(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let after = load(ctx, ticket.id)?;
     record(ctx, ticket.id, "assigned", json!({ "from": ticket.json["assignee"], "to": after.json["assignee"] }))?;
     let (source, text) = (after.source(), after.snapshot());
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(user, "assignment")], vec![])
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(user, "assignment")], MentionFailures::default())
 }
 
 pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -632,7 +658,7 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         text += &format!(" Reason: {reason}");
     }
     let source = ticket.source();
-    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(holder, "assignment")], vec![])
+    ctx.deliver(load(ctx, ticket.id)?.json, source, &text, vec![(holder, "assignment")], MentionFailures::default())
 }
 
 // Comments and history

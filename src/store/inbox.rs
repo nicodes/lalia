@@ -76,17 +76,20 @@ pub fn count(ctx: &mut Ctx, _: &Args) -> Res<Value> {
 fn changed(ctx: &mut Ctx) {
     let me = ctx.me.id;
     ctx.events.push(Event { to: Some(me), body: json!({ "type": "inbox" }) });
+    ctx.emit(json!({ "type": "online" }));
 }
 
 pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3 AND read_at IS NULL", params![ctx.now, args.id(), ctx.me.id])?;
-    changed(ctx);
+    if ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3 AND read_at IS NULL", params![ctx.now, args.id(), ctx.me.id])? > 0 {
+        changed(ctx);
+    }
     load(ctx, args.id())
 }
 
 pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2", [args.id(), ctx.me.id])?;
-    changed(ctx);
+    if ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2 AND read_at IS NOT NULL", [args.id(), ctx.me.id])? > 0 {
+        changed(ctx);
+    }
     load(ctx, args.id())
 }
 
@@ -94,7 +97,9 @@ pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let newest = high_water(ctx)?;
     let up_to = args.opt_int("up_to").unwrap_or(newest).min(newest);
     let marked = ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND id <= ?3 AND read_at IS NULL", params![ctx.now, ctx.me.id, up_to])?;
-    changed(ctx);
+    if marked > 0 {
+        changed(ctx);
+    }
     Ok(json!({ "marked": marked, "up_to": up_to }))
 }
 
