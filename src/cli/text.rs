@@ -131,7 +131,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
             foreign(out, &item["body"]);
         }
         "comment" => {
-            head(out, &[format!("comment {} on ticket {}", item["id"], item["ticket_id"]), word(&item["author"]), time(&item["created_at"])]);
+            head(out, &[format!("comment {} on ticket {}", item["id"], item["ticket_id"]), word(&item["author"]), time(&item["created_at"]), if item["correction"] == true { "correction".into() } else { String::new() }]);
             foreign(out, &item["body"]);
         }
         "direct_message" => {
@@ -432,9 +432,15 @@ fn ticket(out: &mut String, item: &Value, alone: bool) {
     if let Some(command) = item["command"].as_str() {
         let _ = writeln!(out, "cut, read all: {}", clean(command));
     }
+    let corrections = list(&item["corrections"]);
+    if !corrections.is_empty() {
+        out.push_str("corrections of this ticket, newest first:\n");
+        corrections.iter().for_each(|comment| self::item(out, "comment", comment, false));
+    }
     if item["comments"].is_array() {
         let comments = list(&item["comments"]);
-        let _ = writeln!(out, "comments: {} of {}, newest first", comments.len(), item["comment_count"]);
+        let others = item["comment_count"].as_u64().unwrap_or_default().saturating_sub(corrections.len() as u64);
+        let _ = writeln!(out, "{}comments: {} of {others}, newest first", if corrections.is_empty() { "" } else { "other " }, comments.len());
         for comment in comments {
             self::item(out, "comment", comment, false);
         }
@@ -446,8 +452,11 @@ fn ticket(out: &mut String, item: &Value, alone: bool) {
     }
 }
 
-/// Files and reactions.
+/// Files, reactions, and how to read the corrections of a ticket.
 fn about(out: &mut String, item: &Value) {
+    if let Some(command) = item["read_corrections"].as_str() {
+        let _ = writeln!(out, "this ticket has corrections, read them: {}", clean(command));
+    }
     for file in list(&item["files"]) {
         let _ = writeln!(out, "file {}: {}, {}, {} bytes{}", file["id"], quoted(file["name"].as_str().unwrap_or_default()),
             word(&file["type"]), file["size"], if file["redacted_at"].is_string() { ", redacted" } else { "" });
@@ -534,7 +543,7 @@ mod tests {
             _ if ty.contains('|') => ty.split('|').next().into(),
             _ => ty.split(" & ").filter_map(registry::fields_of).flatten()
                 // Lalia writes or checks these itself.
-                .map(|(name, field)| ((*name).to_owned(), forged(field, if matches!(*name, "waiting_for" | "command" | "older_comments" | "answer" | "url" | "emoji") { "1 subagent" } else { text }, depth + 1))).collect::<serde_json::Map<_, _>>().into(),
+                .map(|(name, field)| ((*name).to_owned(), forged(field, if matches!(*name, "waiting_for" | "command" | "older_comments" | "read_corrections" | "answer" | "url" | "emoji") { "1 subagent" } else { text }, depth + 1))).collect::<serde_json::Map<_, _>>().into(),
         }
     }
 

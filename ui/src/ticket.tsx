@@ -38,6 +38,15 @@ export function TicketPage() {
   }));
 
   const t = () => ticket.value()!;
+  const corrections = () => (comments.value() ?? []).filter((c) => c.correction).reverse();
+  const others = () => (comments.value() ?? []).filter((c) => !c.correction);
+  const Entry = (c: Comment) => (
+    <li class="message" id={`comment-${c.id}`}>
+      <Avatar name={c.author} />
+      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
+      <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
+    </li>
+  );
   /** Put away itself, or along with its board. */
   const fixed = () => !!(t().archived_at || t().board_archived_at);
   const act = (op: string, args: object) => attempt(async () => {
@@ -73,19 +82,15 @@ export function TicketPage() {
             <Files files={t().files} />
             <Reactions reactions={t().reactions} />
 
+            <Show when={corrections().length}>
+              <section class="comments" aria-label="Corrections">
+                <h2>{corrections().length === 1 ? "Correction" : "Corrections"}</h2>
+                <ol class="messages"><For each={corrections()}>{Entry}</For></ol>
+              </section>
+            </Show>
             <section class="comments" aria-label="Comments">
-              <h2>Comments <span>{t().comment_count || ""}</span></h2>
-              <ol class="messages">
-                <For each={comments.value()} fallback={<p class="gone">No comments yet.</p>}>
-                  {(c) => (
-                    <li class="message" id={`comment-${c.id}`}>
-                      <Avatar name={c.author} />
-                      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
-                      <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
-                    </li>
-                  )}
-                </For>
-              </ol>
+              <h2>Comments <span>{others().length || ""}</span></h2>
+              <ol class="messages"><For each={others()} fallback={<p class="gone">No comments yet.</p>}>{Entry}</For></ol>
             </section>
           </div>
 

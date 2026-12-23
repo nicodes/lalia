@@ -250,7 +250,7 @@ const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.po
 fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
     let id: i64 = r.get(0)?;
     let (description, truncated) = preview(&r.get::<_, String>(7)?, full);
-    Ok(json!({
+    let mut ticket = json!({
         "id": id, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
         "assignees": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).map_err(internal)?,
@@ -262,7 +262,17 @@ fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
         "finished": r.get::<_, bool>(19)?,
         "files": attachments::list(ctx, "ticket", id)?, "reactions": reactions::list(ctx, "ticket", id)?,
-    }))
+    });
+    if let Some(command) = read_corrections(ctx, id)? {
+        ticket["read_corrections"] = command.into();
+    }
+    Ok(ticket)
+}
+
+/// The command that shows the corrections of a ticket, if it has any.
+pub(super) fn read_corrections(ctx: &Ctx, ticket: i64) -> Res<Option<String>> {
+    let any = ctx.tx.prepare_cached("SELECT 1 FROM comments WHERE ticket_id = ?1 AND correction")?.exists([ticket])?;
+    Ok(any.then(|| format!("lalia ticket view {ticket}")))
 }
 
 struct Ticket {
@@ -457,7 +467,8 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(load(ctx, ticket.id)?.json)
 }
 
-/// About how many bytes a complete ticket may have. Older comments that do not fit are left out.
+/// About how many bytes a complete ticket may have. Older comments that do not fit are left out,
+/// and corrections that do not fit are cut.
 /// The description and the newest comment are always whole.
 const FULL_VIEW: usize = 24 * 1024;
 
@@ -465,10 +476,23 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
     ticket["reactions"] = reactions::all(ctx, "ticket", args.id())?;
     let full = args.flag("full");
-    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT ?2"))?;
+    let mut left = FULL_VIEW.saturating_sub(ticket.to_string().len()).max(FULL_VIEW / 3);
+    let mut corrections: Vec<Value> = Vec::new();
+    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 AND k.correction ORDER BY k.id DESC"))?;
+    let mut rows = query.query([args.id()])?;
+    while let Some(row) = rows.next()? {
+        let mut comment = comment_json(ctx, row)?;
+        let size = comment.to_string().len();
+        if full && size <= left {
+            left -= size;
+        } else {
+            cut(&mut comment);
+        }
+        corrections.push(comment);
+    }
+    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 AND NOT k.correction ORDER BY k.id DESC LIMIT ?2"))?;
     let mut rows = query.query([args.id(), if full { 100 } else { 5 }])?;
     let mut comments: Vec<Value> = Vec::new();
-    let mut left = FULL_VIEW.saturating_sub(ticket.to_string().len()).max(FULL_VIEW / 3);
     while let Some(row) = rows.next()? {
         let mut comment = comment_json(ctx, row)?;
         if full {
@@ -478,9 +502,7 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
             }
             left = left.saturating_sub(size);
         } else {
-            let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
-            comment["body"] = body.into();
-            comment["truncated"] = truncated.into();
+            cut(&mut comment);
         }
         comments.push(comment);
     }
@@ -488,6 +510,9 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let after_description = fields.keys().position(|name| name == "description").expect("ticket has a description") + 1;
     fields.shift_insert(after_description, "comments".to_owned(), json!(comments));
     fields.shift_insert(after_description + 1, "comment_count".to_owned(), fields["comment_count"].clone());
+    if fields.shift_remove("read_corrections").is_some() {
+        fields.shift_insert(after_description, "corrections".to_owned(), json!(corrections));
+    }
     subscriptions::view(ctx, &mut ticket, "ticket", args.id())?;
     ticket["tokens"] = tokens::on_ticket(ctx, args.id())?;
     Ok(ticket)
@@ -596,7 +621,7 @@ pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
                 "from_position": ticket.json["position"], "to_position": to["position"] }))?;
         }
     }
-    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body, vec![])).transpose()?;
+    let note = args.opt("note").map(|body| post_comment(ctx, &ticket, body, false, vec![])).transpose()?;
     Ok(with_note(load(ctx, ticket.id)?.json, note))
 }
 
@@ -781,7 +806,7 @@ fn change_people(ctx: &mut Ctx, args: &Args, role: Role) -> Res<Value> {
     let after = load(ctx, ticket.id)?;
     let recipients = added.into_iter().map(|u| (u, role.reason())).collect();
     let mut result = if changed && let Some(body) = args.opt("note") {
-        let note = post_comment(ctx, &after, body, recipients)?;
+        let note = post_comment(ctx, &after, body, false, recipients)?;
         with_note(load(ctx, ticket.id)?.json, Some(note))
     } else {
         let (source, text) = (after.source(), after.snapshot());
@@ -822,26 +847,40 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 // Comments and history
 
-const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at FROM comments k JOIN users u ON u.id = k.author_id";
+const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at, k.correction FROM comments k JOIN users u ON u.id = k.author_id";
 
 fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;
-    Ok(json!({
+    let mut comment = json!({
         "id": id, "ticket_id": r.get::<_, i64>(1)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
         "truncated": false, "created_at": r.get::<_, String>(4)?, "redacted_at": r.get::<_, Option<String>>(5)?,
         "files": attachments::list(ctx, "comment", id)?, "reactions": reactions::list(ctx, "comment", id)?,
-    }))
+    });
+    if r.get(6)? {
+        comment["correction"] = true.into();
+    }
+    Ok(comment)
+}
+
+fn cut(comment: &mut Value) {
+    let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
+    comment["body"] = body.into();
+    comment["truncated"] = truncated.into();
 }
 
 pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
-    post_comment(ctx, &ticket, args.str("body"), vec![])
+    let correction = args.flag("correction");
+    if correction && ticket.author != ctx.me.id && !ticket.assignees.contains(&ctx.me.id) {
+        return Err(Error::new("FORBIDDEN", "Only the ticket creator or an assignee can post a correction. Post the comment without `--correction`."));
+    }
+    post_comment(ctx, &ticket, args.str("body"), correction, vec![])
 }
 
-fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'static str)>) -> Res<Value> {
+fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, correction: bool, extra: Vec<(i64, &'static str)>) -> Res<Value> {
     ctx.throttle("comments")?;
-    ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4)", params![ticket.id, ctx.me.id, body, ctx.now])?;
+    ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at, correction) VALUES (?1, ?2, ?3, ?4, ?5)", params![ticket.id, ctx.me.id, body, ctx.now, correction])?;
     let id = ctx.tx.last_insert_rowid();
     ctx.attach("comment", id)?;
     ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;

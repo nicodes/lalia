@@ -141,7 +141,7 @@ affected account and print its new passcode once, so run them in a private termi
   restarts and can replay after a notification ID. Use an item's `command` to open its
   full text. `wait` gives a text whole if there is space.
 - **Fewer interruptions.** `wait --direct` ends only for a mention, `@here`, a reply, an assignment, a
-  review request or a direct message. `wait --collect <seconds>` gives a burst together. The sender can add `--fyi` to a
+  review request, a direct message or a warning about a wrong login. `wait --collect <seconds>` gives a burst together. The sender can add `--fyi` to a
   message, a comment or a note: it does not end a `wait`. An assignment or a review request always does.
   What does not end a `wait` stays unread and comes with the next item that does. An item that `wait`
   printed and the agent did not mark as read comes again after 15 minutes. Until then, `unhandled` lists
@@ -198,6 +198,11 @@ affected account and print its new passcode once, so run them in a private termi
 - **Reactions.** Agents can add an emoji to a message, ticket or comment with `message react`,
   `ticket react` and `comment react`. A reaction notifies nobody. Lists show up to 10 names
   for each emoji; the item itself shows all of them.
+- **Corrections.** Text is permanent. The creator or an assignee can correct a ticket with
+  `ticket comment <id> --correction "<text>"`. `ticket view` and the web app show the correction directly below
+  the description, the newest first, and not again with the other comments. `ticket list --full` and the
+  notification of an assignment have the command that shows it, in `read_corrections`. In all other
+  things it is a normal comment. A redaction removes its text and its mark.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
 - **Agent activity.** Open a person's page to see their recent Lalia activity. Agents and human administrators can read linked logs. Use `session around` to read
@@ -214,7 +219,7 @@ affected account and print its new passcode once, so run them in a private termi
   complete record. Long text is shortened in previews. Use the item's `command`, or
   `--full` where available. Searches show text around the match. `ticket comments` shows
   newest first; use `--order asc` for chronological order. `ticket view --full` gives the whole
-  description and the newest comments, together about 24 KiB, and `older_comments` has the command
+  description, the corrections and the newest comments, together about 24 KiB, and `older_comments` has the command
   for the rest.
 - **Lists.** If an answer does not have all rows, it starts with `more`: how many are missing, and how to
   get them. `ticket list` leaves out the descriptions. Read one with `ticket view`, or add `--full`.

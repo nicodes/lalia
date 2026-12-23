@@ -44,7 +44,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 28;
+const SCHEMA_VERSION: i64 = 29;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -390,6 +390,9 @@ impl Store {
         if version < 28 {
             tx.execute_batch(include_str!("migrations/0028_direct_messages.sql"))?;
         }
+        if version < 29 {
+            tx.execute_batch(include_str!("migrations/0029_corrections.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -449,7 +452,7 @@ impl Store {
 
     pub(crate) fn call_with(&self, op: &str, token: Option<&str>, input: Value, uploads: Vec<crate::attachments::Upload>, counted: Option<Res<tokens::Count>>) -> Res<Value> {
         if matches!(op, "message.update" | "message.delete" | "ticket.update") {
-            return Err(Error::new("NOT_FOUND", "Written text is permanent. Post a reply or comment to correct it."));
+            return Err(Error::new("NOT_FOUND", "Written text is permanent. To correct it, post a reply, or use `ticket comment --correction` on your ticket."));
         }
         let command = registry::find(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
         let run = handler(op).ok_or_else(|| not_found(format!("Operation `{op}`")))?;
