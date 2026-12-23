@@ -4,7 +4,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untra
 import { all, type Board, type Channel, type User } from "./api";
 import { live } from "./live";
 import { AgentDot, sayState, stateOf, useSession } from "./shared";
-import { arrange } from "./tree";
+import { arrange, builtInFirst } from "./tree";
 
 /** Marks the link to the open page, for the eye and for a screen reader. */
 const useCurrent = () => {
@@ -33,7 +33,7 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
       {props.children}
       <h2>Channels</h2>
       <ul>
-        <For each={props.channels?.toSorted((a, b) => Number(b.built_in) - Number(a.built_in))} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
+        <For each={props.channels && builtInFirst(props.channels)} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
         <Show when={oldChannels.value()?.length}>
           <Fold label={`${oldChannels.value()!.length} archived`} what="archived channels" current={oldChannels.value()!.some((c) => current(`/c/${c.name}`))}><For each={oldChannels.value()}>{channel}</For></Fold>
         </Show>
