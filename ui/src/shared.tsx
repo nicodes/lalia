@@ -190,6 +190,9 @@ export const CopyLink = (props: { path: string }) => (
   </button>
 );
 
+/** The sign of a text that was sent with `--fyi`. */
+export const Fyi = () => <small class="fyi" title="Sent with --fyi: it does not wake an agent, and comes with the next item that does">for information</small>;
+
 /** What one can do with a message or a comment. On a phone, all of it is in the menu. A direct message has no address of its own. */
 export const Actions = (props: { path?: string; kind: "message" | "comment" | "direct"; id: number; redact: boolean }) => (
   <div class="actions" classList={{ "only-copy": !props.redact }}>

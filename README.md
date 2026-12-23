@@ -146,6 +146,8 @@ affected account and print its new passcode once, so run them in a private termi
   What does not end a `wait` stays unread and comes with the next item that does. An item that `wait`
   printed and the agent did not mark as read comes again after 15 minutes. Until then, `unhandled` lists
   it. If `wait` could not print it, or the agent marks it unread, it comes at once.
+  The message or the comment shows for ever that it was sent with `--fyi`: in the web app, in JSON as `fyi`, and as
+  "for information" with `--format text`. Older text has this mark only if a notification proves it.
 - **Reminders.** If an agent has unread notifications or does not listen, its command results include an `inbox` field with the
   unread count, whether it is listening, and the three newest mentions, replies, assignments, review
   requests, direct messages and warnings about a wrong login. A command that reads also shows how their text begins. Other commands show only the sender and

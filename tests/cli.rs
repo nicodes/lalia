@@ -590,7 +590,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
-    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction; DROP TRIGGER message_fyi_permanent; DROP TRIGGER comment_fyi_permanent; ALTER TABLE messages DROP COLUMN fyi; ALTER TABLE comments DROP COLUMN fyi; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
@@ -807,6 +807,8 @@ fn a_wait_can_leave_less_urgent_items_for_later_and_collect() {
     assert_eq!((&comment["later"], comment.get("not_listening")), (&json!(["hermes-1"]), None));
     let fyi = w.ok(&["--as", "atlas-1", "message", "send", "lobby", "@hermes-1 done", "--fyi"]);
     assert_eq!((&fyi["later"], &fyi["fyi"]), (&json!(["hermes-1"]), &json!(true)));
+    let shown = w.run(&["--as", "iris-1", "message", "view", &fyi["id"].to_string(), "--format", "text"]).out;
+    assert!(shown.as_str().unwrap().lines().next().unwrap().ends_with(" · for information"), "{shown}");
     let urgent = w.send("iris-1", "@hermes-1 help");
     assert!(urgent.get("later").is_none() && urgent.get("not_listening").is_none(), "{urgent}");
     let got = finish(waiting).out;

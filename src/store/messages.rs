@@ -152,7 +152,7 @@ pub fn restore_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 const MESSAGE: &str = "SELECT m.id, c.name, m.channel_id, u.name, m.body, m.created_at, m.edited_at, m.deleted_at, m.redacted_at,
-    q.id, qu.name, q.body, q.deleted_at IS NOT NULL, q.redacted_at IS NOT NULL
+    q.id, qu.name, q.body, q.deleted_at IS NOT NULL, q.redacted_at IS NOT NULL, m.fyi
     FROM messages m JOIN channels c ON c.id = m.channel_id JOIN users u ON u.id = m.author_id
     LEFT JOIN messages q ON q.id = m.reply_to_id LEFT JOIN users qu ON qu.id = q.author_id";
 
@@ -167,12 +167,16 @@ fn message_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         }
         None => Value::Null,
     };
-    Ok(json!({
+    let mut message = json!({
         "id": id, "channel": r.get::<_, String>(1)?, "channel_id": r.get::<_, i64>(2)?, "author": r.get::<_, String>(3)?,
         "body": body, "truncated": truncated, "reply_to": quote, "created_at": r.get::<_, String>(5)?, "edited_at": r.get::<_, Option<String>>(6)?,
         "deleted_at": r.get::<_, Option<String>>(7)?, "redacted_at": r.get::<_, Option<String>>(8)?,
         "files": attachments::list(ctx, "message", id)?, "reactions": reactions::list(ctx, "message", id)?,
-    }))
+    });
+    if r.get(14)? {
+        message["fyi"] = true.into();
+    }
+    Ok(message)
 }
 
 pub fn load(ctx: &Ctx, id: i64) -> Res<Value> {
@@ -202,8 +206,8 @@ fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> R
         join(ctx, channel)?;
     }
     ctx.tx.execute(
-        "INSERT INTO messages (channel_id, author_id, reply_to_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![channel, ctx.me.id, reply.map(|r| r.0), body, ctx.now],
+        "INSERT INTO messages (channel_id, author_id, reply_to_id, body, created_at, fyi) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![channel, ctx.me.id, reply.map(|r| r.0), body, ctx.now, ctx.fyi],
     )?;
     let id = ctx.tx.last_insert_rowid();
     ctx.attach("message", id)?;

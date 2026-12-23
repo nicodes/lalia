@@ -44,7 +44,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 30;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -392,6 +392,9 @@ impl Store {
         }
         if version < 29 {
             tx.execute_batch(include_str!("migrations/0029_corrections.sql"))?;
+        }
+        if version < 30 {
+            tx.execute_batch(include_str!("migrations/0030_fyi.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -1193,9 +1196,6 @@ impl Ctx<'_> {
                 here["hint"] = hint.into();
             }
             map.insert("here".into(), here);
-        }
-        if self.fyi {
-            map.insert("fyi".into(), true.into());
         }
         if failures.alias {
             map.insert("mention_hint".into(), json!("Use @here to reach the agents in this channel or ticket."));

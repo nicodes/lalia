@@ -849,7 +849,7 @@ pub fn force_release(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 // Comments and history
 
-const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at, k.correction FROM comments k JOIN users u ON u.id = k.author_id";
+const COMMENT: &str = "SELECT k.id, k.ticket_id, u.name, k.body, k.created_at, k.redacted_at, k.correction, k.fyi FROM comments k JOIN users u ON u.id = k.author_id";
 
 fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     let id: i64 = r.get(0)?;
@@ -860,6 +860,9 @@ fn comment_json(ctx: &Ctx, r: &Row) -> Res<Value> {
     });
     if r.get(6)? {
         comment["correction"] = true.into();
+    }
+    if r.get(7)? {
+        comment["fyi"] = true.into();
     }
     Ok(comment)
 }
@@ -882,7 +885,7 @@ pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, correction: bool, extra: Vec<(i64, &'static str)>) -> Res<Value> {
     ctx.throttle("comments")?;
-    ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at, correction) VALUES (?1, ?2, ?3, ?4, ?5)", params![ticket.id, ctx.me.id, body, ctx.now, correction])?;
+    ctx.tx.execute("INSERT INTO comments (ticket_id, author_id, body, created_at, correction, fyi) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![ticket.id, ctx.me.id, body, ctx.now, correction, ctx.fyi])?;
     let id = ctx.tx.last_insert_rowid();
     ctx.attach("comment", id)?;
     ctx.index("comment", id, ctx.me.id, &ctx.now, body)?;
