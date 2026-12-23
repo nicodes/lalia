@@ -136,6 +136,11 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .notice-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 /* The clamp does not count the lines of a code block or a table. */
 .channel-notice:not(.open) .notice-text { max-height: 1.6em; }
+.channel-notice:not(.open) .prose > *, .channel-notice .prose > :first-child { margin-top: 0; }
+.channel-notice .prose > :last-child { margin-bottom: 0; }
+.channel-notice:not(.open) hr:first-child:not(:only-child) { display: none; }
+.channel-notice:not(.open) table { white-space: nowrap; }
+.notice-text :focus-visible { outline-offset: -2px; }
 .channel-notice:not(.open) :is(pre, table) { margin: 0; padding: 0; overflow: visible; background: none; }
 .channel-notice:not(.open) :is(th, td) { padding-block: 0; border-color: transparent; }
 .channel-notice.open .notice-text { display: block; max-height: 40dvh; overflow-y: auto; }
@@ -593,7 +598,7 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
   .channel-notice { padding-inline: 1rem; }
   .channel-notice.open { flex-wrap: wrap; justify-content: space-between; row-gap: 0.3rem; }
   .channel-notice.open .notice-text { flex-basis: 100%; }
-  .channel-notice:not(.open) small span { display: none; }
+  .channel-notice.long:not(.open) small span { display: none; }
   .tickets small { text-align: left; }
   .create select { flex: 1 1 9rem; }
   .rows.tickets li > a { grid-template-columns: minmax(0, 1fr); gap: 0.4rem; padding-block: 0.7rem; }

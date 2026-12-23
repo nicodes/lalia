@@ -22,8 +22,18 @@ export function ChannelPage() {
 
   const atEnd = () => !scroller?.isConnected || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const toEnd = () => scroller && (scroller.scrollTop = scroller.scrollHeight);
-  // A notice above takes room; keep the newest message in sight.
-  const room = new ResizeObserver(() => atEnd() && toEnd());
+  /** Go to the end, but do not lose the message that the address is about. */
+  const follow = (linked?: HTMLElement | null) => {
+    if (linked) scroller!.scrollTop += Math.max(0, linked.getBoundingClientRect().top - scroller!.getBoundingClientRect().top);
+    else toEnd();
+  };
+  // A notice above takes room; keep the newest message in sight. Who was at the end before the change is at the end after it.
+  let height = 0;
+  const room = new ResizeObserver(() => {
+    const lost = Math.max(0, height - scroller!.clientHeight);
+    height = scroller!.clientHeight;
+    if (scroller!.scrollHeight - scroller!.scrollTop - height - lost < 80) follow(inSight(`message-${params.message}`));
+  });
   onCleanup(() => room.disconnect());
 
   const inSight = (id: string) => {
@@ -47,9 +57,7 @@ export function ChannelPage() {
       if (to === undefined) return still(() => setPart(next));
       const linked = to === "end" && inSight(`message-${params.message}`);
       setPart(next);
-      // Follow the channel, but do not lose the message that the address is about.
-      if (linked) scroller!.scrollTop += Math.max(0, linked.getBoundingClientRect().top - scroller!.getBoundingClientRect().top);
-      else if (to === "end") toEnd();
+      if (to === "end") follow(linked || undefined);
       else point(`message-${to}`);
     },
     point: (id) => point(`message-${id}`),
@@ -93,7 +101,7 @@ export function ChannelPage() {
       <Show when={channel.value()?.notice?.id} keyed>{(_) => <NoticeLine notice={channel.value()!.notice!} />}</Show>
       <Show when={missing()}>{(id) => <p class="notice archived-note">There is no message {id()}.</p>}</Show>
       <Show when={failed()}><p class="notice archived-note"><span>{unloaded(failed()!)} did not load.{connected() ? "" : " Lalia tries again when the connection is back."}</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
-      <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
+      <div class="scroll" ref={(e) => { room.disconnect(); height = 0; room.observe(scroller = e); }}>
         <Show when={part()?.earlier}><button class="link more" onClick={() => view.earlier()}>Show earlier messages</button></Show>
         <Show when={part()}>
           {(shown) => (
@@ -119,11 +127,18 @@ export function ChannelPage() {
 function NoticeLine(props: { notice: Notice }) {
   const [open, setOpen] = createSignal(false);
   const [long, setLong] = createSignal(false);
-  let text!: HTMLDivElement;
-  const size = new ResizeObserver(() => open() || setLong(text.scrollHeight > text.clientHeight + 2));
+  let line!: HTMLElement, text!: HTMLDivElement;
+  const size = new ResizeObserver(() => {
+    if (open()) return;
+    // A phone hides the author of a long notice. Measure with the author, or the two states follow each other for ever.
+    line.classList.remove("long");
+    line.classList.toggle("long", setLong(text.scrollHeight > text.clientHeight + 2));
+  });
   onCleanup(() => size.disconnect());
+  // The closed line shows the start of the text.
+  createEffect(() => open() || (text.scrollTop = 0));
   return (
-    <section class="channel-notice" classList={{ open: open() }} aria-label="Notice">
+    <section ref={line} class="channel-notice" classList={{ open: open() }} aria-label="Notice">
       {/* The keyboard can reach a link that the closed line hides. */}
       <div class="notice-text" ref={(e) => size.observe(text = e)} onFocusIn={(e) => long() && e.target.matches(":focus-visible") && setOpen(true)}><Markdown text={props.notice.body} /></div>
       <small><span>{props.notice.author}, </span><Time at={props.notice.created_at} /></small>
