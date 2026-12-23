@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::busy;
 use crate::error::{Error, Res, not_found};
-use crate::programs::{Direction, Entry, Log, Walked, invalid_cursor, known_id, millis};
+use crate::programs::{Counted, Direction, Entry, Log, Tokens, Walked, invalid_cursor, known_id, millis};
 
 /// The place of the first result in a message. No message has so many parts.
 const RESULTS: usize = 100_000;
@@ -120,6 +120,61 @@ impl Messages {
         Ok(show(&self.message(&id(message)?)?, false))
     }
 
+    /// Add the tokens of the answers and of the summaries that the program made. The numbers of
+    /// a message are there when it is finished.
+    pub fn count(&self, counted: &mut Counted) -> Res<()> {
+        let mut at = counted.after.clone();
+        // The program can remove a message. Then there is nothing after it, and the count starts again.
+        if let Some(id) = &at && (self.get)(&format!("/api/session/{}/message/{id}", self.session)).is_err_and(|status| status == Some(404)) {
+            at = None;
+        }
+        let (mut open, mut finished) = (false, false);
+        loop {
+            let page = self.beside(at.as_deref(), Direction::Newer)?;
+            for message in &page {
+                let id = id(message)?;
+                let created = millis(&message["time"]["created"]);
+                let running = match message["type"].as_str() {
+                    Some("assistant") => message["time"]["completed"].is_null(),
+                    Some("compaction") => message["status"] == "running",
+                    _ => {
+                        if !open {
+                            counted.after = Some(id.clone());
+                        }
+                        at = Some(id);
+                        continue;
+                    }
+                };
+                at = Some(id.clone());
+                // A later answer shows that the program does not continue an open one.
+                open = running && created.is_none_or(|at| at >= self.started);
+                if open {
+                    continue;
+                }
+                counted.after = Some(id.clone());
+                finished = true;
+                let number = |value: &Value| value.as_f64().unwrap_or(0.0).max(0.0) as i64;
+                let tokens = &message["tokens"];
+                let tokens = Tokens {
+                    input: number(&tokens["input"]) + number(&tokens["cache"]["write"]),
+                    output: number(&tokens["output"]) + number(&tokens["reasoning"]),
+                    cached: number(&tokens["cache"]["read"]),
+                };
+                if tokens != Tokens::default() && let Some(created) = created {
+                    counted.has_numbers = true;
+                    if !copied(&id) {
+                        counted.answers.insert(id, (created, tokens));
+                    }
+                }
+            }
+            if page.len() < PAGE {
+                // The first answer of a session can still be open.
+                counted.has_numbers |= !finished && counted.answers.is_empty();
+                return Ok(());
+            }
+        }
+    }
+
     fn newer(&self, from: Position, visit: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
         let mut at = from.clone();
         let mut messages = Vec::new();
@@ -217,6 +272,12 @@ impl Log for Messages {
     }
 }
 
+/// A fork gives each copied message a new ID with the number of the old one at the end.
+fn copied(id: &str) -> bool {
+    id.strip_prefix("msg_").and_then(|id| id.rsplit_once('_'))
+        .is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Whether the program cut a result. Only `grep` cuts lines and does not say it.
 fn cut(tool: &Value, state: &Value, text: &str) -> bool {
     state["metadata"]["truncated"] == true || tool == "grep" && text.lines().any(|line| line.ends_with("..."))
@@ -291,9 +352,7 @@ fn show(message: &Value, open: bool) -> Shown {
         }
         _ => {}
     }
-    // A fork gives each copied message a new ID with the number of the old one at the end.
-    let copied = message["id"].as_str().and_then(|id| id.strip_prefix("msg_")?.rsplit_once('_'))
-        .is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()));
+    let copied = message["id"].as_str().is_some_and(copied);
     for (block, entry) in &mut entries {
         entry.copied = copied;
         entry.id = Position { message: message["id"].as_str().unwrap_or_default().into(), block: *block }.encode();
@@ -350,7 +409,8 @@ mod tests {
             };
             let mut data = world.1.clone();
             if order == "desc" { data.reverse(); }
-            let skip = id.map_or(0, |id| data.iter().position(|message| message["id"] == *id).unwrap() + 1);
+            // After a message that is gone, the service has nothing.
+            let skip = id.map_or(0, |id| data.iter().position(|message| message["id"] == *id).map_or(data.len(), |index| index + 1));
             Ok(json!({ "data": data.into_iter().skip(skip).take(PAGE).collect::<Vec<_>>() }))
         };
         Messages { get: Box::new(get), session: "ses_demo".into(), started: DateTime::default() }
@@ -436,6 +496,41 @@ mod tests {
         world.lock().unwrap().1.push(later);
         assert_eq!(read(&mut log, Some("msg_4:0"), Direction::Newer, 9).0, ["ls", "prompt 5"], "the agent goes on during a command of a person");
         assert_eq!(read(&mut log, None, Direction::Older, 2).0, ["prompt 5", "ls"]);
+    }
+
+    #[test]
+    fn each_finished_answer_has_its_tokens() {
+        let answer = |id: &str, at: i64, completed: Value, output: i64| json!({ "id": id, "type": "assistant", "time": { "created": at, "completed": completed }, "content": [],
+            "tokens": if completed.is_null() { Value::Null } else { json!({ "input": 1, "output": output, "reasoning": 10, "cache": { "read": 1000, "write": 100 } }) } });
+        let world = Arc::new(Mutex::new((true, vec![user(1), answer("msg_a", 2, Value::Null, 0)])));
+        let log = log(&world);
+        let mut counted = Counted::default();
+        let mut count = || {
+            log.count(&mut counted).unwrap();
+            let mut sum = Tokens::default();
+            counted.answers.values().for_each(|(_, tokens)| sum += *tokens);
+            (counted.has_numbers, sum.input, sum.output, sum.cached, counted.after.clone().unwrap())
+        };
+        assert_eq!(count(), (true, 0, 0, 0, "msg_1".into()), "the first answer is still open");
+        // A person can run a command while the answer is open.
+        world.lock().unwrap().1.push(json!({ "id": "msg_c", "type": "shell", "time": { "created": 3 } }));
+        assert_eq!(count(), (true, 0, 0, 0, "msg_1".into()));
+        world.lock().unwrap().1[1] = answer("msg_a", 2, json!(4), 5);
+        assert_eq!(count(), (true, 101, 15, 1000, "msg_c".into()));
+        assert_eq!(count(), (true, 101, 15, 1000, "msg_c".into()));
+
+        // More than a page, an answer that the program never finished, a summary and a copy of a fork.
+        let mut more = (10..60).map(user).collect::<Vec<_>>();
+        more.push(answer("msg_open", 61, Value::Null, 0));
+        more.push(json!({ "id": "msg_s", "type": "compaction", "status": "completed", "time": { "created": 62 }, "tokens": { "input": 0, "output": 1, "reasoning": 0, "cache": { "read": 0, "write": 0 } } }));
+        more.push(answer("msg_f_7", 1, json!(2), 900));
+        world.lock().unwrap().1.extend(more);
+        assert_eq!(count(), (true, 101, 16, 1000, "msg_f_7".into()));
+
+        // The program removes the last messages, and the agent goes on. What it spent stays.
+        world.lock().unwrap().1.truncate(2);
+        world.lock().unwrap().1.push(answer("msg_b", 70, json!(71), 2));
+        assert_eq!(count(), (true, 202, 28, 2000, "msg_b".into()));
     }
 
     #[test]

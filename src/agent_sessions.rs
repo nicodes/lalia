@@ -1,6 +1,7 @@
 //! Link an account to its session in a program, without storing or broadcasting any text of it.
 
 mod monitor;
+mod tokens;
 
 pub(crate) use monitor::Monitor;
 
@@ -14,7 +15,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid, not_found};
-use crate::programs::{self, Found, Log, Program, Session};
+use crate::programs::{self, Counted, Found, Log, Program, Session};
 use crate::registry;
 use crate::registry::Args;
 use crate::store::{activity, feedback};
@@ -62,6 +63,7 @@ pub(crate) struct Sessions {
     programs: Vec<Box<dyn Program>>,
     pending: Mutex<HashMap<i64, Pending>>,
     looking: Mutex<()>,
+    counted: Mutex<HashMap<(String, Session), Counted>>,
 }
 
 /// The home directory that the programs use, if the daemon knows it.
@@ -71,7 +73,7 @@ pub(crate) fn home() -> Option<PathBuf> {
 
 impl Sessions {
     pub fn new(home: Option<&Path>) -> Self {
-        Self { programs: home.map(programs::all).unwrap_or_default(), pending: Mutex::default(), looking: Mutex::default() }
+        Self { programs: home.map(programs::all).unwrap_or_default(), pending: Mutex::default(), looking: Mutex::default(), counted: Mutex::default() }
     }
 
     fn program(&self, key: &str) -> Option<&dyn Program> {

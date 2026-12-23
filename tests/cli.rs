@@ -144,6 +144,24 @@ fn ticket_pr_commands_store_and_filter_addresses() {
 }
 
 #[test]
+fn tokens_are_reported_from_the_command_line() {
+    let w = World::new("tokens");
+    w.team(&["atlas-1"]);
+    let call = |args: &[&str]| w.run(&[&["--as", "atlas-1", "tokens"], args].concat());
+    w.ok(&["--as", "atlas-1", "board", "create", "Tasks"]);
+    for title in ["First", "Second"] {
+        w.ok(&["--as", "atlas-1", "ticket", "create", "Tasks", "--title", title]);
+    }
+    let refused = call(&["report", "1"]);
+    assert_eq!((refused.code, refused.err["error"]["message"].as_str().unwrap().contains("--input")), (6, true));
+    assert_eq!(call(&["report", "1", "2", "--shares", "3,1", "--input", "40", "--output", "8"]).out["shares"][1]["tokens"]["total"], 12);
+    assert_eq!(call(&["report", "1", "--input", "-30", "--output=-1"]).out["tokens"]["total"], -31);
+    assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1"])["tokens"]["sum"]["total"], 5);
+    assert_eq!(call(&["list", "--ticket", "1", "--fields", "id"]).out["data"], json!([{ "id": 2 }, { "id": 1 }]));
+    assert_eq!(call(&["unreported", "Tasks"]).out["data"], json!([{ "username": "atlas-1", "model": "unknown", "state": "unavailable", "tokens": null }]));
+}
+
+#[test]
 fn local_links_open_exact_items_and_survive_a_channel_rename() {
     let world = World::new("item-links");
     world.team(&["atlas-1"]);
@@ -572,7 +590,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
-    store.db().execute_batch("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));

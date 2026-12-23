@@ -8,13 +8,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use regex::Regex;
 use serde_json::Value;
 
 use super::jsonl::{self, Lines, timestamp};
 use super::shell::{Call, lalia_listener};
-use super::{Creator, Entry, Found, Here, Log, Program, Seen, Session, Watch, known_id, millis};
+use super::{Counted, Creator, Entry, Found, Here, Log, Program, Seen, Session, Tokens, Watch, known_id, millis};
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
 
@@ -83,11 +83,51 @@ impl Program for Claude {
         Box::new(Watcher { home: self.home.clone(), owners: HashMap::new(), logs: HashMap::new(), starts: HashMap::new() })
     }
 
+    fn count(&self, session: &Session, counted: &mut Counted) -> bool {
+        let Some(mut file) = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok()) else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        if meta.len() < counted.position {
+            counted.position = 0;
+            counted.asked = None;
+        }
+        let began = meta.created().ok().map(DateTime::from);
+        let read = jsonl::read_appended(&mut file, &mut counted.position, |line| {
+            if line["type"] == "user" {
+                counted.asked = timestamp(&line).or(counted.asked);
+            }
+            // Each part of an answer is a line with the count of the whole answer.
+            if line["type"] == "assistant" && let Some(id) = line["message"]["id"].as_str() && let Some(at) = timestamp(&line) {
+                let usage = |name: &str| line["message"]["usage"][name].as_i64().unwrap_or(0).max(0);
+                let tokens = Tokens {
+                    input: usage("input_tokens") + usage("cache_creation_input_tokens"),
+                    output: usage("output_tokens"),
+                    cached: usage("cache_read_input_tokens"),
+                };
+                // The copy of a session of another program has only zeros.
+                if tokens == Tokens::default() {
+                    return;
+                }
+                counted.has_numbers = true;
+                if !began.is_some_and(|began| copied(at, counted.asked, began)) {
+                    counted.answers.entry(id.to_owned()).or_insert((at, tokens)).1 = tokens;
+                }
+            }
+        });
+        read.is_ok()
+    }
+
     fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
         let file = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok())
             .ok_or("Claude Code moved or deleted the log of this session.")?;
         Ok(Box::new(Lines { file, entries }))
     }
+}
+
+/// Whether an answer comes from the session that this one started from. Claude Code copies the
+/// old answers with their times, so they are older than the log. The answer that started this
+/// session gets a new time, but no prompt of this session comes just before it.
+fn copied(at: DateTime<Utc>, asked: Option<DateTime<Utc>>, began: DateTime<Utc>) -> bool {
+    at < began || at < began + TimeDelta::seconds(1) && asked.is_none_or(|asked| asked < began - TimeDelta::seconds(5))
 }
 
 /// Where the log is, below the folder of all projects.
@@ -786,6 +826,17 @@ mod tests {
 
     fn shown(line: Value) -> Vec<(&'static str, String, Option<String>)> {
         entries(&line).into_iter().map(|(_, entry)| (entry.kind, entry.text, entry.tool_id)).collect()
+    }
+
+    #[test]
+    fn a_session_that_starts_from_another_one_has_copies() {
+        let began = Utc::now();
+        let after = |millis: i64| began + TimeDelta::milliseconds(millis);
+        assert!(copied(after(-1), Some(after(-10)), began), "older than the log");
+        assert!(copied(after(700), Some(after(-13_000)), began), "the answer that started the session");
+        assert!(copied(after(700), None, began));
+        assert!(!copied(after(700), Some(after(-60)), began), "a prompt can be a little older than the log");
+        assert!(!copied(after(6_000), Some(after(-200_000)), began), "a resumed session");
     }
 
     #[test]

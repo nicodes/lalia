@@ -14,7 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
 use super::shell::{Blocked, Call, lalia_listener};
-use super::{Creator, Here, Log, Program, Seen, Session, Watch, known_id, millis};
+use super::{Counted, Creator, Here, Log, Program, Seen, Session, Watch, known_id, millis};
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
 
@@ -25,6 +25,12 @@ pub(super) struct OpenCode {
 impl OpenCode {
     pub fn new(home: &Path) -> Self {
         Self { home: home.to_owned() }
+    }
+
+    fn messages(&self, session: &Session) -> Option<log::Messages> {
+        let server = Server::local(&self.home)?;
+        let started = server.registered_at - TimeDelta::seconds(5);
+        Some(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone(), started })
     }
 }
 
@@ -63,11 +69,14 @@ impl Program for OpenCode {
         Box::new(Watcher { home: self.home.clone() })
     }
 
+    fn count(&self, session: &Session, counted: &mut Counted) -> bool {
+        self.messages(session).is_some_and(|log| log.count(counted).is_ok())
+    }
+
     fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
-        let server = Server::local(&self.home).ok_or_else(|| log::no_answer().message)?;
-        let started = server.registered_at - TimeDelta::seconds(5);
-        match server.log(&format!("/api/session/{}", session.id)) {
-            Ok(_) => Ok(Box::new(log::Messages { get: Box::new(move |path| server.log(path)), session: session.id.clone(), started })),
+        let log = self.messages(session).ok_or_else(|| log::no_answer().message)?;
+        match (log.get)(&format!("/api/session/{}", session.id)) {
+            Ok(_) => Ok(Box::new(log)),
             Err(Some(404)) => Err("OpenCode does not have this session any more.".into()),
             Err(_) => Err(log::no_answer().message),
         }

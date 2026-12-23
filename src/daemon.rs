@@ -412,6 +412,8 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                 store.reset_passcode(token.as_deref(), args.str("username"))?
             }
             "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
+            "tokens.report" => sessions.report_tokens(&store, token.as_deref(), input)?,
+            "tokens.unreported" => sessions.unreported_tokens(&store, token.as_deref(), input)?,
             "ticket.work" => store.call("ticket.work.view", token.as_deref(), input)?,
             _ => store.call(&op, token.as_deref(), input)?,
         })

@@ -11,12 +11,13 @@ mod shell;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use claude::proc_start;
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid};
 use crate::store::presence::Observation;
@@ -91,8 +92,55 @@ pub(crate) trait Program: Send + Sync {
     }
     /// Look at sessions again and again. It keeps what it read between two looks.
     fn watch(&self) -> Box<dyn Watch>;
+    /// Add the answers since the last look at a session. False means that Lalia cannot read it now.
+    fn count(&self, _session: &Session, _counted: &mut Counted) -> bool {
+        false
+    }
     /// The log of a session, or one line that says why it is not available.
     fn open(&self, session: &Session) -> Result<Box<dyn Log>, String>;
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    /// Input that is new to the model, also if the program saves it in the cache.
+    pub input: i64,
+    pub output: i64,
+    /// Input that the model read again from the cache.
+    pub cached: i64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> i64 {
+        self.input + self.output
+    }
+
+    pub fn json(&self) -> Value {
+        json!({ "total": self.total(), "input": self.input, "output": self.output, "cached": self.cached })
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cached += other.cached;
+    }
+}
+
+/// The answers of the model in one session, without those of its subagents and without copies
+/// of the answers of a session that this one started from.
+#[derive(Default)]
+pub(crate) struct Counted {
+    /// Where the next look starts in a file.
+    pub position: u64,
+    /// The message after which the next look starts, if the program has messages.
+    pub after: Option<String>,
+    /// When the newest prompt or tool result came.
+    pub asked: Option<DateTime<Utc>>,
+    /// Whether the session has numbers. The copy of a session of another program has none.
+    pub has_numbers: bool,
+    /// When each answer began, and its tokens. A copy of an answer has the same ID.
+    pub answers: HashMap<String, (DateTime<Utc>, Tokens)>,
 }
 
 pub(crate) trait Watch: Send {
