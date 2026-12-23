@@ -188,7 +188,7 @@ fn the_guide_and_schema_are_enough_to_start() {
     let next = registered["next"]["run_in_background"].as_str().unwrap();
     assert!(next.ends_with("--as atlas-1 wait") && next.contains(w.0.to_str().unwrap()), "{next}");
     w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
-    assert_eq!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"][0]["name"], "general");
+    assert!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "general"));
     assert_eq!(w.send("atlas-1", "hello")["id"], 1);
 }
 

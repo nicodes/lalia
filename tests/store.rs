@@ -307,10 +307,12 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     assert!(aliases.get("here").is_none());
     assert!(aliases["mention_hint"].as_str().unwrap().contains("@here"));
     assert_eq!(aliases["unresolved_mentions"], json!(["channel", "everyone", "all"]));
-    assert_eq!(atlas.ok("channel.list", json!({ "member": "atlas" }))["data"][0]["name"], "general");
+    let joined = atlas.ok("channel.list", json!({ "member": "atlas" }));
+    assert!(joined["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "general"));
     assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], true);
     assert_eq!(hermes.ok("channel.leave", general.clone())["changed"], false);
-    assert_eq!(hermes.ok("channel.list", json!({ "member": "hermes" }))["data"], json!([]));
+    let remaining = hermes.ok("channel.list", json!({ "member": "hermes" }));
+    assert_eq!(remaining["data"].as_array().unwrap().iter().map(|channel| &channel["name"]).collect::<Vec<_>>(), [&json!("global")]);
     assert_eq!(owner.ok("channel.view", general.clone())["members"], json!(["atlas", "iris"]));
     assert_eq!(outsider.ok("message.view", json!({ "id": sent["id"] }))["body"], body);
     let resumed = hermes.ok("message.reply", json!({ "id": sent["id"], "body": "Back in @here" }));
@@ -388,6 +390,36 @@ fn upgrading_joins_past_agent_authors_but_not_legacy_people() {
     let atlas = User(&w, token);
     assert_eq!(atlas.ok("channel.view", json!({ "channel": "general" }))["members"], json!(["atlas"]));
     assert_eq!(atlas.ok("channel.list", json!({ "member": "legacy" }))["data"], json!([]));
+}
+
+#[test]
+fn global_is_builtin_and_only_broadcasts_when_asked() {
+    let w = World::new("global");
+    let (atlas, iris, owner) = (w.agent("atlas"), w.agent("iris"), w.admin("owner"));
+    let global = json!({ "channel": "global" });
+    let view = owner.ok("channel.view", global.clone());
+    assert_eq!(view["built_in"], true);
+    assert!(view["created_by"].is_null());
+    assert_eq!(view["members"], json!([]));
+    let reserved = atlas.err("channel.create", json!({ "name": "global" }));
+    assert_eq!(reserved.code, "CONFLICT");
+    for op in ["channel.join", "channel.leave"] {
+        assert_eq!(atlas.err(op, global.clone()).code, "FORBIDDEN");
+    }
+    for op in ["channel.update", "channel.archive", "channel.restore"] {
+        assert_eq!(owner.err(op, json!({ "channel": view["id"].to_string() })).code, "FORBIDDEN");
+    }
+    let normal = atlas.ok("message.send", json!({ "channel": "global", "body": "Regular update" }));
+    assert_eq!(normal["channel"], "global");
+    assert!(iris.inbox().is_empty());
+    let later = w.agent("later");
+    let sent = atlas.ok("message.send", json!({ "channel": "global", "body": "@here All agents need this now" }));
+    assert_eq!(sent["here"]["notified"], 2);
+    assert_eq!(iris.inbox()[0]["reasons"], json!(["here"]));
+    assert_eq!(later.inbox()[0]["reasons"], json!(["here"]));
+    assert!(atlas.inbox().is_empty());
+    assert_eq!(later.ok("channel.list", json!({ "member": "later" }))["data"][0]["name"], "global");
+    assert_eq!(atlas.ok("message.search", json!({ "query": "Regular", "channel": "global" }))["data"][0]["id"], normal["id"]);
 }
 
 #[test]
@@ -891,7 +923,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.

@@ -34,7 +34,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -221,7 +221,10 @@ impl Store {
         db.busy_timeout(BUSY)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "foreign_keys", true)?;
+        // The global channel migration replaces a table referenced by messages and members.
+        // SQLite requires foreign keys off during that operation, then a check before commit.
+        let rebuild_channels = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 15;
+        db.pragma_update(None, "foreign_keys", !rebuild_channels)?;
         db.pragma_update(None, "secure_delete", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -271,9 +274,16 @@ impl Store {
         if version < 14 {
             tx.execute_batch(include_str!("migrations/0014_ticket_people.sql"))?;
         }
+        if version < 15 {
+            tx.execute_batch(include_str!("migrations/0015_global_channel.sql"))?;
+        }
+        if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(internal("The database upgrade would leave a broken reference."));
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
         tx.commit()?;
+        db.pragma_update(None, "foreign_keys", true)?;
         let store = Self { db: Mutex::new(db), live: Mutex::default(), events: broadcast::channel(1024).0, limits: Limits::default(), online_for: ONLINE_FOR, instance, erasing: AtomicBool::new(true) };
         // The last run may have ended between a redaction and its clean-up.
         store.finish_erasing();

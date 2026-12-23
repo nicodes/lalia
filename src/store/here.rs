@@ -14,9 +14,11 @@ impl Ctx<'_> {
         }
         let (kind, id, audience) = match scope {
             Scope::Channel(id) => {
-                let mut query = self.tx.prepare_cached("SELECT m.user_id FROM channel_members m JOIN users u ON u.id = m.user_id
-                    WHERE m.channel_id = ?1 AND u.kind = 'agent' AND u.id <> ?2 ORDER BY u.id")?;
-                let audience = query.query_map(params![id, self.me.id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+                let mut query = self.tx.prepare_cached("SELECT u.id FROM users u
+                    WHERE u.kind = 'agent' AND u.id <> ?2 AND
+                        (?3 OR EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = ?1 AND m.user_id = u.id))
+                    ORDER BY u.id")?;
+                let audience = query.query_map(params![id, self.me.id, messages::built_in(self, id)?], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
                 ("channel", id, audience)
             }
             Scope::Ticket(id) => ("ticket", id, self.ticket_participants(id)?),
