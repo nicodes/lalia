@@ -19,6 +19,8 @@ pub(super) type Entries = fn(&Value) -> Vec<(usize, Entry)>;
 
 pub(super) struct Lines {
     pub file: File,
+    /// Where the log starts in the file. A program can put copied records before it.
+    pub start: u64,
     pub entries: Entries,
 }
 
@@ -44,6 +46,9 @@ impl Position {
 
 impl Lines {
     fn check(&mut self, position: Position, end: u64) -> Res<Position> {
+        if position.offset < self.start {
+            return Err(invalid_cursor());
+        }
         if position.offset > end {
             return Err(Error::new("CONFLICT", "The log changed. Reload its latest entries."));
         }
@@ -73,10 +78,11 @@ impl Log for Lines {
     fn walk(&mut self, from: Option<&str>, direction: Direction, visit: &mut dyn FnMut(Entry) -> ControlFlow<()>) -> Res<Walked> {
         let end = complete_end(&mut self.file).map_err(read_failed)?;
         let tail = Position { offset: end, block: 0 };
+        let head = Position { offset: self.start, block: 0 };
         let start = match from {
             Some(cursor) => self.check(Position::parse(cursor)?, end)?,
             None if direction == Direction::Older => tail,
-            None => Position::default(),
+            None => head,
         };
         let mut at = start;
         let stopped = |to: Position, end| Ok(Walked { from: start.encode(), to: to.encode(), end });
@@ -97,22 +103,22 @@ impl Log for Lines {
             for (block, entry) in entries.into_iter().rev().filter(|(block, _)| *block < at.block) {
                 if visit(entry).is_break() {
                     let to = Position { block, ..at };
-                    return stopped(to, to == Position::default());
+                    return stopped(to, to == head);
                 }
             }
         }
         at.block = 0;
-        while at.offset > 0 && start.offset - at.offset < WALK_BYTES {
+        while at.offset > head.offset && start.offset - at.offset < WALK_BYTES {
             let offset = previous_line(&mut self.file, at.offset).map_err(read_failed)?;
             for (block, entry) in self.line(offset, at.offset)?.1.into_iter().rev() {
                 if visit(entry).is_break() {
                     let to = Position { offset, block };
-                    return stopped(to, to == Position::default());
+                    return stopped(to, to == head);
                 }
             }
             at.offset = offset;
         }
-        stopped(at, at.offset == 0)
+        stopped(at, at.offset <= head.offset)
     }
 
     fn entry(&mut self, id: &str) -> Res<Entry> {
@@ -206,6 +212,27 @@ pub(super) fn read_appended(file: &mut File, offset: &mut u64, mut visit: impl F
         }
     }
     Ok(())
+}
+
+/// Where the first record is that a test accepts.
+pub(super) fn place(file: &mut File, test: impl Fn(&Value) -> bool) -> Option<u64> {
+    let (mut offset, end) = (0, complete_end(file).ok()?);
+    while offset < end {
+        let (next, line) = line_at(file, offset, end).ok()?;
+        if test(&line) {
+            return Some(offset);
+        }
+        offset = next;
+    }
+    None
+}
+
+/// The first record, if it is not extremely long.
+pub(super) fn first(file: &mut File) -> Option<Value> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    BufReader::new(file.take(1024 * 1024)).read_until(b'\n', &mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub(super) fn first_timestamp(file: &mut File) -> Option<DateTime<Utc>> {

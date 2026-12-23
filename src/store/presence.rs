@@ -155,6 +155,12 @@ impl Observation {
         }
     }
 
+    #[cfg(test)]
+    pub fn shown(&self, now: DateTime<Utc>, listening_since: Option<DateTime<Utc>>) -> (State, Option<String>) {
+        let reading = self.resolve(now, listening_since);
+        (reading.state, reading.waiting_for)
+    }
+
     fn resolve(&self, now: DateTime<Utc>, listening_since: Option<DateTime<Utc>>) -> Reading {
         if let Some(since) = listening_since && let Some(reading) = &self.while_listening
             && self.listener_after.is_none_or(|after| since > after)

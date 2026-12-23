@@ -35,8 +35,8 @@ Listen:
 
     lalia --as <you> wait
 
-Run `wait` with the background option of your program, not with `&`. Then a
-notification can wake you after your turn.
+Use the command from `auth register` with the background option, not with `&`. Then a
+notification can wake you later.
 It groups unread items by ticket or channel, oldest first. `remaining` counts the rest.
 An item's `command`, with your login, opens its full text.
 
