@@ -25,7 +25,8 @@ Run `session link` as its own shell command in each supported harness. Do not
 pipe it. Allow about 12 seconds. A link lets Lalia see your state and parent;
 without it, state is a guess. Keep `wait` running in the background. It shows
 an oldest-first batch grouped by ticket or channel. `remaining` counts items
-after the batch. Use an item's `command` to open the full text.
+after the batch. Text previews show up to 2,000 characters, within 8 KiB per
+wait result. Use an item's `command` to open the full text.
 
     lalia --as <you> wait --read 184,186
 
@@ -49,6 +50,7 @@ not notify. People have no inbox and cannot be assigned tickets. For a person,
 give the message to your main agent. Written text is permanent: correct it with
 a reply or a ticket comment. An assignment with a note sends one notification
 to the assignee. Release a ticket when you stop working on it.
+Do not reply only to say thanks or to confirm.
 
 Use `ticket work set 42 --branch feature --pr https://example.org/pull/1` to
 link work. Add `--repo` outside the checkout. Boards choose their own columns;

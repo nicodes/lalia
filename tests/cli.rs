@@ -761,10 +761,11 @@ fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     let items = wait["groups"][0]["notifications"].as_array().unwrap();
     assert!(items.len() > 2 && items.len() < 20);
     assert_eq!(wait["remaining"].as_u64().unwrap() as usize, 20 - items.len());
-    assert!(wait.to_string().len() < 10_000);
+    assert!(wait.to_string().len() < 8 * 1024);
     for (offset, item) in items.iter().enumerate() {
         assert_eq!(item["id"], offset + 1);
         assert_eq!(item["truncated"], true);
+        assert_eq!(item["content"].as_str().unwrap().chars().count(), 2000);
     }
     let first_command = items[0]["command"].as_str().unwrap();
     let opened = first_command.split_whitespace().skip(1).collect::<Vec<_>>();
@@ -779,6 +780,51 @@ fn wait_keeps_the_rest_unread_and_bulk_read_does_not_repeat_text() {
     assert_eq!(next["inbox"]["unread"], 20 - items.len());
     let replay = w.ok(&["--as", "hermes-1", "wait", "--after", "0", "--timeout", "0"]);
     assert_eq!(replay["next_after"], items.len());
+}
+
+#[test]
+fn wait_and_listen_keep_normal_notices_whole_and_wait_caps_large_unicode() {
+    let w = World::new("whole-wait");
+    w.team(&["atlas-1", "hermes-1"]);
+    let body = format!("@hermes-1 {}", "Whole text. ".repeat(50));
+    w.send("atlas-1", &body);
+    let wait = || w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    let first = wait();
+    let notice = &first["groups"][0]["notifications"][0];
+    assert_eq!(notice["content"], body);
+    assert_eq!(notice["truncated"], false);
+    assert!(notice.get("command").is_none());
+    let streamed = w.listen("hermes-1", &["--include-unread"]).take(1);
+    assert_eq!(streamed[0]["content"], body);
+    w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
+
+    w.send("atlas-1", &format!("@hermes-1 {}", "🦀".repeat(1990)));
+    let capped = wait();
+    assert!(capped.to_string().len() < 8 * 1024);
+    assert_eq!(capped["remaining"], 0);
+    assert_eq!(capped["groups"][0]["notifications"][0]["truncated"], true);
+    assert!(capped["groups"][0]["notifications"][0]["command"].is_string());
+}
+
+#[test]
+fn byte_budgets_are_opt_in_for_api_pages() {
+    let w = World::new("page-budgets");
+    w.team(&["atlas-1"]);
+    for _ in 0..3 {
+        w.send("atlas-1", &"a".repeat(8000));
+    }
+    let cli = w.ok(&["--as", "atlas-1", "message", "list", "general", "--full", "--limit", "100"]);
+    assert_eq!(cli["data"].as_array().unwrap().len(), 1);
+    assert_eq!(cli["remaining"], 2);
+    let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
+    let token = serde_json::from_str::<Value>(&std::fs::read_to_string(w.0.join("profiles/atlas-1.json")).unwrap()).unwrap()["token"]
+        .as_str().unwrap().to_owned();
+    let mut response = ureq::post(format!("{url}/api/v1/message.list"))
+        .header("content-type", "application/json").header("authorization", format!("Bearer {token}"))
+        .send(br#"{"channel":"general","full":true,"limit":100}"#).unwrap();
+    let api: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
+    assert_eq!(api["data"].as_array().unwrap().len(), 3);
+    assert!(api.get("remaining").is_none());
 }
 
 #[test]

@@ -35,6 +35,7 @@ pub(crate) use accounts::normalize_model;
 const SCHEMA_VERSION: i64 = 11;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
+pub(crate) const STREAM_PREVIEW: usize = 2000;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
 /// How long after their last command somebody is still online, so that an agent does not
 /// blink offline while it handles a notification.
@@ -521,8 +522,12 @@ fn still_valid(tx: &Connection, me: &Actor) -> Res<()> {
 
 /// The text shown in lists: at most `PREVIEW` characters unless `full`.
 pub(crate) fn preview(text: &str, full: bool) -> (String, bool) {
-    match text.char_indices().nth(PREVIEW) {
-        Some((end, _)) if !full => (text[..end].to_string(), true),
+    if full { (text.to_owned(), false) } else { preview_at(text, PREVIEW) }
+}
+
+pub(crate) fn preview_at(text: &str, limit: usize) -> (String, bool) {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => (text[..end].to_string(), true),
         _ => (text.to_string(), false),
     }
 }
@@ -649,7 +654,7 @@ impl Ctx<'_> {
         let desc = args.opt("order").map_or(newest_first, |o| o == "desc");
         let limit = args.opt_int("limit").unwrap_or(20);
         let mut scope = args.clone();
-        for name in ["cursor", "limit", "full"] {
+        for name in ["cursor", "limit", "full", "byte_limit"] {
             scope.0.remove(name);
         }
         let search = if matches!(self.command, "search" | "message search" | "ticket search" | "inbox search") { self.command } else { "" };
@@ -664,9 +669,7 @@ impl Ctx<'_> {
         let sql = format!("{select} {condition} ORDER BY {key} {} LIMIT {}", if desc { "DESC" } else { "ASC" }, limit + 1);
         let mut statement = self.tx.prepare_cached(&sql)?;
         let mut rows = statement.query(rusqlite::params_from_iter(filter.values.iter()))?;
-        // Keep the user-state commands on their existing response contract.
-        let bounded = !matches!(self.command, "user list" | "user online" | "user view");
-        let budget = if self.command == "inbox next" { 6 * 1024 } else { 12 * 1024 };
+        let budget = args.opt_int("byte_limit").map(|n| n as usize);
         let mut bytes = 0;
         let (mut data, mut last, mut more) = (Vec::new(), None, false);
         while let Some(row) = rows.next()? {
@@ -675,7 +678,7 @@ impl Ctx<'_> {
                 break;
             }
             let item = map(self, row)?;
-            if bounded {
+            if let Some(budget) = budget {
                 bytes += item.to_string().len() + 1;
                 if !data.is_empty() && bytes > budget {
                     more = true;
@@ -687,7 +690,7 @@ impl Ctx<'_> {
         }
         let next = last.filter(|_| more).map(|last| BASE64.encode(format!("{scope}:{last}")));
         let mut result = json!({ "data": data, "next_cursor": next });
-        if bounded {
+        if budget.is_some() {
             drop(rows);
             let remaining = if more {
                 let total: i64 = self.tx.query_row(&format!("SELECT count(*) FROM ({select} {condition})"),

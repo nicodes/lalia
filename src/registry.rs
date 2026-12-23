@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
+pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
 pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "comment", "archive"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -168,6 +169,9 @@ fn name(what: &'static str, help: &'static str) -> Param {
 
 fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, returns: &'static str, about: &'static str) -> Command {
     let mut command = Command { path, about, auth, effect, params, returns, hidden: false };
+    if command.param("limit").is_some() && (returns.starts_with("page<") || returns == "batch") {
+        command.params.push(opt("byte_limit", Kind::Int(1024, 131_072), "Page byte budget (CLI default 12 KiB); may return one whole item, and adds a remaining count"));
+    }
     if command.write_preview().is_some() {
         command.params.push(opt("full", Kind::Flag, "CLI output: show the full text of the changed record"));
     } else if matches!(path, "ticket view" | "user activity" | "message list" | "message search" | "ticket list"
@@ -179,7 +183,7 @@ fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, retur
 
 fn paged(mut own: Vec<Param>) -> Vec<Param> {
     own.extend([
-        opt("limit", Kind::Int(1, 100), "Records per page (default 20)"),
+        opt("limit", Kind::Int(1, 100), "Maximum records per page"),
         opt("cursor", Kind::Line(400), "Opaque next_cursor from the previous page"),
         opt("order", Kind::Choice(&["asc", "desc"]), "Sort by the listed key, ascending or descending"),
     ]);
@@ -371,7 +375,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
-            opt("limit", Int(1, 100), "Records per page (default 20)"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
+            opt("limit", Int(1, 100), "Maximum records per page"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
         ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
         // Inbox and delivery
         cmd("inbox list", User, Read, ranged(vec![
@@ -395,12 +399,12 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("listen", User, Local, vec![
             opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),
             opt("include_unread", Flag, "First replay what is unread"), kinds(),
-        ], "stream<notification>", "Print each new notification as one JSON line until stopped"),
+        ], "stream<notification>", "Print each new notification as a JSON line with up to 2,000 characters of its text"),
         cmd("wait", User, Local, vec![
             opt("read", Ids, "Mark only these previously handled notification IDs as read (comma-separated)"),
             opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not"),
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
-        ], "wait_batch", "Return a bounded batch of unread notifications, oldest ID first, grouped by ticket or channel"),
+        ], "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket or channel"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
             opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
@@ -812,6 +816,7 @@ fn describe(c: &Command) -> Value {
             _ => None,
         },
         "list": c.list_order().map(|order| json!({ "order": order,
-            "default_limit": c.param("limit").map(|_| c.cli_limit().unwrap_or(20)) })),
+            "default_limit": c.param("limit").map(|_| c.cli_limit().unwrap_or(20)),
+            "default_byte_limit": c.param("byte_limit").map(|_| CLI_PAGE_BYTES) })),
     })
 }

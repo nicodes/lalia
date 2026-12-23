@@ -14,6 +14,8 @@ use crate::error::{Error, Res, internal, invalid};
 use crate::files::{self, Home};
 use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
 
+const WAIT_BYTES: usize = 8 * 1024;
+
 pub fn main() -> i32 {
     let matches = match grammar().try_get_matches() {
         Ok(matches) => matches,
@@ -181,6 +183,9 @@ fn run(root: &ArgMatches) -> Res<()> {
     if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
         input["limit"] = limit.into();
     }
+    if command.param("byte_limit").is_some() && input["byte_limit"].is_null() {
+        input["byte_limit"] = json!(registry::CLI_PAGE_BYTES);
+    }
     let full = input["full"] == true;
     if command.write_preview().is_some() {
         // The daemon already returns the full record. Presentation must not change
@@ -220,6 +225,16 @@ fn shorten(record: &mut Value, field: &str) {
         if truncated {
             record[field] = preview.into();
             record["truncated"] = true.into();
+        }
+    }
+}
+
+fn shorten_notice(item: &mut Value, limit: usize) {
+    if let Some(content) = item["content"].as_str() {
+        let (preview, clipped) = crate::store::preview_at(content, limit);
+        if clipped {
+            item["content"] = preview.into();
+            item["truncated"] = true.into();
         }
     }
 }
@@ -387,12 +402,12 @@ impl Call<'_> {
                 _ => keep(result),
             }
         }
-        if self.pretty {
-            line(&format!("{result:#}"));
-        } else {
-            line(&result.to_string());
-        }
+        line(&self.render_json(result));
         Ok(())
+    }
+
+    fn render_json(&self, result: &Value) -> String {
+        if self.pretty { format!("{result:#}") } else { result.to_string() }
     }
 
     fn local(&self, args: Args) -> Res<()> {
@@ -661,30 +676,12 @@ impl Call<'_> {
                 Some(marked) => e.with("marked", marked.clone()),
                 None => e,
             })?;
-            let mut remaining = found["remaining"].as_i64().unwrap_or_default();
+            let remaining = found["remaining"].as_i64().unwrap_or_default();
             let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
             if !data.is_empty() {
-                let mut budget = 8 * 1024;
-                let mut shown = 0;
-                for item in &mut *data {
-                    shorten(item, "content");
-                    self.expansion(item, "notification");
-                    let size = item.to_string().len() + 1;
-                    if size > budget && shown > 0 {
-                        break;
-                    }
-                    budget = budget.saturating_sub(size);
-                    shown += 1;
-                }
-                remaining += (data.len() - shown) as i64;
-                data.truncate(shown);
-                let next_after = args.opt_int("after").and_then(|_| data.last()?.get("id").cloned());
-                let mut answer = json!({ "groups": group_notifications(std::mem::take(data)), "remaining": remaining,
-                    "next_after": next_after, "inbox": found["inbox"].take() });
-                if let Some(marked) = marked {
-                    answer["marked"] = marked;
-                }
-                return Ok(answer);
+                let items = std::mem::take(data);
+                return Ok(self.wait_batch(items, remaining, args.opt_int("after").is_some(),
+                    marked, found["inbox"].take()));
             }
             hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
                 Some(left) if left.is_zero() => return Err(match marked {
@@ -699,6 +696,37 @@ impl Call<'_> {
                 Some(left) => left.as_secs().min(25),
                 None => 25,
             };
+        }
+    }
+
+    fn wait_batch(&self, mut items: Vec<Value>, mut remaining: i64, replay: bool, marked: Option<Value>, inbox: Value) -> Value {
+        for item in &mut items {
+            shorten_notice(item, crate::store::STREAM_PREVIEW);
+            self.expansion(item, "notification");
+        }
+        loop {
+            let next_after = if replay { items.last().and_then(|item| item["id"].as_i64()) } else { None };
+            let mut answer = json!({ "groups": group_notifications(items.clone()), "remaining": remaining,
+                "next_after": next_after, "inbox": inbox });
+            if let Some(marked) = &marked {
+                answer["marked"] = marked.clone();
+            }
+            if self.render_json(&answer).len() < WAIT_BYTES {
+                return answer;
+            }
+            if items.len() > 1 {
+                items.pop();
+                remaining += 1;
+            } else {
+                // Escaped text or multi-byte characters can overflow the byte
+                // budget even when there is just one 2,000-character notice.
+                let characters = items[0]["content"].as_str().unwrap_or_default().chars().count();
+                if characters == 0 {
+                    return answer;
+                }
+                shorten_notice(&mut items[0], characters / 2);
+                self.expansion(&mut items[0], "notification");
+            }
         }
     }
 
@@ -740,7 +768,7 @@ impl Call<'_> {
         let remaining = batch["remaining"].as_u64().unwrap_or_default();
         for (index, item) in items.iter().enumerate() {
             let mut item = item.clone();
-            shorten(&mut item, "content");
+            shorten_notice(&mut item, crate::store::STREAM_PREVIEW);
             self.expansion(&mut item, "notification");
             item["remaining"] = (remaining + (items.len() - index - 1) as u64).into();
             line(&item.to_string());
@@ -802,6 +830,7 @@ impl Feed {
     /// deadline. Even a deadline that is already due allows one short attempt.
     fn ask(&mut self, mut query: Value, hold: u64) -> Res<Value> {
         query["type"] = self.types.clone().unwrap_or(Value::Null);
+        query["byte_limit"] = json!(WAIT_BYTES);
         let mut pause = Duration::from_millis(100);
         loop {
             let patience = Duration::from_secs(hold) + self.client.timeout;
