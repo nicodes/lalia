@@ -4,7 +4,7 @@ import { ApiError, call, type Channel, type Message, type Page, type User } from
 import { toMessage } from "./links";
 import { Files } from "./files";
 import { live, onChange } from "./live";
-import { ArchivedNote, attempt, Avatar, CopyLink, Dot, Empty, Failure, Markdown, Menu, point, REDACT_WARNING, stateOf, STATES, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, attempt, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
 
 const PAGE = 50;
 
@@ -57,22 +57,24 @@ export function ChannelPage() {
 
   /** The newest messages, or the ones around a message somebody linked to. */
   const load = async (around?: number) => {
-    const wanted = id();
+    const [wanted, to] = [id(), place()];
     const page = await attempt(() => steady(async () => {
       const before = await list(around ? { before: around + 1 } : {});
       if (!around) return { data: before.data.reverse(), earlier: !!before.next_cursor, more: false };
       const after = await list({ after: around, order: "asc" });
       return { data: [...before.data.reverse(), ...after.data], earlier: !!before.next_cursor, more: !!after.next_cursor };
     }));
-    if (!page || wanted !== id()) return;
+    // A slow answer for an earlier address must not replace what the present one shows.
+    if (!page || wanted !== id() || to !== place()) return;
     setMessages(page.data);
     setLater(page.more);
     setEarlier(page.earlier);
   };
 
   const jump = async (target: number) => {
+    const to = place();
     if (!messages()?.some((m) => m.id === target)) await load(target);
-    point(`message-${target}`);
+    if (to === place()) point(`message-${target}`);
   };
 
   createEffect(on(() => [params.name, params.message, search.m] as const, async ([name, message, old]) => {
@@ -91,9 +93,9 @@ export function ChannelPage() {
     if (changed) setMessages(undefined);
     if (!now || !to) return;
     if (to.message) return jump(to.message);
-    if (!changed && !later()) return;
+    if (!changed && !later() && messages()) return;
     await load();
-    toEnd();
+    if (to === place()) toEnd();
   }));
 
   onChange(async (change) => {
@@ -223,10 +225,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
           </Show>
         </div>
-        <div class="actions">
-          <CopyLink path={toMessage(m().channel, m().id)} />
-          <Show when={!m().redacted_at && me().kind === "human" && me().admin}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "message", id: m().id }))}>Redact</button></Menu></Show>
-        </div>
+        <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin} />
       </li>
     </>
   );

@@ -1,7 +1,7 @@
 /** Pieces used on every page. */
 import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, type AgentState, type User } from "./api";
+import { ApiError, call, type AgentState, type User } from "./api";
 import { render } from "./markdown";
 
 export interface Session { me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>> }
@@ -154,14 +154,27 @@ export function Menu(props: { label: string; face?: JSX.Element; children: JSX.E
   );
 }
 
+const copy = (path: string) => attempt(async () => {
+  await navigator.clipboard.writeText(location.origin + path);
+  say("Link copied");
+});
+
 /** Copies the full address of `path`. */
 export const CopyLink = (props: { path: string }) => (
-  <button class="copy-link" aria-label="Copy link" title="Copy link" onClick={() => attempt(async () => {
-    await navigator.clipboard.writeText(location.origin + props.path);
-    say("Link copied");
-  })}>
+  <button class="copy-link" aria-label="Copy link" title="Copy link" onClick={() => copy(props.path)}>
     <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.3-2.3a2.6 2.6 0 0 0-3.7-3.7l-.9.9M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.2 9.1a2.6 2.6 0 0 0 3.7 3.7l.9-.9" /></svg>
   </button>
+);
+
+/** What one can do with a message or a comment. On a phone, all of it is in the menu. */
+export const Actions = (props: { path: string; kind: "message" | "comment"; id: number; redact: boolean }) => (
+  <div class="actions" classList={{ "only-copy": !props.redact }}>
+    <CopyLink path={props.path} />
+    <Menu label="More actions">
+      <button class="phone-only" onClick={() => copy(props.path)}>Copy link</button>
+      <Show when={props.redact}><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: props.kind, id: props.id }))}>Redact</button></Show>
+    </Menu>
+  </div>
 );
 
 /** Bring an item into view and mark it for a moment. */

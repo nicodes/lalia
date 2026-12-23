@@ -6,7 +6,7 @@ import { toComment } from "./links";
 import { Files } from "./files";
 import { live } from "./live";
 import { WorkFacts } from "./work";
-import { ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
 const FEW = 5;
 /** Who hears about each change. Many of them stay folded, because they do not work on the ticket. */
@@ -92,10 +92,7 @@ export function TicketPage() {
                     <li class="message" id={`comment-${c.id}`}>
                       <Avatar name={c.author} />
                       <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Files files={c.files} /></div>
-                      <div class="actions">
-                        <CopyLink path={toComment(id(), c.id)} />
-                        <Show when={mayRedact() && !c.redacted_at}><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "comment", id: c.id }))}>Redact</button></Menu></Show>
-                      </div>
+                      <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
                     </li>
                   )}
                 </For>
