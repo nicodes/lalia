@@ -99,13 +99,36 @@ fn matching_call<'a>(block: &'a Value, username: &str, source: &Source) -> Optio
     let verb = words.next()?;
     let matches = match source {
         Source::Message(_) => group == "message" && matches!(verb, "send" | "reply"),
-        Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move" | "assign"),
-        Source::Ticket { event, .. } => group == "ticket" && matches!((event.as_str(), verb),
-            ("created", "create") | ("updated", "update") | ("moved", "move") | ("claimed", "claim") |
-            ("assigned", "assign") | ("released", "release") | ("tagged", "tag") |
-            ("archived", "archive") | ("restored", "restore") | ("work_set" | "work_cleared", "work")),
+        Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move" | "assign" | "review"),
+        Source::Ticket { event, .. } => match (group, event.as_str(), verb) {
+            ("ticket", "created", "create") | ("ticket", "updated", "update") | ("ticket", "moved", "move") |
+            ("ticket", "claimed", "claim") | ("ticket", "assigned", "assign") | ("ticket", "released", "release") |
+            ("ticket", "tagged", "tag") | ("ticket", "archived", "archive") | ("ticket", "restored", "restore") |
+            ("ticket", "work_set" | "work_cleared", "work") |
+            ("ticket", "assignees_changed", "claim" | "join" | "assign" | "release") |
+            ("ticket", "reviewers_changed", "review") | ("admin", "force_released" | "assignees_changed", "release") => true,
+            _ => false,
+        },
     };
     matches.then(|| block["id"].as_str()).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn matches_membership_history_and_review_notes() {
+        let call = |command| json!({"type":"tool_use","id":"tool","name":"Bash","input":{"command":command}});
+        let event = |name: &str| Source::Ticket { id: 42, event: name.to_owned() };
+        assert_eq!(matching_call(&call("lalia --as atlas ticket review 42 --add hermes"), "atlas", &event("reviewers_changed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket review 42 --add hermes --note Ready"), "atlas", &Source::Comment(1)), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket join 42"), "atlas", &event("assignees_changed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas admin release 42 --username hermes"), "atlas", &event("assignees_changed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket claim 42"), "atlas", &event("claimed")), Some("tool"));
+        assert_eq!(matching_call(&call("lalia --as atlas ticket assign 42 hermes"), "atlas", &event("reviewers_changed")), None);
+    }
 }
 
 fn matching_result(line: &str, moment: &Moment, source: &Source) -> bool {
