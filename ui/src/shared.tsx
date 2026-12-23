@@ -37,6 +37,20 @@ export function sayDelivery(d: Delivery) {
   if (d.unresolved_mentions.length) say(`Posted, but nobody is called ${d.unresolved_mentions.map((n) => "@" + n).join(", ")}.`, true);
 }
 
+/** A new passcode, on screen this once. */
+export function Passcode(props: { value: string; children?: JSX.Element }) {
+  const [copied, setCopied] = createSignal(false);
+  return (
+    <>
+      <output class="passcode">{props.value}</output>
+      <div class="row">
+        <button type="button" onClick={() => attempt(async () => { await navigator.clipboard.writeText(props.value); setCopied(true); })}>{copied() ? "Copied" : "Copy passcode"}</button>
+        {props.children}
+      </div>
+    </>
+  );
+}
+
 // People
 
 /** Online people first, each group by name. */
