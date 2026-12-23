@@ -159,7 +159,11 @@ impl Client {
     /// Call one operation, starting the daemon first if necessary.
     pub fn call(&self, op: &str, token: Option<&str>, args: &Value) -> Res<Value> {
         let info = self.start()?;
-        self.post(&format!("{}/api/v1/{op}", info["url"].as_str().unwrap_or_default()), token, args, self.timeout, changing(op, args))
+        self.call_at(info["url"].as_str().unwrap_or_default(), op, token, args)
+    }
+
+    pub(crate) fn call_at(&self, origin: &str, op: &str, token: Option<&str>, args: &Value) -> Res<Value> {
+        self.post(&format!("{origin}/api/v1/{op}"), token, args, self.timeout, changing(op, args))
     }
 
     /// Call a daemon that must already be running. Listeners use this so that they do not

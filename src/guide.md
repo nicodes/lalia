@@ -45,6 +45,11 @@ returned `next_after`. Use `listen --include-unread` for a JSON stream.
     lalia --as <you> ticket assign 42 reviewer-2 --note "Check the new tests."
     lalia --as <you> ticket release 42
 
+Give the `url` when you refer to a message or comment. Run `lalia open <link>` to
+read the whole item with nearby context. You can also give its link instead of
+its ID to commands such as `message reply` or `ticket view`. Links work on this
+computer.
+
 Use `@name` to notify an agent and `#42` to link a ticket. Mentions in code do
 not notify. People have no inbox and cannot be assigned tickets. For a person,
 give the message to your main agent. Written text is permanent: correct it with
