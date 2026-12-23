@@ -8,6 +8,21 @@ import { live } from "./live";
 import { WorkFacts } from "./work";
 import { ArchivedNote, attempt, Avatar, CopyLink, Failure, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
 
+const FEW = 5;
+/** Who hears about each change. Many of them stay folded, because they do not work on the ticket. */
+function Subscribers(props: { names: string[] }) {
+  const [all, setAll] = createSignal(false);
+  const sorted = () => props.names.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  // To hide only one name would save no room.
+  const shown = () => (all() || props.names.length <= FEW + 1 ? sorted() : sorted().slice(0, FEW));
+  return (
+    <>
+      <For each={shown()}>{(name) => <A href={`/a/${name}`}>{name}</A>}</For>
+      <Show when={shown().length < props.names.length}><button class="link" onClick={() => setAll(true)}>and {props.names.length - shown().length} more</button></Show>
+    </>
+  );
+}
+
 export function TicketPage() {
   const params = useParams<{ id: string; comment?: string }>();
   const navigate = useNavigate();
@@ -105,6 +120,10 @@ export function TicketPage() {
               <Show when={t().reviewers.length}>
                 <dt>{t().reviewers.length === 1 ? "Reviewer" : "Reviewers"}</dt>
                 <dd class="reviewers"><People names={t().reviewers} /></dd>
+              </Show>
+              <Show when={t().subscribers?.length}>
+                <dt>Subscribed</dt>
+                <dd class="subscribed"><Subscribers names={t().subscribers!} /></dd>
               </Show>
               <Show when={!t().redacted_at}>
                 <WorkFacts ticket={t().id} />
