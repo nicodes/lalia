@@ -1479,16 +1479,39 @@ fn a_result_says_which_of_the_notified_are_online() {
     let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.ok("board.create", json!({ "name": "Launch" }));
+    let iris_listens = w.store.authenticate(Some(&iris.1)).unwrap();
     let away = |u: &User| w.store.logout(&w.store.authenticate(Some(&u.1)).unwrap()).unwrap();
     away(&hermes);
     let text = "@hermes @iris hi";
     let send = json!({ "channel": "lobby", "body": text, "idempotency_key": "k" });
     let sent = atlas.ok("message.send", send.clone());
     assert_eq!((&sent["notified"], &sent["notified_online"]), (&json!(["hermes", "iris"]), &json!(["iris"])));
+    assert_eq!(sent["not_listening"], json!(["hermes", "iris"]), "one is offline, and one is online without listening");
+    w.store.connect(&iris_listens, false);
+    assert_eq!(atlas.ok("message.send", send.clone())["not_listening"], json!(["hermes"]), "a repeated answer is up to date");
     assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": text, "dry_run": true }))["preview"]["notified_online"], json!(["iris"]));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     assert_eq!(atlas.ok("ticket.comment", json!({ "id": 1, "body": text }))["notified_online"], json!(["iris"]));
-    assert_eq!(atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }))["notified_online"], json!([]));
+    let assigned = atlas.ok("ticket.assign", json!({ "id": 1, "username": "hermes" }));
+    assert_eq!((&assigned["notified_online"], &assigned["not_listening"]), (&json!([]), &json!(["hermes"])));
+    let moved = atlas.ok("ticket.move", json!({ "id": 1, "column": "In Progress", "note": "@iris look" }));
+    assert_eq!((&moved["notified"], moved.get("not_listening")), (&json!(["iris", "hermes"]), Some(&json!(["hermes"]))));
+    for quiet in [json!({ "channel": "lobby", "body": "@iris hi" }), json!({ "channel": "lobby", "body": "nobody" }), json!({ "channel": "lobby", "body": "@here hi" })] {
+        assert!(atlas.ok("message.send", quiet).get("not_listening").is_none(), "left out if empty");
+    }
+    w.store.disconnect(&iris_listens, false);
+    // A listener counts only if it accepts this notification.
+    let only = |types: &str| Some(types.to_owned());
+    w.store.connect_for(&iris_listens, false, only("subscription"));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
+    w.store.connect_for(&iris_listens, false, only("mention,reply"));
+    assert!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" })).get("not_listening").is_none());
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "U" }));
+    let assigned = json!({ "id": 2, "username": "iris" });
+    assert_eq!(atlas.ok("ticket.assign", assigned)["not_listening"], json!(["iris"]), "an assignment is no mention");
+    w.store.disconnect_for(&iris_listens, false, only("mention,reply"));
+    assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
+    w.store.disconnect_for(&iris_listens, false, only("subscription"));
     away(&iris);
     let again = atlas.ok("message.send", send);
     assert_eq!((&again["id"], &again["notified_online"]), (&sent["id"], &json!([])), "a repeated answer is up to date");
