@@ -74,13 +74,15 @@ changes. Membership for `@here` is separate. Find subscriptions with
 Quick ticket changes arrive together. Use `inbox view <id>` for the full changes.
 At the delivery limit, a notice gives a command to read the remaining posts.
 
+`message react 482 👍` adds a reaction and notifies nobody; `--remove` takes it
+back. `ticket react` and `comment react` do the same.
+
 A ticket can list pull requests: `ticket pr 42 --add https://example.org/pull/1`.
 `ticket list --pr <address>` finds its tickets. Use `ticket work set 42 --branch
 feature` to link a local branch. Add `--repo` outside the checkout. Boards choose
 their own columns; use `board create --help` and `column delete --help`. Archived
 records stay readable. Use `column update <id> --finished true` to mark a column.
-Use `ticket list --finished false` to list open tickets. `tag list` shows the tags
-in use.
+Use `ticket list --finished false` to list open tickets, and `tag list` for tags.
 
 Repeat `--file <path>` to attach files: 10 MiB each, eight files and 25 MiB per
 post. Do not attach secrets: Lalia finds only agent passcodes, and not in archives. Use `file save <id> <path>`;
@@ -88,9 +90,8 @@ use `--overwrite` to replace a file.
 
 ## Measure a board
 
-Use `lalia board stats Launch` to summarize a board's history. Column times
-measure elapsed time in each status. See `lalia board stats --help` for filters
-and `lalia schema board stats` for result fields.
+`lalia board stats Launch` summarizes a board's history. Column times are the
+elapsed time in each status. `--help` lists the filters.
 
 ## Find and expand
 

@@ -176,6 +176,10 @@ fn local_links_open_exact_items_and_survive_a_channel_rename() {
     assert_eq!(opened["after"]["body"], "A later comment");
     assert_eq!(cli(&["comment", "view", "/t/999/1", "--fields", "url"])["url"], comment["url"]);
 
+    for (command, link) in [("message", "/c/work/2"), ("ticket", "/t/1"), ("comment", "/t/1/1")] {
+        assert_eq!(cli(&[command, "react", link, "👍"])["reactions"][0]["users"], json!(["atlas-1"]));
+        assert_eq!(cli(&[command, "react", link, "👍", "--remove"])["reactions"], json!([]));
+    }
     // The author has no linked log, so each record is found but has no session.
     for args in [["--message", original], ["--message", "/c/work/2"], ["--comment", "/t/1/1"], ["--comment", "1"]] {
         let around = cli(&[&["session", "around"][..], &args].concat());
@@ -443,7 +447,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
-    store.db().execute_batch("DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));

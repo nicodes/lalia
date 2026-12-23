@@ -93,7 +93,7 @@ ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN arch
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
 const DROP_ATTACHMENTS: &str = "DROP TABLE attachments; DROP TABLE file_content;";
-const DOWNGRADE_PRS: &str = "DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT;";
+const DOWNGRADE_PRS: &str = "DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
@@ -936,7 +936,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     atlas.ok("board.create", json!({ "name": "Launch" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Branch and pull request" }));
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "Pull request only" }));
-    w.sql("DROP TABLE ticket_work; DROP TABLE ticket_prs;");
+    w.sql("DROP TABLE ticket_work; DROP TABLE ticket_prs; DROP TABLE reactions;");
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
            INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://Example.org/pull/2');
@@ -952,6 +952,137 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     assert_eq!(branch["repo"], "/fixture");
     assert!(branch.get("pr").is_none());
     assert!(atlas.ok("ticket.work.view", json!({ "id": 2 }))["branch"].is_null());
+}
+
+#[test]
+fn reactions_are_quiet_unique_and_limited_in_lists() {
+    let w = World::new("reactions");
+    let (atlas, reader, owner) = (w.agent("atlas"), w.agent("reader"), w.admin("owner"));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": "atlas" }));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "A comment" }));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.send("A message");
+    for (op, args) in [("ticket.subscribe", json!({ "id": 1 })), ("channel.subscribe", json!({ "channel": "lobby" }))] {
+        reader.ok(op, args);
+    }
+    let before = (atlas.ok("ticket.view", json!({ "id": 1 })), w.count("notifications"), w.count("ticket_events"), w.count("subscription_batches"));
+    let hermes = w.agent("hermes");
+    let mut events = w.store.events.subscribe();
+    let mut sent = || std::iter::from_fn(|| events.try_recv().ok()).filter(|e| e.to.is_none()).map(|e| e.body).filter(|e| e["type"] != "online").collect::<Vec<_>>();
+    sent();
+    let channel = atlas.ok("message.view", json!({ "id": 1 }))["channel_id"].clone();
+    let about_ticket = json!({ "type": "ticket", "id": 1, "board_id": 1, "reaction": true });
+    for (kind, op, view, event) in [
+        ("message", "message.react", "message.view", json!({ "type": "message", "id": 1, "channel_id": channel, "reaction": true })),
+        ("ticket", "ticket.react", "ticket.view", about_ticket.clone()),
+        ("comment", "comment.react", "comment.view", about_ticket),
+    ] {
+        assert_eq!(atlas.ok(view, json!({ "id": 1 }))["reactions"], json!([]));
+        let mut first = hermes.ok(op, json!({ "id": 1, "emoji": "👍" }));
+        first.as_object_mut().unwrap().remove("inbox");
+        assert_eq!(first, json!({ "kind": kind, "id": 1, "emoji": "👍", "changed": true, "reactions": [{ "emoji": "👍", "count": 1, "users": ["hermes"] }] }));
+        assert_eq!(sent(), [event.clone()]);
+        let again = hermes.ok(op, json!({ "id": 1, "emoji": "👍" }));
+        assert_eq!((&again["changed"], &again["reactions"]), (&json!(false), &first["reactions"]));
+        assert!(sent().is_empty(), "nothing changed");
+        // The heart is one emoji with and without its variation selector.
+        reader.ok(op, json!({ "id": 1, "emoji": "\u{2764}" }));
+        reader.ok(op, json!({ "id": 1, "emoji": "\u{2764}\u{fe0f}" }));
+        reader.ok(op, json!({ "id": 1, "emoji": "👍" }));
+        assert_eq!(atlas.ok(view, json!({ "id": 1 }))["reactions"], json!([
+            { "emoji": "👍", "count": 2, "users": ["hermes", "reader"] }, { "emoji": "❤️", "count": 1, "users": ["reader"] },
+        ]));
+        sent();
+        let removed = hermes.ok(op, json!({ "id": 1, "emoji": "👍", "remove": true }));
+        assert_eq!((removed["changed"].as_bool(), &removed["reactions"][0]["users"]), (Some(true), &json!(["reader"])), "the other agent keeps its own: {kind}");
+        assert_eq!(sent(), [event]);
+        assert_eq!(hermes.ok(op, json!({ "id": 1, "emoji": "👍", "remove": true }))["changed"], false);
+        assert!(sent().is_empty());
+        for text in ["", "ok", "👍👍", "👍 yes", ":+1:", "1", "#"] {
+            assert_eq!(hermes.err(op, json!({ "id": 1, "emoji": text })).code, "INVALID_INPUT", "{text}");
+        }
+        for emoji in ["👍🏽", "👩‍💻", "🇳🇴", "1️⃣"] {
+            assert_eq!(hermes.ok(op, json!({ "id": 1, "emoji": emoji }))["emoji"], emoji);
+            hermes.ok(op, json!({ "id": 1, "emoji": emoji, "remove": true }));
+        }
+        assert_eq!(hermes.err(op, json!({ "id": 9, "emoji": "👍" })).code, "NOT_FOUND");
+        assert_eq!(owner.err(op, json!({ "id": 1, "emoji": "👍" })).code, "FORBIDDEN");
+        sent();
+    }
+    let after = atlas.ok("ticket.view", json!({ "id": 1 }));
+    assert_eq!(after["updated_at"], before.0["updated_at"]);
+    assert_eq!(after["comments"][0]["reactions"].as_array().unwrap().len(), 2);
+    assert_eq!((w.count("notifications"), w.count("ticket_events"), w.count("subscription_batches")), (before.1, before.2, before.3));
+    assert!(!atlas.ok("channel.view", json!({ "channel": "lobby" }))["members"].to_string().contains("hermes"));
+
+    // Lists limit the names, never the count.
+    for n in 0..11 {
+        w.agent(&format!("agent{n}")).ok("message.react", json!({ "id": 1, "emoji": "👍" }));
+    }
+    let thumbs = |item: &Value| item["reactions"].as_array().unwrap().iter().find(|reaction| reaction["emoji"] == "👍").unwrap().clone();
+    let listed = thumbs(&atlas.ok("message.list", json!({ "channel": "lobby", "full": true }))["data"][0]);
+    assert_eq!((listed["count"].as_i64(), listed["users"].as_array().unwrap().len()), (Some(12), 10));
+    assert_eq!(thumbs(&atlas.ok("message.view", json!({ "id": 1 })))["users"].as_array().unwrap().len(), 12);
+
+    // An archived item keeps its reactions and refuses every change.
+    for (op, restore, args, react) in [
+        ("ticket.archive", "ticket.restore", json!({ "id": 1 }), &["ticket.react", "comment.react"][..]),
+        ("board.archive", "board.restore", json!({ "board": "Launch" }), &["ticket.react", "comment.react"]),
+        ("channel.archive", "channel.restore", json!({ "channel": "lobby" }), &["message.react"]),
+    ] {
+        atlas.ok(op, args.clone());
+        for react in react {
+            for remove in [false, true] {
+                assert_eq!(reader.err(react, json!({ "id": 1, "emoji": "👍", "remove": remove })).code, "CONFLICT", "{op} {react}");
+            }
+            assert_ne!(atlas.ok(&react.replace("react", "view"), json!({ "id": 1 }))["reactions"], json!([]));
+        }
+        atlas.ok(restore, args);
+    }
+
+    // A redaction takes the reactions along, in stored results too.
+    for kind in ["message", "comment", "ticket"] {
+        let args = json!({ "id": 1, "emoji": "🎉", "idempotency_key": kind });
+        reader.ok(&format!("{kind}.react"), args.clone());
+        owner.ok("admin.redact", json!({ "kind": kind, "id": 1 }));
+        assert_eq!(atlas.ok(&format!("{kind}.view"), json!({ "id": 1 }))["reactions"], json!([]));
+        let repeated = reader.ok(&format!("{kind}.react"), args);
+        assert_eq!((&repeated["emoji"], &repeated["reactions"]), (&json!(""), &json!([])));
+        assert_eq!(w.count("idempotency WHERE result LIKE '%🎉%'"), 0);
+        assert_eq!(reader.err(&format!("{kind}.react"), json!({ "id": 1, "emoji": "👍" })).code, "CONFLICT");
+    }
+    assert_eq!(w.count("reactions"), 0);
+}
+
+#[test]
+fn an_item_has_at_most_twenty_different_emoji() {
+    let w = World::new("many-reactions");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.send("A message");
+    let react = |user: &User, n: u32| User::call(user, "message.react", json!({ "id": 1, "emoji": char::from_u32(0x1f600 + n).unwrap().to_string() }));
+    for n in 0..20 {
+        react(&atlas, n).unwrap();
+    }
+    assert_eq!(react(&hermes, 20).unwrap_err().code, "CONFLICT");
+    assert_eq!(w.count("reactions"), 20);
+    react(&hermes, 0).unwrap();
+}
+
+#[test]
+fn upgrading_from_format_19_adds_reactions_to_items_and_retries() {
+    let w = World::new("reactions-upgrade");
+    let atlas = w.agent("atlas");
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    let post = json!({ "channel": "lobby", "body": "Before", "idempotency_key": "post" });
+    atlas.ok("message.send", post.clone());
+    w.sql("DROP TABLE reactions; UPDATE idempotency SET result = json_remove(result, '$.reactions'); PRAGMA user_version = 19;");
+    let token = atlas.1.clone();
+    let w = w.reopen();
+    let atlas = User(&w, token);
+    assert_eq!(atlas.ok("message.send", post)["reactions"], json!([]));
+    assert_eq!(atlas.ok("message.react", json!({ "id": 1, "emoji": "👍" }))["changed"], true);
 }
 
 /// A08
@@ -1228,7 +1359,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
