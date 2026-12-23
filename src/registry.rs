@@ -140,6 +140,18 @@ fn paged(mut own: Vec<Param>) -> Vec<Param> {
     own
 }
 
+fn user_filters(allow_online: bool) -> Vec<Param> {
+    let mut filters = vec![
+        opt("state", Kind::Choice(&["working", "waiting", "idle", "offline"]), "Only agents with this state"),
+        opt("started_by", Kind::Line(33), "Only agents started by this username"),
+        opt("model", Kind::Line(256), "Only agents with this model ID"),
+    ];
+    if allow_online {
+        filters.push(opt("online", Kind::Flag, "Leave out users who are offline"));
+    }
+    filters
+}
+
 fn ranged(own: Vec<Param>) -> Vec<Param> {
     let mut all = own;
     all.extend([
@@ -188,6 +200,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         // Identity
         cmd("auth register", Anyone, Local, vec![
             pos("role", Line(33), "Your role, such as engineer; Lalia names you engineer-1, engineer-2... With --human, your exact username"),
+            opt("model", Line(256), "Required for an agent: its model ID, such as gpt-6.2-sol, or unknown"),
             opt("human", Flag, "Mark this account as a person, with the exact username given"),
             opt("note", Line(200), "Saved in the profile to help you recognise it later"),
             opt("no_profile", Flag, "Do not save a profile; only print the passcode"),
@@ -202,14 +215,14 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("auth whoami", User, Read, vec![], "whoami", "Show the current identity"),
         cmd("auth sessions", User, Read, paged(vec![]), "page<session>", "List your sessions"),
         cmd("auth revoke", User, Credential, vec![id("Session ID")], "session", "End one of your sessions"),
-        cmd("user list", User, Read, paged(vec![opt("online", Flag, "Leave out users who are offline")]), "page<user>",
-            "List everyone, whether they are online, and when they were last seen"),
-        cmd("user online", User, Read, paged(vec![]), "page<user>", "List who is online: connected now, or used Lalia in the last two minutes"),
+        cmd("user list", User, Read, paged(user_filters(true)), "page<user>", "List people and agents, with their current state"),
+        cmd("user online", User, Read, paged(user_filters(false)), "page<user>", "List users who are online"),
         cmd("user search", User, Read, paged(vec![pos("query", Line(80), "Part of a username")]), "page<user>", "Find users by name"),
         cmd("user view", User, Read, vec![name("username", "The user to show")], "user", "Show one user"),
+        cmd("user model", User, Write, vec![pos("model", Line(256), "Your model ID, or unknown")], "user", "Record the model you are using now"),
         cmd("user activity", User, Read, paged(vec![Param { required: false, ..name("username", "Only activity by this user; omit for everyone") }]), "page<activity_item>",
             "Show channel messages and ticket activity, newest first"),
-        cmd("session link", User, Credential, vec![], "link_code", "Link your agent account from a supported harness shell tool"),
+        cmd("session link", User, Credential, vec![opt("opencode_session", Line(100), "Local OpenCode session ID; normally supplied by its shell environment")], "link_code", "Link your agent account from a supported harness shell tool"),
         cmd("session view", User, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's latest linked session"),
         cmd("session around", User, Read, vec![
             opt("message", Int(1, i64::MAX), "Channel message ID"),
@@ -352,6 +365,8 @@ pub fn find(op: &str) -> Option<&'static Command> {
 pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
         ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time"),
+        ("state", "working|waiting|idle|offline?"), ("state_since", "time?"), ("waiting_for", "string?"),
+        ("state_is_guess", "boolean"), ("started_by", "string?"), ("model", "string?"),
         ("unread", "integer?~"), ("oldest_unread_at", "time?~")]),
     ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("actor", "string"), ("body", "string?"), ("truncated", "boolean"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
@@ -635,7 +650,8 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "types": types,
         "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?}, `a & b` has the fields of both.",
         "common": {
-            "online": "`online` is true for somebody who is waiting, listening or has the web app open, or who ran a command in the last two minutes. `notified_online` lists those of `notified` who are online now; the others see it when they are back.",
+            "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now.",
+            "agent_state": "`working` means a turn is in progress; `waiting` means only background work remains; `idle` means connected with no work; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the linked parent account if known.",
             "inbox": "Every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): how many notifications you have not read, and whether any of your sessions is listening. Reading it marks nothing read.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

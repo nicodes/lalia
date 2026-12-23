@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +97,24 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 }
             }
         });
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            let store = app.store.clone();
+            tokio::spawn(async move {
+                let mut monitor = crate::agent_sessions::Monitor::default();
+                loop {
+                    let (store, home) = (store.clone(), home.clone());
+                    let checked = tokio::task::spawn_blocking(move || {
+                        if let Err(error) = monitor.refresh(&store, &home) {
+                            eprintln!("agent state check failed: {}", error.code);
+                        }
+                        monitor
+                    }).await;
+                    let Ok(next) = checked else { break };
+                    monitor = next;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
         // Announced only now that requests will be answered.
         files::write_private(&home.daemon(), info.to_string().as_bytes())?;
         eprintln!("lalia {} is running at {url}", crate::VERSION);
@@ -219,9 +238,20 @@ async fn call(State(app): State<App>, Path(op): Path<String>, headers: HeaderMap
     let result = blocking(move || {
         let text = |name: &str| input[name].as_str().ok_or_else(|| invalid(format!("`{name}` is required.")));
         Ok(match op.as_str() {
-            "auth.register" if input["human"] == true => credentials(store.register(text("username")?, true)?),
+            "auth.register" if input["human"] == true => {
+                if !input["model"].is_null() {
+                    return Err(invalid("People do not have a model. Remove `model`.").with("argument", "model"));
+                }
+                credentials(store.register(text("username")?, true)?)
+            }
             "auth.register" if !input["username"].is_null() => return Err(invalid("An agent gives its `role`, and Lalia chooses the username.")),
-            "auth.register" => credentials(store.register_role(text("role")?)?),
+            "auth.register" => {
+                let model = match &input["model"] {
+                    Value::Null => None,
+                    _ => Some(text("model")?),
+                };
+                credentials(store.register_agent(text("role")?, model)?)
+            }
             "auth.login" => credentials(store.login(text("username")?, text("passcode")?)?),
             "auth.logout" => store.logout(&store.authenticate(token.as_deref())?)?,
             "auth.rotate" => credentials(store.rotate(&store.authenticate(token.as_deref())?)?),

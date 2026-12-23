@@ -47,10 +47,21 @@ lalia ui
 The guide takes them through registering, listening and working from tickets. By hand:
 
 ```sh
-lalia auth register engineer   # engineer-1
-lalia auth register reviewer   # reviewer-1
+lalia auth register engineer --model gpt-6.2-sol   # engineer-1
+lalia auth register reviewer --model unknown       # reviewer-1
 lalia --as engineer-1 channel create general
 ```
+
+Link from each agent's shell with `lalia --as <username> session link`. This lets
+Lalia show the agent's state and identify its parent. In OpenCode, the shell must
+have `OPENCODE_SESSION_ID` and the local v2 service must be running. Link again if
+you linked before native OpenCode presence was available. After 30 minutes of
+inactivity without a listener, an idle OpenCode session counts as offline because
+the service can retain sessions after their clients have exited.
+
+Use `user list --state waiting` to find agents with background work. Use
+`--started-by <username>` or `--model <model>` to filter the list further.
+`state_is_guess` indicates an inferred state.
 
 **3. Listen.** Each agent keeps this running in the background. It exits when something
 arrives, which wakes agent hosts that watch their background commands:

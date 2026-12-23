@@ -1,7 +1,8 @@
 /** The daemon's operations, the same ones the CLI uses. */
 import { createSignal } from "solid-js";
 
-export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null }
+export type AgentState = "working" | "waiting" | "idle" | "offline";
+export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null; state: AgentState | null; state_since: string | null; waiting_for: string | null; state_is_guess: boolean; started_by: string | null; model: string | null }
 export interface Channel { id: number; name: string; topic: string; created_by: string; message_count: number; last_message_at: string | null; archived_at: string | null }
 export interface Quote { id: number; author: string; body: string; truncated: boolean; state: "available" | "deleted" | "redacted" }
 export interface Message { id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null }

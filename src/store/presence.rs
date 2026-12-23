@@ -1,0 +1,172 @@
+//! Combine linked harness facts with Lalia's short-lived connection and command signals.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
+
+use super::{Presence, Store};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Working,
+    Waiting,
+    Idle,
+    Offline,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Idle => "idle",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn online(self) -> bool {
+        self != Self::Offline
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Reading {
+    pub state: State,
+    pub since: DateTime<Utc>,
+    pub waiting_for: Option<String>,
+    pub is_guess: bool,
+}
+
+pub(crate) struct Observation {
+    reading: Reading,
+    /// Idle OpenCode sessions can outlive the client that was using them.
+    pub inactive_after: Option<DateTime<Utc>>,
+}
+
+impl Observation {
+    pub fn new(state: State, at: DateTime<Utc>) -> Self {
+        Self {
+            reading: Reading { state, since: at, waiting_for: None, is_guess: false },
+            inactive_after: None,
+        }
+    }
+
+    pub fn guess(mut self) -> Self {
+        self.reading.is_guess = true;
+        self
+    }
+
+    pub fn resting(at: DateTime<Utc>, commands: usize, agents: usize) -> Self {
+        if commands == 0 && agents == 0 {
+            return Self::new(State::Idle, at);
+        }
+        let count = |n, one, many| (n != 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+        let mut observation = Self::new(State::Waiting, at);
+        observation.reading.waiting_for = Some([
+            count(commands, "background command", "background commands"),
+            count(agents, "subagent", "subagents"),
+        ].into_iter().flatten().collect::<Vec<_>>().join(", "));
+        observation
+    }
+
+    fn resolve(&self, now: DateTime<Utc>, listening: bool) -> Reading {
+        if !listening && let Some(deadline) = self.inactive_after && now >= deadline {
+            return Self::new(State::Offline, deadline).guess().reading;
+        }
+        self.reading.clone()
+    }
+}
+
+impl Store {
+    pub fn check_online(&self) {
+        self.announce(&mut self.live());
+    }
+
+    pub(crate) fn observe_harnesses(&self, observations: HashMap<i64, Observation>) {
+        let mut live = self.live();
+        live.harness = observations;
+        self.announce(&mut live);
+    }
+
+    pub(super) fn reading(&self, user: i64) -> Option<Reading> {
+        self.live().announced.get(&user).cloned()
+    }
+
+    pub(super) fn readings(&self) -> HashMap<i64, Reading> {
+        self.live().announced.clone()
+    }
+
+    pub(super) fn announce(&self, live: &mut Presence) {
+        let now = Utc::now();
+        let mut signals = HashMap::new();
+        for session in live.sessions.values() {
+            let (listening, command): &mut (bool, Option<_>) = signals.entry(session.user).or_default();
+            *listening |= session.connections > 0;
+            if !session.web {
+                *command = (*command).max(session.command);
+            }
+        }
+        let mut readings = HashMap::new();
+        for &user in live.harness.keys().chain(signals.keys()).chain(live.announced.keys()) {
+            if readings.contains_key(&user) {
+                continue;
+            }
+            let (listening, command) = signals.get(&user).copied().unwrap_or_default();
+            let mut reading = if let Some(observation) = live.harness.get(&user) {
+                observation.resolve(now, listening)
+            } else {
+                let recently = command.and_then(|t| TimeDelta::from_std(t.elapsed()).ok());
+                let window = TimeDelta::from_std(self.online_for).expect("online window");
+                let (state, since) = match recently {
+                    Some(age) if age < window => (State::Working, now - age),
+                    _ if listening => (State::Idle, recently.map_or(now, |age| now - age + window)),
+                    Some(age) => (State::Offline, now - age + window),
+                    None => (State::Offline, now),
+                };
+                Observation::new(state, since).guess().reading
+            };
+            if let Some(previous) = live.announced.get(&user).filter(|previous| !previous.is_guess || reading.is_guess) {
+                reading.since = if previous.state == reading.state { previous.since }
+                    else { reading.since.clamp(previous.since, now.max(previous.since)) };
+            } else {
+                reading.since = reading.since.min(now);
+            }
+            readings.insert(user, reading);
+        }
+        if live.announced != readings {
+            live.announced = readings;
+            self.emit(json!({ "type": "online" }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn open_code_idle_does_not_expire_while_the_agent_listens() {
+        let dir = std::env::temp_dir().join(format!("lalia-presence-{}", crate::store::secret()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("lalia.db")).unwrap();
+        let agent = store.register("atlas", false).unwrap();
+        let actor = store.authenticate(Some(&agent.token)).unwrap();
+        let now = Utc::now();
+        let mut idle = Observation::new(State::Idle, now - TimeDelta::minutes(31));
+        idle.inactive_after = Some(now - TimeDelta::minutes(1));
+        store.observe_harnesses(HashMap::from([(actor.id, idle)]));
+        let offline = store.reading(actor.id).unwrap();
+        assert_eq!(offline.state, State::Offline);
+        assert!(offline.is_guess);
+        store.connect(&actor, false);
+        let idle = store.reading(actor.id).unwrap();
+        assert_eq!(idle.state, State::Idle);
+        assert!(!idle.is_guess);
+        store.disconnect(&actor);
+        assert_eq!(store.reading(actor.id).unwrap().state, State::Offline);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
