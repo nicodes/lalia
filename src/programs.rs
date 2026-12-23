@@ -128,14 +128,16 @@ impl std::ops::AddAssign for Tokens {
     }
 }
 
-/// The answers of the model in one session, without those of its subagents.
+/// The answers of the model in one session, without those of its subagents and without copies
+/// of the answers of a session that this one started from.
 #[derive(Default)]
 pub(crate) struct Counted {
     /// Where the next look starts. Only the adapter knows what it means.
     pub position: u64,
-    /// When the session began. A program can start a session with copies of the answers of
-    /// another one, with their old times, so an answer from before is not of this session.
-    pub began: Option<DateTime<Utc>>,
+    /// When the newest prompt or tool result came.
+    pub asked: Option<DateTime<Utc>>,
+    /// Whether the session has numbers at all.
+    pub has_numbers: bool,
     /// When each answer began, and its tokens. A copy of an answer has the same ID.
     pub answers: HashMap<String, (DateTime<Utc>, Tokens)>,
 }

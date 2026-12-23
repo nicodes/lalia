@@ -85,7 +85,6 @@ impl Sessions {
                 if covered.iter().any(|(first, last)| (first.timestamp_millis()..=last.timestamp_millis()).contains(&milli)) {
                     reported.insert(id.clone());
                 } else if span.since.is_none_or(|since| *at >= since) && span.until.is_none_or(|until| *at < until)
-                    && counted.began.is_none_or(|began| *at >= began)
                     && since.is_none_or(|since| *at >= since) && until.is_none_or(|until| *at < until) {
                     answers.insert(id.clone(), *tokens);
                     part = Some(part.map_or((*at, *at), |(first, last)| (first.min(*at), last.max(*at))));
@@ -95,7 +94,7 @@ impl Sessions {
                 count.parts.push(Part { program: span.program.clone(), session: span.session.clone(), first, last });
             }
         }
-        // Without a time for the start of a session, its ID still shows that an answer is a copy.
+        // An answer in two sessions of the account counts one time.
         for (id, tokens) in answers {
             if !reported.contains(&id) {
                 count.tokens += tokens;

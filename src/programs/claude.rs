@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use regex::Regex;
 use serde_json::Value;
 
@@ -72,9 +72,13 @@ impl Program for Claude {
         let Ok(meta) = file.metadata() else { return false };
         if meta.len() < counted.position {
             counted.position = 0;
+            counted.asked = None;
         }
-        counted.began = meta.created().ok().map(DateTime::from);
+        let began = meta.created().ok().map(DateTime::from);
         let read = jsonl::read_appended(&mut file, &mut counted.position, |line| {
+            if line["type"] == "user" {
+                counted.asked = timestamp(&line).or(counted.asked);
+            }
             // Each part of an answer is a line with the count of the whole answer.
             if line["type"] == "assistant" && let Some(id) = line["message"]["id"].as_str() && let Some(at) = timestamp(&line) {
                 let usage = |name: &str| line["message"]["usage"][name].as_i64().unwrap_or(0).max(0);
@@ -84,18 +88,29 @@ impl Program for Claude {
                     cached: usage("cache_read_input_tokens"),
                 };
                 // The copy of a session of another program has only zeros.
-                if tokens != Tokens::default() {
+                if tokens == Tokens::default() {
+                    return;
+                }
+                counted.has_numbers = true;
+                if !began.is_some_and(|began| copied(at, counted.asked, began)) {
                     counted.answers.entry(id.to_owned()).or_insert((at, tokens)).1 = tokens;
                 }
             }
         });
-        read.is_ok() && !counted.answers.is_empty()
+        read.is_ok() && counted.has_numbers
     }
 
     fn open(&self, session: &Session) -> Option<Box<dyn Log>> {
         let file = Location::parse(&session.id)?.open(&self.home, session).ok()?;
         Some(Box::new(Lines { file, entries }))
     }
+}
+
+/// Whether an answer comes from the session that this one started from. Claude Code copies the
+/// old answers with their times, so they are older than the log. The answer that started this
+/// session gets a new time, but no prompt of this session comes just before it.
+fn copied(at: DateTime<Utc>, asked: Option<DateTime<Utc>>, began: DateTime<Utc>) -> bool {
+    at < began || at < began + TimeDelta::seconds(1) && asked.is_none_or(|asked| asked < began - TimeDelta::seconds(5))
 }
 
 /// Where the log is, below the folder of all projects.
@@ -776,6 +791,17 @@ mod tests {
 
     fn shown(line: Value) -> Vec<(&'static str, String, Option<String>)> {
         entries(&line).into_iter().map(|(_, entry)| (entry.kind, entry.text, entry.tool_id)).collect()
+    }
+
+    #[test]
+    fn a_session_that_starts_from_another_one_has_copies() {
+        let began = Utc::now();
+        let after = |millis: i64| began + TimeDelta::milliseconds(millis);
+        assert!(copied(after(-1), Some(after(-10)), began), "older than the log");
+        assert!(copied(after(700), Some(after(-13_000)), began), "the answer that started the session");
+        assert!(copied(after(700), None, began));
+        assert!(!copied(after(700), Some(after(-60)), began), "a prompt can be a little older than the log");
+        assert!(!copied(after(6_000), Some(after(-200_000)), began), "a resumed session");
     }
 
     #[test]
