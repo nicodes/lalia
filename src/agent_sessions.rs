@@ -1,5 +1,6 @@
 //! Link an account to its session in a program, without storing or broadcasting any text of it.
 
+mod logins;
 mod monitor;
 mod tokens;
 

@@ -4,7 +4,7 @@ mod secrets;
 mod context;
 mod feedback;
 
-pub(crate) use context::{Anchor, locate};
+pub(crate) use context::{Anchor, Recent, locate, recent};
 pub(crate) use feedback::Repeats;
 
 use std::collections::HashSet;

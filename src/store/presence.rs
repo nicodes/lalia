@@ -201,6 +201,11 @@ impl Store {
         result
     }
 
+    /// Whether an agent was there at a time, or went away only later.
+    pub(crate) fn was_online(&self, user: i64, at: DateTime<Utc>) -> bool {
+        self.reading(user).is_some_and(|reading| reading.state.online() || reading.since > at)
+    }
+
     pub(super) fn reading(&self, user: i64) -> Option<Reading> {
         self.live().announced.get(&user).cloned()
     }

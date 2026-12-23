@@ -46,6 +46,35 @@ pub(crate) fn moment(store: &Store, args: &Args) -> Res<Moment> {
     Ok(Moment { user, username, at: parse_at(&at)?, source })
 }
 
+/// What agents wrote between two times. Direct messages and feedback are private, so they are not here.
+pub(crate) fn writes(store: &Store, from: DateTime<Utc>, until: DateTime<Utc>) -> Res<Vec<Moment>> {
+    let db = store.db();
+    let (from, until) = (stamp(from), stamp(until));
+    let mut found = Vec::new();
+    for (table, user, id, kind) in [("comments", "author_id", "id", "'comment'"), ("messages", "author_id", "id", "'message'"), ("ticket_events", "actor_id", "ticket_id", "type")] {
+        // The newest come first, so this reads only what is new.
+        let mut query = db.prepare_cached(&format!("SELECT a.{id}, a.created_at, {kind}, u.id, u.name, u.kind = 'agent'
+            FROM {table} a CROSS JOIN users u ON u.id = a.{user} ORDER BY a.id DESC"))?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let (id, at, kind): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if at < from {
+                break;
+            }
+            // A comment has an event too.
+            if at < until && row.get(5)? && kind != "commented" {
+                let source = match kind.as_str() {
+                    "comment" => Source::Comment(id),
+                    "message" => Source::Message(id),
+                    _ => Source::Ticket { id, event: kind },
+                };
+                found.push(Moment { user: row.get(3)?, username: row.get(4)?, at: parse_at(&at)?, source: Some(source) });
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn record(store: &Store, table: &str, id: i64, source: Source) -> Res<Option<(i64, String, String, Option<Source>)>> {
     let db = store.db();
     let row = db.query_row(

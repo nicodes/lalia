@@ -132,6 +132,20 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 }
             }
         });
+        let logins = app.clone();
+        tokio::spawn(async move {
+            // An agent's program needs a moment to write the end of a command into its log.
+            let settled = || chrono::Utc::now() - chrono::TimeDelta::seconds(30);
+            let mut from = settled();
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let (store, sessions, until) = (logins.store.clone(), logins.sessions.clone(), settled());
+                if let Err(error) = blocking(move || sessions.check_logins(&store, from, until)).await {
+                    eprintln!("login check failed: {}", error.code);
+                }
+                from = until;
+            }
+        });
         if let Some(home) = crate::agent_sessions::home() {
             let store = app.store.clone();
             tokio::spawn(async move {
