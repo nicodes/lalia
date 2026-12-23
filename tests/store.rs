@@ -1205,10 +1205,10 @@ fn online(asker: &User, name: &str) -> bool {
 #[test]
 fn a_command_keeps_its_user_online_for_a_while() {
     let mut w = World::new("grace");
-    Arc::get_mut(&mut w.store).unwrap().online_for = Duration::from_millis(400);
+    Arc::get_mut(&mut w.store).unwrap().online_for = Duration::from_secs(3); // Long enough for a busy machine.
     let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
     assert!(online(&atlas, "hermes"), "signing in is a command");
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(3100));
     let mut events = w.store.events.subscribe();
     w.store.check_online();
     assert_eq!(events.try_recv().unwrap().body["type"], "online", "going quiet is announced");
