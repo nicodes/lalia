@@ -372,7 +372,7 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
                     _ => Some(text("model")?),
                 };
                 let created = store.register_agent(text("role")?, model)?;
-                json!({ "user": created.user, "passcode": created.passcode })
+                json!({ "user": created.user, "passcode": created.passcode, "notice": store.general_notice()? })
             }
             "auth.login" => credentials(store.login_human(text("username")?, text("passcode")?)?),
             "auth.human" => json!({ "human": store.is_human(text("username")?)? }),

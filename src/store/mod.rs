@@ -8,6 +8,7 @@ mod archives;
 mod attachments;
 mod boards;
 pub(crate) mod feedback;
+mod notices;
 mod here;
 mod inbox;
 mod messages;
@@ -40,7 +41,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 23;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -232,6 +233,8 @@ fn handler(op: &str) -> Option<Handler> {
         "message.search" => search::in_messages,
         "ticket.search" => search::in_tickets,
         "admin.redact" => search::redact,
+        "channel.notice" => notices::set,
+        "channel.notices" => notices::history,
         "feedback.send" => feedback::send,
         "feedback.list" => feedback::list,
         _ => return None,
@@ -318,6 +321,9 @@ impl Store {
         }
         if version < 21 {
             tx.execute_batch(include_str!("migrations/0021_feedback.sql"))?;
+        }
+        if version < 23 {
+            tx.execute_batch(include_str!("migrations/0023_channel_notices.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

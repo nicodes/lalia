@@ -964,9 +964,13 @@ fn registration(created: Value) -> Value {
     let passcode = created["passcode"].as_str().unwrap_or_default();
     let is_agent = created["user"]["kind"] == "agent";
     let login = is_agent.then(|| format!("{name}:{passcode}"));
-    json!({ "username": name, "user": created["user"], "login": login,
+    let mut output = json!({ "username": name, "user": created["user"], "login": login,
         "passcode": (!is_agent).then_some(passcode),
-        "next": is_agent.then(|| next_step("--as '<your-login>'", "")) })
+        "next": is_agent.then(|| next_step("--as '<your-login>'", "")) });
+    if created["notice"].is_object() {
+        output["notice"] = created["notice"].clone();
+    }
+    output
 }
 
 /// The exact command that starts listening. It repeats LALIA_HOME and the path to this

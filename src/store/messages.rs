@@ -5,18 +5,18 @@ const CHANNEL: &str = "SELECT c.id, c.name, c.topic, u.name, c.created_at,
     (SELECT max(created_at) FROM messages m WHERE m.channel_id = c.id AND m.deleted_at IS NULL), c.archived_at
     FROM channels c LEFT JOIN users u ON u.id = c.created_by";
 
-fn channel_json(r: &Row) -> Res<Value> {
+fn channel_json(tx: &Connection, r: &Row) -> Res<Value> {
     let creator: Option<String> = r.get(3)?;
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "topic": r.get::<_, String>(2)?, "created_by": creator,
         "message_count": r.get::<_, i64>(5)?, "last_message_at": r.get::<_, Option<String>>(6)?, "created_at": r.get::<_, String>(4)?,
         "archived_at": r.get::<_, Option<String>>(7)?,
-        "built_in": creator.is_none(),
+        "built_in": creator.is_none(), "notice": notices::current(tx, r.get(0)?)?,
     }))
 }
 
-fn load_channel(ctx: &Ctx, id: i64) -> Res<Value> {
-    ctx.tx.query_row(&format!("{CHANNEL} WHERE c.id = ?1"), [id], |r| Ok(channel_json(r)))?
+pub(super) fn load_channel(ctx: &Ctx, id: i64) -> Res<Value> {
+    ctx.tx.query_row(&format!("{CHANNEL} WHERE c.id = ?1"), [id], |r| Ok(channel_json(ctx.tx, r)))?
 }
 
 pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -42,7 +42,7 @@ pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
             ((c.created_by IS NULL AND u.kind = 'agent') OR EXISTS (
                 SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = u.id)))", ctx.user_id(name)?);
     }
-    ctx.page(args, CHANNEL, "c.id", filter, false, |_, r| channel_json(r))
+    ctx.page(args, CHANNEL, "c.id", filter, false, |ctx, r| channel_json(ctx.tx, r))
 }
 
 pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -104,7 +104,7 @@ pub fn join_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     require_managed(ctx, channel)?;
     archives::require_active(ctx, "channels", channel, "This channel")?;
     let changed = join(ctx, channel)?;
-    Ok(json!({ "channel_id": channel, "joined": true, "changed": changed }))
+    Ok(json!({ "channel_id": channel, "joined": true, "changed": changed, "notice": notices::current(ctx.tx, channel)? }))
 }
 
 pub fn leave_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {

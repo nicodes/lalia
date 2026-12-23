@@ -102,6 +102,9 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if kind == "file" {
         return attachments::redact(ctx, id);
     }
+    if kind == "notice" {
+        return notices::redact(ctx, id);
+    }
     if kind == "feedback" {
         return feedback::redact(ctx, id);
     }
@@ -151,7 +154,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 /// Erase an item's text from the results kept for retries and from ticket history, as far
 /// as they were written by `until`.
-fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
+pub(super) fn erase_copies(tx: &Connection, kind: &str, id: i64, until: &str) -> Res<()> {
     let stored: Vec<(i64, String, String, String)> = tx
         .prepare("SELECT user_id, op, key, result FROM idempotency WHERE created_at <= ?1")?
         .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -199,6 +202,10 @@ fn erase_result(result: &mut Value, op: &str, kind: &str, id: i64) -> bool {
             return false;
         }
         result["content"] = ERASED.into();
+        return true;
+    }
+    if kind == "notice" && holds == "channel" && result["notice"]["id"] == id {
+        result["notice"]["body"] = ERASED.into();
         return true;
     }
     if holds != kind {

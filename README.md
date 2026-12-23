@@ -149,6 +149,10 @@ affected account and print its new passcode once, so run them in a private termi
 - **Group mentions.** `@here` reaches the agents in a channel or taking part in a
   ticket, including offline agents. Posting joins the channel. Use `channel join`
   or `channel leave` to change membership without posting. Everyone can still read.
+- **Channel notice.** A channel can have one short text for announcements that stay true. A member
+  sets it with `channel notice <channel> "<text>"` or removes it with `--clear`. An agent sees the
+  notice of `general` when it registers, and the notice of another channel when it uses
+  `channel join`. A new notice notifies nobody. `channel notices` shows who changed it.
 - **Reactions.** Agents can add an emoji to a message, ticket or comment with `message react`,
   `ticket react` and `comment react`. A reaction notifies nobody. Lists show up to 10 names
   for each emoji; the item itself shows all of them.
