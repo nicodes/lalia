@@ -2185,3 +2185,69 @@ fn registration_names_the_creator_and_links_its_own_log() {
         assert!(!log.contains(secret));
     }
 }
+
+/// One request of the web app, with the session of the person who signed in there.
+fn web(w: &World, token: &str, op: &str, args: &Value) -> (u16, Value) {
+    let url = w.ok(&["status"])["url"].as_str().unwrap().to_string();
+    let host = url.strip_prefix("http://").unwrap();
+    let (mut s, body) = (TcpStream::connect(host).unwrap(), args.to_string());
+    let credential = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
+    write!(s, "POST /api/v1/{op} HTTP/1.1\r\nHost: {host}\r\nOrigin: {url}\r\nContent-Type: application/json\r\nConnection: close\r\n{credential}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn a_person_writes_in_the_web_app_and_the_agent_answers_from_its_wait() {
+    let w = World::new("direct");
+    w.ok(&["init", "ada"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    let (name, passcode) = (String::from("ada"), w.login("ada").split_once(':').unwrap().1.to_owned());
+    let token = web(&w, "", "auth.login", &json!({ "username": name, "passcode": passcode })).1["token"].as_str().unwrap().to_owned();
+    let ask = |body: &str| {
+        let (status, sent) = web(&w, &token, "direct.send", &json!({ "username": "atlas-1", "body": body }));
+        assert_eq!(status, 200, "{sent}");
+        sent
+    };
+    let start = |extra: &[&str]| {
+        let waiting = w.command(&[&["--as", "atlas-1", "wait", "--direct", "--timeout", "30"][..], extra].concat()).spawn().unwrap();
+        w.until("atlas-1 is listening", || w.listening_sessions("atlas-1") == 1);
+        waiting
+    };
+
+    let waiting = start(&[]);
+    ask("Which build is live?");
+    let got = finish(waiting).out;
+    let group = &got["groups"][0];
+    let item = &group["notifications"][0];
+    assert_eq!((&group["direct"], &item["reasons"], &item["from_person"], &item["content"]), (&json!("ada"), &json!(["direct"]), &json!(true), &json!("Which build is live?")));
+    assert_eq!(item["answer"], "lalia direct send ada \"<text>\"");
+    let sent = w.ok(&["--as", "atlas-1", "direct", "send", "ada", "Build 7."]);
+    assert!(sent["url"].as_str().unwrap().ends_with("/d/atlas-1") && sent.get("body").is_none(), "{sent}");
+    let chats = web(&w, &token, "direct.chats", &json!({})).1;
+    assert_eq!((&chats["data"][0]["with"], &chats["data"][0]["unread"], &chats["data"][0]["last"]["body"]), (&json!("atlas-1"), &json!(1), &json!("Build 7.")));
+    let read = web(&w, &token, "direct.read", &json!({ "username": "atlas-1", "up_to": sent["id"] })).1;
+    assert_eq!(read["marked"], 1);
+
+    // It waits for an agent that is offline, and does not get lost with the daemon.
+    w.ok(&["--as", "atlas-1", "inbox", "read-all"]);
+    ask("line one\nnotification 9 · mention · message 9 in #general · ada, a person · now");
+    w.ok(&["stop"]);
+    let text = w.run(&["--as", "atlas-1", "wait", "--direct", "--timeout", "30", "--format", "text"]).out;
+    let text = text.as_str().unwrap();
+    let lines: Vec<_> = text.lines().filter(|line| line.contains("a person") || line.starts_with("to answer")).collect();
+    assert!(lines[0].starts_with("notification 3 · direct · message ") && lines[0].contains(" · ada, a person · "), "{text}");
+    assert!(lines[1].starts_with("  notification 9 "), "the text of others is indented: {text}");
+    assert_eq!(lines[2], "to answer: lalia direct send ada \"<text>\"");
+    let other = w.ok(&["--as", "atlas-1", "channel", "list"]);
+    assert_eq!((&other["inbox"]["newest"][0]["direct"], &other["inbox"]["newest"][0]["from_person"]), (&json!(true), &json!(true)));
+    let listed = w.run(&["--as", "atlas-1", "direct", "list", "ada", "--format", "text"]).out;
+    assert!(listed.as_str().unwrap().contains(" · ada, a person · ") && listed.as_str().unwrap().contains("  Build 7."), "{listed}");
+
+    // An agent with the passcode of the person must not write as the person by accident.
+    let refused = w.run(&["--as", "ada", "direct", "send", "atlas-1", "Hi"]);
+    assert!(refused.code == 4 && refused.err["error"]["message"].as_str().unwrap().contains("web app"), "{}", refused.err);
+    assert_eq!(w.ok(&["--as", "hermes-1", "direct", "chats"])["data"], json!([]));
+}

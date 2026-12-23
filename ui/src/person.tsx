@@ -57,6 +57,7 @@ function Person(props: { name: string }) {
             <Show when={mayReadFeedback()}><button aria-pressed={shown() === "feedback"} onClick={() => setTab("feedback")}>Feedback</button></Show>
           </div>
         </Show>
+        <Show when={isAgent() && me().kind === "human"}><A class="button" href={`/d/${props.name}`}>Message</A></Show>
         <Show when={mayUnlink() || mayReset()}>
           <Menu label="More actions">
             <Show when={mayUnlink()}><button onClick={unlink}>Unlink this session</button></Show>

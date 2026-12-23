@@ -43,8 +43,9 @@ pub(super) fn render(kind: &str, answer: &Value) -> String {
         let _ = writeln!(out, "inbox of {}: {} unread{}", word(&inbox["user"]), inbox["unread"],
             if inbox["listening"] == true { "" } else { ", and you are not listening" });
         for newest in list(&inbox["newest"]) {
-            let place = if newest["channel"].is_string() { format!("#{}", word(&newest["channel"])) } else { format!("ticket {}", newest["ticket_id"]) };
-            let _ = writeln!(out, "unread {} · {} · {place}: {}", newest["id"], word(&newest["from"]), quoted(newest["text"].as_str().unwrap_or_default()));
+            let place = if newest["channel"].is_string() { format!("#{}", word(&newest["channel"])) }
+                else if newest["direct"] == true { "direct message".into() } else { format!("ticket {}", newest["ticket_id"]) };
+            let _ = writeln!(out, "unread {} · {} · {place}: {}", newest["id"], sender(newest, "from"), quoted(newest["text"].as_str().unwrap_or_default()));
         }
     }
     out.truncate(out.trim_end().len());
@@ -87,14 +88,26 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
             head(out, &[format!("comment {} on ticket {}", item["id"], item["ticket_id"]), word(&item["author"]), time(&item["created_at"])]);
             foreign(out, &item["body"]);
         }
+        "direct_message" => {
+            head(out, &[format!("direct message {}", item["id"]), sender(item, "author"), time(&item["created_at"])]);
+            foreign(out, &item["body"]);
+        }
+        "direct_chat" => {
+            head(out, &[format!("conversation with {}", word(&item["with"])), format!("{} unread", item["unread"]), "last message:".into()]);
+            self::item(out, "direct_message", &item["last"], alone);
+            if item["last"]["truncated"] == true {
+                let _ = writeln!(out, "cut, read all: lalia direct list {}", word(&item["with"]));
+            }
+        }
         "notification" => {
             let source = &item["source"];
             let place = match source["kind"].as_str() {
                 Some("comment") => format!("comment {} on ticket {}", source["id"], source["ticket_id"]),
                 Some("ticket") => format!("ticket {}", source["id"]),
+                Some("direct") => format!("message {}", source["id"]),
                 _ => format!("message {} in #{}", source["id"], word(&source["channel"])),
             };
-            let mut parts = vec![format!("notification {}", item["id"]), words(&item["reasons"]), place, word(&item["from"]), time(&item["created_at"])];
+            let mut parts = vec![format!("notification {}", item["id"]), words(&item["reasons"]), place, sender(item, "from"), time(&item["created_at"])];
             if item["source_state"] != "available" {
                 parts.push(word(&item["source_state"]));
             }
@@ -123,6 +136,9 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
         about(out, item);
         if let Some(command) = item["command"].as_str() {
             let _ = writeln!(out, "{}: {}", if item["truncated"] == true { "cut, read all" } else { "read all" }, clean(command));
+        }
+        if let Some(command) = item["answer"].as_str() {
+            let _ = writeln!(out, "to answer: {}", clean(command));
         }
     }
 }
@@ -202,6 +218,12 @@ fn word(value: &Value) -> String {
     let text = value.as_str().unwrap_or_default();
     let plain = |c: char| c.is_alphanumeric() || " -_./:?=&%#+~@".contains(c);
     if text.chars().all(plain) { text.into() } else { quoted(text) }
+}
+
+/// Who wrote it. Only a line of Lalia says that it is a person, and no username has a space.
+fn sender(item: &Value, field: &str) -> String {
+    let name = word(&item[field]);
+    if item["from_person"] == true { format!("{name}, a person") } else { name }
 }
 
 fn quoted(text: &str) -> String {

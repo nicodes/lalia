@@ -15,7 +15,7 @@ export function inside(href: string, origin: string): { path: string; label?: st
   }
   const same = url.hostname === here.hostname || (LOOPBACK.has(url.hostname) && LOOPBACK.has(here.hostname));
   if (!same || url.port !== here.port || url.protocol !== here.protocol || url.username || url.password) return;
-  if (!/^\/(?:$|[ctba]\/|tickets$|search$)/.test(url.pathname)) return;
+  if (!/^\/(?:$|[ctbad]\/|tickets$|search$)/.test(url.pathname)) return;
 
   const [, kind, place, id = url.searchParams.get("m") ?? undefined, more] = url.pathname.split("/");
   const path = url.pathname + url.search;

@@ -73,6 +73,7 @@ pub(super) fn add_url(result: &mut Value, kind: &str, origin: &str) {
     let path = match kind {
         "message" => format!("/c/{}/{id}", result["channel"].as_str().unwrap_or_default()),
         "comment" => format!("/t/{}/{id}", result["ticket_id"]),
+        "direct_message" => format!("/d/{}", result["agent"].as_str().unwrap_or_default()),
         "ticket" => {
             if let Some(comment) = result["comment_id"].as_i64() {
                 result["comment_url"] = format!("{origin}/t/{id}/{comment}").into();

@@ -721,7 +721,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
         ] {
             let denied = person.err(op, args);
             assert_eq!(denied.code, "FORBIDDEN", "{op}");
-            assert!(denied.message.contains("Human accounts have no inbox"));
+            assert!(denied.message.contains("This command is for agents"));
         }
         assert!(person.ok("board.list", json!({})).get("inbox").is_none());
     }
@@ -730,7 +730,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     assert_eq!(sent["notified"], json!(["hermes"]));
     assert_eq!(sent["unresolved_mentions"], json!(["missing"]));
     assert_eq!(sent["undeliverable_mentions"], json!(["owner", "reader"]));
-    assert_eq!(sent["delivery_hint"], "People have no inbox.");
+    assert_eq!(sent["delivery_hint"], "Nobody can mention a person.");
     assert_eq!(w.count("notifications"), 1);
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
     assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 1);
@@ -1368,7 +1368,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 27);
+    assert_eq!(version, 28);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2459,4 +2459,189 @@ fn a_wait_gets_an_item_again_only_after_a_while() {
     assert_eq!(ids(&next(json!({ "direct": true }))), [0; 0]);
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "@here stop" }));
     assert_eq!(ids(&next(json!({ "direct": true }))).len(), 2);
+}
+
+/// What a third party can read, with nothing in it that grows with its own reading.
+fn seen_by_others(who: &User) -> Value {
+    let person = who.ok("auth.whoami", json!({}))["user"]["kind"] == "human";
+    let mut seen = Vec::new();
+    for (op, args) in [
+        ("search", json!({ "query": "zeppelin" })), ("message.search", json!({ "query": "zeppelin" })), ("ticket.search", json!({ "query": "zeppelin" })),
+        ("user.activity", json!({})), ("user.activity", json!({ "username": "ada" })), ("user.activity", json!({ "username": "atlas" })),
+        ("channel.list", json!({})), ("channel.view", json!({ "channel": "general" })), ("message.list", json!({ "channel": "general" })), ("ticket.list", json!({})),
+        ("direct.chats", json!({})), ("direct.list", json!({ "username": if person { "atlas" } else { "ada" } })),
+        ("inbox.list", json!({})), ("inbox.count", json!({})), ("inbox.search", json!({ "query": "zeppelin" })), ("inbox.next", json!({ "unread": true })),
+    ] {
+        if !(person && op.starts_with("inbox.")) {
+            let mut answer = who.ok(op, args);
+            answer.as_object_mut().unwrap().remove("now");
+            seen.push(answer);
+        }
+    }
+    for name in ["ada", "atlas"] {
+        let mut user = who.ok("user.view", json!({ "username": name }));
+        for field in ["last_seen_at", "state", "state_since", "online"] {
+            user.as_object_mut().unwrap().remove(field);
+        }
+        seen.push(user);
+    }
+    json!(seen)
+}
+
+#[test]
+fn only_the_two_who_take_part_learn_about_a_direct_message() {
+    let w = World::new("direct").limits(no_limits());
+    let (ada, bob, atlas, iris) = (w.admin("ada"), w.human("bob"), w.agent("atlas"), w.agent("iris"));
+    w.sql("UPDATE users SET is_admin = 1 WHERE name IN ('bob', 'iris')");
+    // The time of the last command decides who is online, and that may send an event of its own.
+    let id = |who: &User| who.ok("auth.whoami", json!({}))["user"]["id"].as_i64();
+    let two = [id(&ada), id(&atlas)];
+    let before = [&bob, &iris].map(seen_by_others);
+    let mut events = w.store.events.subscribe();
+
+    let text = "The zeppelin leaves at noon. @iris @bob @here #1";
+    let first = ada.ok("direct.send", json!({ "username": "@Atlas", "body": text }));
+    assert_eq!((&first["person"], &first["agent"], &first["author"], &first["from_person"], &first["body"]),
+        (&json!("ada"), &json!("atlas"), &json!("ada"), &json!(true), &json!(text)));
+    let second = atlas.ok("direct.send", json!({ "username": "ada", "body": "The zeppelin is ready." }));
+    assert_eq!((&second["author"], &second["from_person"]), (&json!("atlas"), &json!(false)));
+    let ids = |value: &Value| value["data"].as_array().unwrap().iter().map(|item| item["id"].clone()).collect::<Vec<_>>();
+    for (who, other, unread) in [(&ada, "atlas", 1), (&atlas, "ada", 1)] {
+        let page = who.ok("direct.list", json!({ "username": other, "limit": 1 }));
+        let older = who.ok("direct.list", json!({ "username": other, "limit": 1, "cursor": page["next_cursor"] }));
+        assert_eq!((ids(&page), ids(&older), &older["next_cursor"]), (vec![second["id"].clone()], vec![first["id"].clone()], &Value::Null));
+        let chats = who.ok("direct.chats", json!({}));
+        let chat = &chats["data"][0];
+        assert_eq!((chats["data"].as_array().unwrap().len(), &chat["with"], &chat["unread"], &chat["last"]["id"]), (1, &json!(other), &json!(unread), &second["id"]));
+    }
+    assert_eq!(ada.ok("direct.read", json!({ "username": "atlas", "up_to": first["id"] }))["marked"], 0, "the newer one stays unread");
+    assert_eq!(ada.ok("direct.read", json!({ "username": "atlas", "up_to": second["id"] }))["marked"], 1);
+    assert_eq!(ada.ok("direct.chats", json!({}))["data"][0]["unread"], 0);
+    let item = atlas.inbox().remove(0);
+    assert_eq!((&item["reasons"], &item["from"], &item["from_person"], &item["content"]), (&json!(["direct"]), &json!("ada"), &json!(true), &json!(text)));
+    atlas.ok("inbox.read", json!({ "ids": [item["id"]] }));
+    assert_eq!(atlas.ok("direct.chats", json!({}))["data"][0]["unread"], 0, "the inbox and the conversation agree");
+    atlas.ok("inbox.unread", json!({ "id": item["id"] }));
+    atlas.ok("inbox.read-all", json!({}));
+    atlas.ok("inbox.unread", json!({ "id": item["id"] }));
+
+    assert_eq!([&bob, &iris].map(seen_by_others), before);
+    let mut told = vec![];
+    while let Ok(event) = events.try_recv() {
+        if event.body["type"] == "direct" {
+            told.push((event.to, event.body["with"].as_str().unwrap().to_owned()));
+        }
+        assert!(two.contains(&event.to), "{:?} {}", event.to, event.body);
+    }
+    let (person, agent) = ((two[0], "atlas".to_owned()), (two[1], "ada".to_owned()));
+    assert_eq!(told, [person.clone(), agent.clone(), agent, person.clone(), person]);
+
+    // An ID from the conversation of others looks like one that does not exist.
+    for (who, other) in [(&bob, "atlas"), (&iris, "ada")] {
+        for (op, args) in [("admin.redact", json!({ "kind": "direct", "id": 0 })), ("direct.read", json!({ "username": other, "up_to": 0 })), ("direct.list", json!({ "username": other, "before": 0 }))] {
+            let answer = |id: &Value| {
+                let mut args = args.clone();
+                *args.as_object_mut().unwrap().values_mut().find(|value| **value == 0).unwrap() = id.clone();
+                who.call(op, args).map_or_else(|error| error.to_json(), |answer| answer).to_string().replace(&id.to_string(), "ID")
+            };
+            assert_eq!(answer(&first["id"]), answer(&json!(7)), "{op}");
+        }
+    }
+    assert_eq!(bob.err("admin.redact", json!({ "kind": "direct", "id": first["id"] })).code, "NOT_FOUND", "an administrator who does not take part");
+    assert_eq!(iris.err("inbox.view", json!({ "id": item["id"] })).code, "NOT_FOUND");
+    // An ID of their own does not tell how many messages others wrote: it is a time.
+    let own = bob.ok("direct.send", json!({ "username": "iris", "body": "Hi" }));
+    let at = chrono::DateTime::parse_from_rfc3339(own["created_at"].as_str().unwrap()).unwrap().timestamp_millis();
+    assert!((0..10).contains(&(own["id"].as_i64().unwrap() - at)), "{own}");
+}
+
+#[test]
+fn direct_messages_say_why_they_cannot_be_sent() {
+    let w = World::new("direct-refused");
+    let (ada, bob, atlas, _iris) = (w.admin("ada"), w.human("bob"), w.agent("atlas"), w.agent("iris"));
+    for (who, to, code, part) in [
+        (&atlas, "nobody", "NOT_FOUND", "user search"), (&atlas, "iris", "INVALID_INPUT", "message send"), (&ada, "bob", "INVALID_INPUT", "username of an agent"),
+        (&atlas, "atlas", "INVALID_INPUT", "yourself"), (&bob, "bob", "INVALID_INPUT", "yourself"),
+    ] {
+        for (op, args) in [("direct.send", json!({ "username": to, "body": "Hi" })), ("direct.list", json!({ "username": to })), ("direct.read", json!({ "username": to, "up_to": 1 }))] {
+            let error = who.err(op, args);
+            assert!(error.code == code && error.message.contains(part), "{op} {to}: {error:?}");
+        }
+    }
+    for text in [" ", &format!("login: iris:lp_{}", "0123456789abcdefghjk")] {
+        assert_eq!(ada.err("direct.send", json!({ "username": "atlas", "body": text })).code, "INVALID_INPUT");
+    }
+    atlas.ok("direct.send", json!({ "username": "bob", "body": "Before" }));
+    ada.ok("admin.user.suspend", json!({ "username": "bob" }));
+    let error = atlas.err("direct.send", json!({ "username": "bob", "body": "After" }));
+    assert!(error.code == "CONFLICT" && error.message.contains("suspended"), "{error:?}");
+    assert_eq!(atlas.ok("direct.list", json!({ "username": "bob" }))["data"][0]["body"], "Before", "the old text stays readable");
+    assert_eq!(w.count("direct_messages"), 1);
+}
+
+#[test]
+fn an_agent_cannot_flood_a_person_who_can_chat_quickly() {
+    let w = World::new("direct-limits");
+    let (ada, atlas) = (w.admin("ada"), w.agent("atlas"));
+    // More than a message every two seconds, each with an answer.
+    for turn in 0..30 {
+        ada.ok("direct.send", json!({ "username": "atlas", "body": format!("Question {turn}") }));
+        atlas.ok("direct.send", json!({ "username": "ada", "body": format!("Answer {turn}") }));
+    }
+    let more = |count| (0..count).find_map(|_| atlas.call("direct.send", json!({ "username": "ada", "body": "More" })).err());
+    assert!(more(19).is_none());
+    let stopped = more(1).unwrap();
+    assert!(stopped.code == "RATE_LIMITED" && stopped.message.contains("without an answer"), "{stopped:?}");
+    assert!(stopped.extra["retry_after_seconds"].as_i64().unwrap() > 0);
+    ada.ok("direct.send", json!({ "username": "atlas", "body": "Go on" }));
+    assert!(more(1).is_none());
+}
+
+#[test]
+fn a_direct_message_is_permanent_and_redaction_reaches_every_copy() {
+    let w = World::new("direct-redact");
+    let (ada, atlas) = (w.admin("ada"), w.agent("atlas"));
+    let asked = ada.ok("direct.send", json!({ "username": "atlas", "body": "The zeppelin code", "idempotency_key": "one" }));
+    let told = json!({ "username": "ada", "body": "The zeppelin answer", "idempotency_key": "two" });
+    let answered = atlas.ok("direct.send", told.clone());
+    assert_eq!(atlas.ok("direct.send", told.clone())["id"], answered["id"], "a repeated key sends it once");
+    for change in ["UPDATE direct_messages SET body = 'x'", "DELETE FROM direct_messages", "UPDATE direct_messages SET author_id = person_id, redacted_at = 'now', body = '[redacted by an administrator]' WHERE author_id = agent_id",
+        "INSERT OR REPLACE INTO direct_messages SELECT id, person_id, agent_id, author_id, 'x', created_at, NULL FROM direct_messages"] {
+        assert!(w.store.db().execute(change, []).is_err(), "{change}");
+    }
+    assert_eq!(atlas.err("admin.redact", json!({ "kind": "direct", "id": answered["id"] })).code, "FORBIDDEN");
+    for id in [&asked["id"], &answered["id"], &answered["id"]] {
+        let done = ada.ok("admin.redact", json!({ "kind": "direct", "id": id }));
+        assert_eq!((&done["notifications_redacted"], &done["erased_from_disk"]), (&json!(1), &json!(true)));
+    }
+    let erased = "[redacted by an administrator]";
+    for item in atlas.ok("direct.list", json!({ "username": "ada" }))["data"].as_array().unwrap() {
+        assert!(item["body"] == erased && item["redacted_at"].is_string(), "{item}");
+    }
+    assert_eq!((&atlas.inbox()[0]["content"], &atlas.inbox()[0]["source_state"]), (&json!(erased), &json!("redacted")));
+    assert_eq!(atlas.ok("inbox.search", json!({ "query": "zeppelin" }))["data"], json!([]));
+    assert_eq!(atlas.ok("direct.send", told)["body"], erased);
+    assert!(!on_disk(&w.dir, "The zeppelin code") && !on_disk(&w.dir, "The zeppelin answer"));
+}
+
+#[test]
+fn upgrading_from_format_27_adds_direct_messages() {
+    let w = World::new("direct-upgrade");
+    let (ada, atlas, hermes) = (w.admin("ada").1, w.agent("atlas").1, w.agent("hermes").1);
+    User(&w, atlas.clone()).ok("message.send", json!({ "channel": "general", "body": "@hermes keep this" }));
+    w.sql("DROP TABLE direct_messages; PRAGMA user_version = 27;");
+    let w = w.reopen();
+    let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 28);
+    let (ada, hermes) = (User(&w, ada), User(&w, hermes));
+    ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
+    let items = hermes.inbox();
+    assert_eq!((&items[0]["content"], items[0].get("from_person"), &items[1]["content"]), (&json!("@hermes keep this"), None, &json!("Hi")));
+    // `wait --direct` gets it like a mention: again only after a while.
+    let next = || hermes.ok("inbox.next", json!({ "unread": true, "fresh": true, "direct": true, "type": "direct" }));
+    assert_eq!((next()["data"].as_array().unwrap().len(), &next()["wakes"]), (1, &json!(1)));
+    hermes.ok("inbox.delivered", json!({ "ids": [2] }));
+    assert_eq!((&next()["data"], &next()["unhandled"]), (&json!([]), &json!([2])));
+    w.sql("UPDATE deliveries SET delivered_at = '2020-01-01T00:00:00.000Z'");
+    assert_eq!(next()["data"][0]["content"], "Hi");
 }

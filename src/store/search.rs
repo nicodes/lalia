@@ -108,6 +108,9 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if kind == "feedback" {
         return feedback::redact(ctx, id);
     }
+    if kind == "direct" {
+        return direct::redact(ctx, id);
+    }
     let sql = match kind {
         "message" => "UPDATE messages SET body = CASE WHEN deleted_at IS NULL THEN ?1 ELSE '' END, redacted_at = coalesce(redacted_at, ?2) WHERE id = ?3",
         "ticket" => "UPDATE tickets SET title = ?1, description = '', redacted_at = coalesce(redacted_at, ?2), updated_at = ?2 WHERE id = ?3",
@@ -125,17 +128,7 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     }
     ctx.index(kind, id, ctx.me.id, &ctx.now, "")?;
 
-    // A subscription catch-up notice contains a list command and no copied text.
-    let copies: Vec<i64> = ctx
-        .tx
-        .prepare("UPDATE notifications SET content = ?1 WHERE source_kind = ?2 AND source_id = ?3
-                  AND json_extract(source, '$.subscription_overflow') IS NULL RETURNING id")?
-        .query_map(params![ERASED, kind, id], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for copy in &copies {
-        ctx.tx.execute("DELETE FROM notifications_fts WHERE rowid = ?1", [copy])?;
-    }
-
+    let copies = erase_notifications(ctx, kind, id)?;
     erase_copies(ctx.tx, kind, id, &ctx.now)?;
 
     match kind {
@@ -149,7 +142,22 @@ pub fn redact(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     ctx.emit(json!({ "type": "redacted" }));
     ctx.scrub = true;
     // The caller fills in `erased_from_disk` once this is committed.
-    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies.len(), "files_redacted": files_redacted, "erased_from_disk": false }))
+    Ok(json!({ "kind": kind, "id": id, "notifications_redacted": copies, "files_redacted": files_redacted, "erased_from_disk": false }))
+}
+
+/// Erase an item's text in every inbox. Returns how many copies there were.
+pub(super) fn erase_notifications(ctx: &Ctx, kind: &str, id: i64) -> Res<usize> {
+    // A subscription catch-up notice contains a list command and no copied text.
+    let copies: Vec<i64> = ctx
+        .tx
+        .prepare("UPDATE notifications SET content = ?1 WHERE source_kind = ?2 AND source_id = ?3
+                  AND json_extract(source, '$.subscription_overflow') IS NULL RETURNING id")?
+        .query_map(params![ERASED, kind, id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for copy in &copies {
+        ctx.tx.execute("DELETE FROM notifications_fts WHERE rowid = ?1", [copy])?;
+    }
+    Ok(copies.len())
 }
 
 /// Erase an item's text from the results kept for retries and from ticket history, as far

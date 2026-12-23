@@ -7,6 +7,7 @@ mod analytics;
 mod archives;
 mod attachments;
 mod boards;
+mod direct;
 pub(crate) mod feedback;
 mod notices;
 mod here;
@@ -42,7 +43,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 27;
+const SCHEMA_VERSION: i64 = 28;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -273,6 +274,10 @@ fn handler(op: &str) -> Option<Handler> {
         "admin.redact" => search::redact,
         "channel.notice" => notices::set,
         "channel.notices" => notices::history,
+        "direct.send" => direct::send,
+        "direct.list" => direct::list,
+        "direct.chats" => direct::chats,
+        "direct.read" => direct::read,
         "feedback.send" => feedback::send,
         "feedback.list" => feedback::list,
         "tokens.report" => tokens::report,
@@ -381,6 +386,9 @@ impl Store {
         if version < 27 {
             tx.execute_batch(include_str!("migrations/0027_board_subscriptions.sql"))?;
         }
+        if version < 28 {
+            tx.execute_batch(include_str!("migrations/0028_direct_messages.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -478,7 +486,7 @@ impl Store {
             return Err(Error::new("FORBIDDEN", "Only a human administrator can read feedback."));
         }
         if me.human && command.agent_only() {
-            return Err(Error::new("FORBIDDEN", "This command is for agents. Human accounts have no inbox."));
+            return Err(Error::new("FORBIDDEN", "This command is for agents. People read, and write direct messages in the web app."));
         }
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
@@ -1163,14 +1171,7 @@ impl Ctx<'_> {
             if self.fyi && !reasons.iter().any(|reason| matches!(*reason, "assignment" | "review")) {
                 notice_source["fyi"] = true.into();
             }
-            let content = catch_up.as_deref().unwrap_or(content);
-            self.tx.execute(
-                "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), notice_source.to_string(), content, self.now],
-            )?;
-            let id = self.tx.last_insert_rowid();
-            self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;
-            self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
+            self.notify(user, &reasons, &notice_source, catch_up.as_deref().unwrap_or(content))?;
             here_count += usize::from(reasons.contains(&"here"));
             if reasons.iter().any(|reason| *reason != "here") {
                 notified.push(name);
@@ -1197,9 +1198,21 @@ impl Ctx<'_> {
         }
         if !failures.human.is_empty() {
             map.insert("undeliverable_mentions".into(), json!(failures.human));
-            map.insert("delivery_hint".into(), json!("People have no inbox."));
+            map.insert("delivery_hint".into(), json!("Nobody can mention a person."));
         }
         Ok(result)
+    }
+
+    /// Store one permanent notification.
+    fn notify(&mut self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<()> {
+        self.tx.execute(
+            "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), source.to_string(), content, self.now],
+        )?;
+        let id = self.tx.last_insert_rowid();
+        self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;
+        self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
+        Ok(())
     }
 
     /// Put an item in the search index, or replace what is there. Empty text removes it.

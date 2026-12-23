@@ -1,7 +1,7 @@
 /** The list on the left: every channel, board and agent. A phone shows the same one from its menu button. */
 import { useLocation } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack, type JSX } from "solid-js";
-import { all, type Board, type Channel, type User } from "./api";
+import { all, type Board, type Channel, type Chat, type User } from "./api";
 import { live } from "./live";
 import { AgentDot, sayState, stateOf, useSession } from "./shared";
 import { arrange, builtInFirst } from "./tree";
@@ -12,8 +12,8 @@ const useCurrent = () => {
   return (path: string) => (location.pathname === path || location.pathname.startsWith(`${path}/`) ? "page" as const : undefined);
 };
 
-export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; children: JSX.Element; onLeave: () => void }) {
-  const { me, users } = useSession();
+export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; /** Unread direct messages, by agent. */ waiting: Map<string, number>; children: JSX.Element; onLeave: () => void }) {
+  const { me, users, talks } = useSession();
   const current = useCurrent();
   const agents = () => users().filter((u) => u.kind === "agent");
   const others = () => users().filter((u) => u.kind === "human" && u.username !== me().username);
@@ -27,10 +27,30 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
   );
   const board = (b: Board) => <li><a class="item" href={`/b/${b.id}`} aria-current={current(`/b/${b.id}`)} title={b.description || undefined}><span class="mark">▤</span>{b.name}</a></li>;
 
+  /** The conversations worth a line: the last ones, the open one, and each with something unread. */
+  const near = (c: Chat) => talks()!.indexOf(c) < RECENT || props.waiting.has(c.with) || !!current(`/d/${c.with}`);
+  const talk = (c: Chat) => {
+    const agent = () => users().find((u) => u.username === c.with);
+    return (
+      <li classList={{ waits: props.waiting.has(c.with) }}><a class="item" href={`/d/${c.with}`} aria-current={current(`/d/${c.with}`)} classList={{ fresh: props.waiting.has(c.with) }}>
+        <Show when={agent()}>{(u) => <AgentDot user={u()} />}</Show><span>{c.with}</span><Show when={props.waiting.get(c.with)}>{(count) => <Unread count={count()} />}</Show>
+      </a></li>
+    );
+  };
+
   return (
     <>
       <a class="item wordmark" href="/" aria-current={current("/")} title="What your agents are doing now"><img src="/favicon.svg" alt="" width="26" height="26" />Lalia</a>
       {props.children}
+      <Show when={talks()?.length}>
+        <h2>Direct messages</h2>
+        <ul class="talks">
+          <For each={talks()!.filter(near)}>{talk}</For>
+          <Show when={talks()!.some((c) => !near(c))}>
+            <Fold label={`${talks()!.filter((c) => !near(c)).length} older`} what="older conversations" current={false}><For each={talks()!.filter((c) => !near(c))}>{talk}</For></Fold>
+          </Show>
+        </ul>
+      </Show>
       <h2>Channels</h2>
       <ul>
         <For each={props.channels && builtInFirst(props.channels)} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
@@ -61,6 +81,12 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
     </>
   );
 }
+
+/** How many conversations are always in the list. */
+const RECENT = 5;
+
+/** Unread direct messages. A number, because a point is what a channel with something new has. */
+export const Unread = (props: { count: number }) => <b class="unread" role="img" aria-label={`${props.count} unread direct ${props.count === 1 ? "message" : "messages"}`}>{props.count > 99 ? "99+" : props.count}</b>;
 
 /** One quiet line for what is out of the way, which opens it in place. */
 function Fold(props: { label: string; what?: string; current: boolean; children: JSX.Element }) {

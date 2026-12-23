@@ -5,7 +5,7 @@ import { toMessage } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
-import { Actions, ArchivedNote, Avatar, Dot, Empty, Failure, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
 import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
@@ -185,14 +185,12 @@ const plain = (text: string) => text.replace(/[*_`#>\n]+/g, " ").replace(/ {2,}/
 function Row(props: { message: Message; previous?: Message; onJump: (id: number) => void }) {
   const { me } = useSession();
   const m = () => props.message;
-  const day = (message: Message) => new Date(message.created_at).toDateString();
-  const newDay = () => !props.previous || day(props.previous) !== day(m());
   /** Follows on from the same author, so it needs no name of its own. */
-  const joined = () => !newDay() && !m().reply_to && props.previous!.author === m().author && Date.parse(m().created_at) - Date.parse(props.previous!.created_at) < 5 * 60_000;
+  const joined = () => !m().reply_to && props.previous?.author === m().author && follows(m().created_at, props.previous!.created_at);
 
   return (
     <>
-      <Show when={newDay()}><li class="day"><span>{new Date(m().created_at).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })}</span></li></Show>
+      <Day at={m().created_at} previous={props.previous?.created_at} />
       <li class="message" classList={{ joined: joined() }} id={`message-${m().id}`}>
         <Show when={!joined()}><Avatar name={m().author} /></Show>
         <div class="message-body">
