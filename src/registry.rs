@@ -103,6 +103,16 @@ impl Command {
         !matches!(self.returns, "none" | "markdown" | "schema") && !self.returns.starts_with("stream")
     }
 
+    /// Whether the answer is something to read, so that it has a `text` format.
+    pub fn has_text(&self) -> bool {
+        const READABLE: &[&str] = &["message", "comment", "ticket", "notification", "hit"];
+        let kind = self.returns.strip_prefix("page<").and_then(|kind| kind.strip_suffix('>')).unwrap_or(self.returns);
+        self.effect != Effect::Write && (READABLE.contains(&kind) || matches!(kind, "wait_batch" | "linked_item"))
+    }
+    pub fn formats(&self) -> &'static [&'static str] {
+        if self.has_text() { &["json", "pretty", "text"] } else { &["json", "pretty"] }
+    }
+
     pub fn shared_options(&self) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         let mut options = Vec::new();
         if self.effect != Effect::Local {
@@ -121,7 +131,7 @@ impl Command {
         }
         if self.has_projection() {
             options.push(("fields", "Select comma-separated result fields", Some("csv")));
-            options.push(("format", "Output format: json (default) or pretty", Some("format")));
+            options.push(("format", if self.has_text() { "Output format: json (default), pretty, or text for reading" } else { "Output format: json (default) or pretty" }, Some("format")));
         }
         options
     }
@@ -412,7 +422,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("pr", Url, "Only tickets with this pull request address"),
             opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
-        cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters)"),
+        cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters). --full gives whole texts: the description and the newest comments, together about 24 KiB"),
         cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket. Quick changes arrive together in one notification"),
         cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications"),
         cmd("ticket pr", User, Write, vec![id("Ticket ID"),
@@ -596,7 +606,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
-        ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
+        ("comment_count", "integer"), ("comments", "[comment]~"), ("older_comments", "string~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~"), ("tokens", "ticket_tokens?~")]),
     ("token_count", &[("total", "integer"), ("input", "integer"), ("output", "integer"), ("cached", "integer")]),
     ("token_sum", &[("total", "integer"), ("input", "integer"), ("output", "integer"), ("cached", "integer"), ("self_reported", "integer"), ("divided", "integer")]),

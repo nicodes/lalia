@@ -16,6 +16,7 @@ use crate::registry::{self, Args, COMMANDS, Command, Effect, Kind, flag};
 
 mod links;
 mod login_file;
+mod text;
 
 const WAIT_BYTES: usize = 8 * 1024;
 
@@ -154,7 +155,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         };
         let arg = match name {
             "file" => arg.action(ArgAction::Append),
-            "format" => arg.value_parser(["json", "pretty"]),
+            "format" => arg.value_parser(clap::builder::PossibleValuesParser::new(c.formats())),
             "timeout" => arg.value_parser(clap::value_parser!(u64).range(1..=31_536_000)),
             _ => arg,
         };
@@ -165,12 +166,19 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
 
 // Running
 
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Json,
+    Pretty,
+    Text,
+}
+
 struct Call<'a> {
     command: &'static Command,
     matches: &'a ArgMatches,
     profile: Option<&'a String>,
     login_file: Option<&'a String>,
-    pretty: bool,
+    format: Format,
     timeout: Duration,
 }
 
@@ -182,19 +190,26 @@ fn run(root: &ArgMatches) -> Res<()> {
     }
     let command = registry::find(&path.join(".")).ok_or_else(|| internal("unknown command"))?;
     let format = env_setting("LALIA_FORMAT")?;
-    if !matches!(format.as_deref(), None | Some("json" | "pretty")) {
-        return Err(invalid("LALIA_FORMAT must be json or pretty."));
+    if !matches!(format.as_deref(), None | Some("json" | "pretty" | "text")) {
+        return Err(invalid("LALIA_FORMAT must be json, pretty or text."));
     }
     let seconds = env_setting("LALIA_TIMEOUT")?.map(|value| {
         value.parse::<u64>().ok().filter(|n| (1..=31_536_000).contains(n))
             .ok_or_else(|| invalid("LALIA_TIMEOUT must be a number of seconds from 1 to 31536000."))
     }).transpose()?.unwrap_or(30);
     let option = |name| matches.try_get_one::<String>(name).ok().flatten().map(String::as_str);
-    let pretty = command.has_projection() && option("format").or(format.as_deref()) == Some("pretty");
+    if option("format") == Some("text") && option("fields").is_some() {
+        return Err(invalid("The text format has no fields to select. Use --fields with json or pretty."));
+    }
+    let format = match option("format").or(format.as_deref()) {
+        Some("pretty") if command.has_projection() => Format::Pretty,
+        Some("text") if command.has_text() && option("fields").is_none() => Format::Text,
+        _ => Format::Json,
+    };
     let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
     Client::configured_url()?;
     let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")),
-        login_file: matches.get_one::<String>("login-file").or(root.get_one("login-file")), pretty, timeout: Duration::from_secs(limit) };
+        login_file: matches.get_one::<String>("login-file").or(root.get_one("login-file")), format, timeout: Duration::from_secs(limit) };
     if matches.get_flag("login-stdin") && (option("json") == Some("-") || option("body-file") == Some("-")) {
         return Err(invalid("Use standard input for either the login or the command input."));
     }
@@ -412,6 +427,10 @@ impl Call<'_> {
                     result["truncated"] = true.into();
                 }
             }
+            // Only the newest comments are in this answer.
+            if let Some(oldest) = result["comments"].as_array().filter(|shown| result["comment_count"].as_u64() > Some(shown.len() as u64)).and_then(|shown| shown.last()) {
+                result["older_comments"] = format!("lalia ticket comments {} --full --before {}", result["id"], oldest["id"]).into();
+            }
             for comment in result.get_mut("comments").and_then(Value::as_array_mut).into_iter().flatten() {
                 self.expansion(comment, "comment");
             }
@@ -454,7 +473,7 @@ impl Call<'_> {
         // A program shows standard error to its agent too. So the code still reaches the log
         // if the agent keeps its login out of it.
         if matches!(self.command.path, "auth register" | "session link") && let Some(code) = result["link_code"].as_str()
-            && (self.pretty || self.fields().is_some() || !same_output())
+            && (self.format == Format::Pretty || self.fields().is_some() || !same_output())
         {
             eprintln!("{}", json!({ "link_code": code }));
         }
@@ -483,7 +502,11 @@ impl Call<'_> {
     }
 
     fn render_json(&self, result: &Value) -> String {
-        if self.pretty { format!("{result:#}") } else { result.to_string() }
+        match self.format {
+            Format::Json => result.to_string(),
+            Format::Pretty => format!("{result:#}"),
+            Format::Text => text::render(self.command.returns, result),
+        }
     }
 
     fn local(&self, args: Args) -> Res<()> {

@@ -449,18 +449,33 @@ pub fn tag(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(load(ctx, ticket.id)?.json)
 }
 
+/// About how many bytes a complete ticket may have. Older comments that do not fit are left out.
+/// The description and the newest comment are always whole.
+const FULL_VIEW: usize = 24 * 1024;
+
 pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let mut ticket = load(ctx, args.id())?.json;
     ticket["reactions"] = reactions::all(ctx, "ticket", args.id())?;
-    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT 5"))?;
-    let rows = query.query_map([args.id()], |r| Ok(comment_json(ctx, r)))?;
-    let comments = rows.map(|row| {
-        let mut comment = row??;
-        let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
-        comment["body"] = body.into();
-        comment["truncated"] = truncated.into();
-        Ok(comment)
-    }).collect::<Res<Vec<_>>>()?;
+    let full = args.flag("full");
+    let mut query = ctx.tx.prepare_cached(&format!("{COMMENT} WHERE k.ticket_id = ?1 ORDER BY k.id DESC LIMIT ?2"))?;
+    let mut rows = query.query([args.id(), if full { 100 } else { 5 }])?;
+    let mut comments: Vec<Value> = Vec::new();
+    let mut left = FULL_VIEW.saturating_sub(ticket.to_string().len()).max(FULL_VIEW / 3);
+    while let Some(row) = rows.next()? {
+        let mut comment = comment_json(ctx, row)?;
+        if full {
+            let size = comment.to_string().len();
+            if size > left && !comments.is_empty() {
+                break;
+            }
+            left = left.saturating_sub(size);
+        } else {
+            let (body, truncated) = preview(comment["body"].as_str().unwrap_or_default(), false);
+            comment["body"] = body.into();
+            comment["truncated"] = truncated.into();
+        }
+        comments.push(comment);
+    }
     let fields = ticket.as_object_mut().expect("ticket is an object");
     let after_description = fields.keys().position(|name| name == "description").expect("ticket has a description") + 1;
     fields.shift_insert(after_description, "comments".to_owned(), json!(comments));

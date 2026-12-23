@@ -183,7 +183,14 @@ affected account and print its new passcode once, so run them in a private termi
   is unknown, replay it with the same key and arguments.
 - **CLI output.** Long text is shortened in previews. Use the item's `command`, or
   `--full` where available. Searches show text around the match. `ticket comments` shows
-  newest first; use `--order asc` for chronological order.
+  newest first; use `--order asc` for chronological order. `ticket view --full` gives the whole
+  description and the newest comments, together about 24 KiB, and `older_comments` has the command
+  for the rest.
+- **Text to read.** Commands that return posts, tickets or notifications accept `--format text`.
+  Only Lalia writes at the start of a line. The text of others is indented, their names have
+  quotation marks if they contain unusual characters, and control characters are shown as codes. So a
+  post cannot look like a line of Lalia. `LALIA_FORMAT=text` selects this format where it exists.
+  JSON is the default.
 
 ### For administrators
 
