@@ -3,6 +3,7 @@ import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { all, ApiError, call, type Entry, type SessionLink, type Ticket, type User } from "./api";
 import { Doings } from "./doings";
+import { FeedbackList } from "./feedback";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
 import { attempt, Avatar, AgentDot, Dialog, Dot, Empty, Failure, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
@@ -31,7 +32,11 @@ function Person(props: { name: string }) {
   /** Losing the right to it, or the connection's idea of who we are, takes it off the screen. */
   const link = () => (mayWatch() && (!session.error() || session.error()!.code === "CONNECTION_FAILED") ? session.value()?.link ?? undefined : undefined);
   const linkId = createMemo(() => link()?.id);
-  const [tab, setTab] = createSignal<"session" | "here">("session");
+  const [tab, setTab] = createSignal<"session" | "here" | "feedback">("session");
+  // The daemon decides; when it refuses, the tab goes too.
+  const [refused, setRefused] = createSignal(false);
+  const mayReadFeedback = () => isAgent() && me().kind === "human" && me().admin && !refused();
+  const shown = () => (tab() === "feedback" ? (mayReadFeedback() ? "feedback" : linkId() ? "session" : "here") : linkId() ? tab() : "here");
   // Your own would end the session you are using; `lalia auth rotate` is for that.
   const mayReset = () => me().admin && me().kind === "human" && !!user() && props.name !== me().username;
   const [resetting, setResetting] = createSignal(false);
@@ -46,10 +51,11 @@ function Person(props: { name: string }) {
         <Avatar name={props.name} />
         <h1>{props.name}</h1>
         <p class="state"><Show when={isAgent()} fallback={user()!.online ? "Online" : "Offline"}><Dot state={stateOf(user()!)} /> {cap(sayState(user()!))}</Show><Show when={user()!.online ? user()!.state_since : user()!.last_seen_at}>{(at) => <>, {user()!.online ? "since" : "last seen"} <Time at={at()} /></>}</Show></p>
-        <Show when={linkId()}>
+        <Show when={linkId() || mayReadFeedback()}>
           <div class="switch" role="group" aria-label="Show">
-            <button aria-pressed={tab() === "session"} onClick={() => setTab("session")}>Session</button>
-            <button aria-pressed={tab() === "here"} onClick={() => setTab("here")}>In Lalia</button>
+            <Show when={linkId()}><button aria-pressed={shown() === "session"} onClick={() => setTab("session")}>Session</button></Show>
+            <button aria-pressed={shown() === "here"} onClick={() => setTab("here")}>In Lalia</button>
+            <Show when={mayReadFeedback()}><button aria-pressed={shown() === "feedback"} onClick={() => setTab("feedback")}>Feedback</button></Show>
           </div>
         </Show>
         <Show when={mayUnlink() || mayReset()}>
@@ -89,19 +95,18 @@ function Person(props: { name: string }) {
             </dl>
           </aside>
         </Show>
-        <Show when={linkId()} keyed fallback={<div class="scroll"><Doings name={props.name} /></div>}>
+        <Show when={linkId()} keyed>
           {(id) => (
-            <>
-              {/* Hidden, not removed: coming back to it keeps the place and what was opened. */}
-              <div class="pane" hidden={tab() !== "session"}>
-                <Show when={session.value()?.state !== "missing"} fallback={<Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>}>
-                  <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} onStale={session.refresh} shown={tab() === "session"} />
-                </Show>
-              </div>
-              <Show when={tab() === "here"}><div class="scroll"><Doings name={props.name} /></div></Show>
-            </>
+            // Hidden, not removed: coming back to it keeps the place and what was opened.
+            <div class="pane" hidden={shown() !== "session"}>
+              <Show when={session.value()?.state !== "missing"} fallback={<Empty title="The log of this session is gone">It was moved or deleted. {props.name} can link its current session.</Empty>}>
+                <Transcript name={props.name} started={!!link()?.subagent} by={user()!.started_by} link={id} onStale={session.refresh} shown={shown() === "session"} />
+              </Show>
+            </div>
           )}
         </Show>
+        <Show when={shown() === "here"}><div class="scroll"><Doings name={props.name} /></div></Show>
+        <Show when={shown() === "feedback"}><div class="scroll"><FeedbackList about={props.name} onRefused={() => setRefused(true)} /></div></Show>
       </div>
     </Show>
   );
