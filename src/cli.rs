@@ -461,6 +461,7 @@ impl Call<'_> {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
                     map.retain(|k, value| fields.contains(&k.as_str()) || k == "inbox"
+                        || (self.command.path == "auth register" && k == "notice")
                         || (matches!(self.command.path, "init" | "auth register" | "auth migrate" | "auth rotate")
                             && matches!(k.as_str(), "login" | "login_file" | "passcode") && value.is_string()));
                 }
@@ -1014,7 +1015,7 @@ fn registration(created: Value) -> Value {
         "passcode": (!is_agent).then_some(passcode),
         "next": is_agent.then(|| next_step("--as '<your-login>'", "")) });
     // The code links the session if it appears in the log of this command.
-    for key in ["linked", "note", "link_code"] {
+    for key in ["notice", "linked", "note", "link_code"] {
         if !created[key].is_null() {
             output[key] = created[key].clone();
         }

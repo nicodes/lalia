@@ -572,7 +572,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
-    store.db().execute_batch("DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
+    store.db().execute_batch("DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; PRAGMA user_version = 17;").unwrap();
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
@@ -1824,6 +1824,24 @@ fn registration_names_agents_by_role_and_shows_the_passcode() {
     assert!(w.ok(&["init", "nico"])["passcode"].is_string());
     assert!(w.ok(&["--as", "nico", "auth", "rotate"])["passcode"].is_string());
     assert!(!w.0.join("profiles").exists());
+}
+
+#[test]
+fn a_new_agent_sees_the_notice_of_general_when_it_registers() {
+    let w = World::new("register-notice");
+    let first = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    assert!(first.get("notice").is_none());
+    w.ok(&["--as", "atlas-1", "channel", "notice", "general", "Use few parallel jobs."]);
+    let second = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    assert_eq!((&second["notice"]["body"], &second["notice"]["author"]), (&json!("Use few parallel jobs."), &json!("atlas-1")));
+    let few = w.ok(&["auth", "register", "atlas", "--model", "unknown", "--fields", "username"]);
+    assert_eq!(few["notice"], second["notice"], "an agent sees it only now, like its login");
+    w.ok(&["--as", "atlas-2", "channel", "notice", "general", "--clear"]);
+    assert!(w.ok(&["auth", "register", "atlas", "--model", "unknown"]).get("notice").is_none());
+    // A notice that cannot be read must not hide the login of the new account.
+    rusqlite::Connection::open(w.0.join("lalia.db")).unwrap().execute_batch("DROP TABLE channel_notices").unwrap();
+    let unread = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
+    assert!(unread["login"].is_string() && unread.get("notice").is_none());
 }
 
 #[test]
