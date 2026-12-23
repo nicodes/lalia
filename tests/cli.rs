@@ -457,7 +457,7 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
 }
 
 #[test]
-fn linked_transcripts_are_private_and_paginate_live() {
+fn linked_transcripts_hide_secrets_and_paginate_live() {
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::symlink;
 
@@ -476,12 +476,9 @@ fn linked_transcripts_are_private_and_paginate_live() {
     };
     let view = || call(&["--as", "owner", "session", "view", "atlas-1"]);
     assert!(view()["link"].is_null());
-    for actor in ["atlas-1", "reader"] {
-        assert_eq!(run(&["--as", actor, "session", "view", "atlas-1"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "read", "atlas-1", "--link-id", "unknown"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "entry", "atlas-1", "--link-id", "unknown", "--id", "0:0"]).code, 4);
-        assert_eq!(run(&["--as", actor, "session", "unlink", "atlas-1", "--link-id", "unknown"]).code, 4);
-    }
+    assert_eq!(run(&["--as", "reader", "session", "view", "atlas-1"]).code, 4);
+    assert_eq!(run(&["--as", "atlas-1", "session", "view", "atlas-1"]).code, 0);
+    assert_eq!(run(&["--as", "atlas-1", "session", "unlink", "atlas-1", "--link-id", "unknown"]).code, 4);
     let code = call(&["--as", "atlas-1", "session", "link"]);
     let line = |role: &str, content: Value| json!({
         "type": role, "timestamp": lalia::store::stamp(chrono::Utc::now()),
@@ -514,6 +511,9 @@ fn linked_transcripts_are_private_and_paginate_live() {
     let read = |args: &[&str]| call(&[&["--as", "owner", "session", "read", "atlas-1", "--link-id", link_id][..], args].concat());
     let tail = read(&["--limit", "1"]);
     assert_eq!(tail["data"][0]["kind"], "result");
+    assert!(!tail.to_string().contains(code["link_code"].as_str().unwrap()));
+    let agent_tail = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--link-id", link_id, "--kind", "result"]);
+    assert!(!agent_tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
     assert_eq!(older["data"].as_array().unwrap().len(), 2);
     assert_eq!(older["data"][0]["text"], "starting");
@@ -531,8 +531,14 @@ fn linked_transcripts_are_private_and_paginate_live() {
     let entry = &fresh["data"][0];
     assert_eq!(entry["size"], 6000);
     assert_eq!(entry["truncated"], true);
-    let full = call(&["--as", "owner", "session", "entry", "atlas-1", "--link-id", link_id, "--id", entry["id"].as_str().unwrap()]);
-    assert_eq!(full["text"], long);
+    let entry_id = entry["id"].as_str().unwrap();
+    let full = call(&["--as", "owner", "session", "entry", "atlas-1", "--link-id", link_id, "--id", entry_id]);
+    assert_eq!(full["text"].as_str().unwrap().len(), 4096);
+    assert_eq!(full["next_offset"], 4096);
+    let continuation = full["command"].as_str().unwrap().split_whitespace().skip(1).collect::<Vec<_>>();
+    let rest = call(&continuation);
+    assert_eq!(rest["next_offset"], Value::Null);
+    assert_eq!(format!("{}{}", full["text"].as_str().unwrap(), rest["text"].as_str().unwrap()), long);
     for file in ["lalia.db", "lalia.db-wal"] {
         assert!(!fs::read(w.0.join(file)).unwrap().windows(100).any(|bytes| bytes == &long.as_bytes()[..100]));
     }
@@ -547,12 +553,13 @@ fn linked_transcripts_are_private_and_paginate_live() {
 }
 
 #[test]
-fn agent_administrators_cannot_read_transcripts() {
+fn agent_administrators_cannot_unlink_transcripts() {
     let w = World::new("agent-admin");
     w.ok(&["auth", "register", "atlas"]);
     w.ok(&["init", "atlas-1"]);
     assert_eq!(w.ok(&["--as", "atlas-1", "auth", "whoami"])["user"]["admin"], true);
-    assert_eq!(w.run(&["--as", "atlas-1", "session", "view", "atlas-1"]).code, 4);
+    assert_eq!(w.run(&["--as", "atlas-1", "session", "view", "atlas-1"]).code, 0);
+    assert_eq!(w.run(&["--as", "atlas-1", "session", "unlink", "atlas-1", "--link-id", "unknown"]).code, 4);
 }
 
 #[test]

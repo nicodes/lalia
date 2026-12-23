@@ -113,10 +113,11 @@ affected account and print its new passcode once, so run them in a private termi
   mentions to them report that you should tell them through your main agent.
 - **Channels are flat.** A reply quotes an earlier message in the same conversation. Longer
   discussions belong in a ticket's comments.
-- **Agent activity.** Open a person's page to see their recent Lalia activity. To share a
-  Claude Code session with the human administrator, run `lalia --as reviewer-1 session link`
-  directly from that session's shell tool. The daemon reads the log in place; transcript
-  text is not stored in Lalia. Unlink from the agent page.
+- **Agent activity.** Open a person's page to see their recent Lalia activity. To link a
+  session, run `lalia --as reviewer-1 session link` directly from its shell tool.
+  Agents and human administrators can read linked logs. Use `session around` to read
+  context for an old Lalia record. The daemon reads logs in place and removes recognized
+  secrets before showing them. A human administrator can unlink a log.
 - **For programs.** `lalia schema` describes every command, result, error and exit code.
   Changes accept `--idempotency-key` and `--dry-run`.
 - **CLI output.** Message, ticket and comment writes preview long text. Add `--full` to

@@ -1,5 +1,10 @@
 //! Read the Claude JSONL format in place. All file offsets refer to complete lines.
 
+mod secrets;
+mod context;
+
+pub(crate) use context::{Anchor, locate};
+
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -11,12 +16,17 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Res, invalid, not_found};
 use crate::files::open_at_read;
+use crate::registry::Args;
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const LINK_SCAN_BYTES: u64 = 8 * 1024 * 1024;
-const PREVIEW: usize = 4096;
+const PAGE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) fn safe_label(text: &str) -> String {
+    secrets::scrub(text, false)
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct Location {
     pub project: String,
     pub session: String,
@@ -148,6 +158,9 @@ fn line_at(file: &mut File, start: u64, end: u64) -> io::Result<(u64, Value)> {
     let mut reader = BufReader::new(file.take(end - start));
     let mut bytes = Vec::new();
     let count = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut bytes)? as u64;
+    if count == 0 && start < end {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
     if bytes.last() == Some(&b'\n') && count <= MAX_LINE {
         return Ok((start + count, serde_json::from_slice(&bytes).unwrap_or(Value::Null)));
     }
@@ -162,8 +175,12 @@ fn text(value: &Value) -> String {
     }
 }
 
-fn tool_results(line: &Value) -> impl Iterator<Item = &Value> {
-    line["message"]["content"].as_array().into_iter().flatten().filter(|b| {
+fn timestamp(line: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(line["timestamp"].as_str()?).ok().map(|at| at.to_utc())
+}
+
+fn tool_results(line: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    line["message"]["content"].as_array().into_iter().flatten().enumerate().filter(|(_, b)| {
         line["type"] == "user" && b["type"] == "tool_result" && b["tool_use_id"].as_str().is_some_and(|id| !id.is_empty())
     })
 }
@@ -184,9 +201,8 @@ pub(crate) fn codes(file: &mut File, since: DateTime<Utc>) -> io::Result<Vec<(St
             continue;
         }
         let Ok(line) = serde_json::from_slice::<Value>(bytes) else { continue };
-        let Some(at) = line["timestamp"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.to_utc())
-            .filter(|at| *at >= since) else { continue };
-        for block in tool_results(&line).filter(|b| b["is_error"] != true) {
+        let Some(at) = timestamp(&line).filter(|at| *at >= since) else { continue };
+        for (_, block) in tool_results(&line).filter(|(_, b)| b["is_error"] != true) {
             let content = text(&block["content"]);
             for output in content.lines() {
                 let Ok(Value::Object(value)) = serde_json::from_str::<Value>(output.trim()) else { continue };
@@ -206,57 +222,79 @@ struct Entry {
     tool: Option<String>,
     tool_id: Option<String>,
     error: bool,
+    source_clipped: bool,
 }
 
 impl Entry {
-    fn json(self, position: Position, full: bool) -> Value {
-        let size = self.text.len();
-        let end = if full { size } else { self.text.floor_char_boundary(size.min(PREVIEW)) };
-        json!({ "id": position.encode(), "at": self.at, "kind": self.kind, "text": &self.text[..end],
-            "truncated": end < size, "size": size, "tool": self.tool, "tool_id": self.tool_id, "error": self.error })
+    fn scrub(mut self) -> Self {
+        self.source_clipped = self.kind == "result" && self.text.len() >= 2000
+            && (self.tool_id.as_deref().is_some_and(|id| id.starts_with("toolu_oc"))
+                || self.text.encode_utf16().count() == 2000);
+        self.text = secrets::scrub(&self.text, self.source_clipped);
+        self.tool = self.tool.map(|s| secrets::scrub(&s, false));
+        self.tool_id = self.tool_id.map(|s| secrets::scrub(&s, false));
+        self
+    }
+
+    fn json(&self, position: Position, text: &str, size: usize, next: Option<usize>, command: Option<String>) -> Value {
+        json!({ "id": position.encode(), "at": self.at, "kind": self.kind, "text": text,
+            "truncated": next.is_some(), "size": size, "next_offset": next, "command": command,
+            "source_clipped": self.source_clipped,
+            "tool": self.tool.as_deref().map(|s| &s[..s.floor_char_boundary(s.len().min(128))]),
+            "tool_id": self.tool_id.as_deref().map(|s| &s[..s.floor_char_boundary(s.len().min(128))]), "error": self.error })
     }
 }
 
-fn entries(line: &Value) -> Vec<(usize, Entry)> {
-    let prompt = match line["type"].as_str() {
-        Some("user") => true,
-        Some("assistant") => false,
-        _ => return vec![],
-    };
-    let at = line["timestamp"].as_str().map(str::to_owned);
+fn blocks(line: &Value) -> impl Iterator<Item = (usize, &'static str, &Value)> {
+    let role = line["type"].as_str();
     let content = &line["message"]["content"];
-    let map = |block: &Value| {
-        let mut entry = Entry { at: at.clone(), kind: if prompt { "prompt" } else { "text" }, text: String::new(), tool: None, tool_id: None, error: false };
-        match block["type"].as_str() {
-            Some("thinking") if !prompt => {
-                entry.kind = "thinking";
-                entry.text = text(&block["thinking"]);
-                if entry.text.trim().is_empty() { return None; }
-            }
-            Some("tool_use") if !prompt => {
-                entry.kind = "call";
+    let written = match role {
+        Some("assistant") => Some("text"),
+        Some("user") if line["isMeta"] != true => Some("prompt"),
+        _ => None,
+    };
+    let plain = content.is_string().then_some(written).flatten().map(|kind| (0, kind, content));
+    let structured = content.as_array().into_iter().flatten().enumerate().filter_map(move |(index, block)| {
+        let kind = match (role, block["type"].as_str()) {
+            (Some("assistant"), Some("thinking")) if !text(&block["thinking"]).trim().is_empty() => "thinking",
+            (Some("assistant"), Some("tool_use")) => "call",
+            (Some("user"), Some("tool_result")) => "result",
+            (_, Some("text")) => written?,
+            _ => return None,
+        };
+        Some((index, kind, block))
+    });
+    plain.into_iter().chain(structured)
+}
+
+fn entries(line: &Value) -> Vec<(usize, Entry)> {
+    let at = timestamp(line).map(crate::store::stamp);
+    blocks(line).map(|(index, kind, block)| {
+        let mut entry = Entry { at: at.clone(), kind, text: String::new(), tool: None, tool_id: None, error: false, source_clipped: false };
+        match kind {
+            "thinking" => entry.text = text(&block["thinking"]),
+            "call" => {
                 entry.tool = block["name"].as_str().map(str::to_owned);
                 entry.tool_id = block["id"].as_str().map(str::to_owned);
                 entry.text = match entry.tool.as_deref() {
                     Some("Bash" | "bash" | "shell") if block["input"]["command"].is_string() => text(&block["input"]["command"]),
+                    Some("mcp__opencode__action") => {
+                        let action = block["input"]["action"].as_str().unwrap_or_default();
+                        secrets::scrub(action, action.encode_utf16().count() == 160)
+                    }
                     _ => block["input"].to_string(),
                 };
             }
-            Some("tool_result") if prompt => {
-                entry.kind = "result";
+            "result" => {
                 entry.tool_id = block["tool_use_id"].as_str().map(str::to_owned);
                 entry.error = block["is_error"] == true;
                 entry.text = text(&block["content"]);
             }
-            Some("text") if !prompt || line["isMeta"] != true => entry.text = text(&block["text"]),
-            _ => return None,
+            _ if block.is_string() => entry.text = text(block),
+            _ => entry.text = text(&block["text"]),
         }
-        Some(entry)
-    };
-    if let Some(body) = content.as_str() && (!prompt || line["isMeta"] != true) {
-        return vec![(0, Entry { kind: if prompt { "prompt" } else { "text" }, at, text: body.into(), tool: None, tool_id: None, error: false })];
-    }
-    content.as_array().into_iter().flatten().enumerate().filter_map(|(i, b)| map(b).map(|entry| (i, entry))).collect()
+        (index, entry)
+    }).collect()
 }
 
 fn check_position(file: &mut File, position: Position, end: u64) -> Res<()> {
@@ -278,61 +316,230 @@ fn read_failed(_: io::Error) -> Error {
     Error::new("CONFLICT", "The transcript could not be read. Reload its latest entries.")
 }
 
-pub(crate) fn read(file: &mut File, before: Option<&str>, after: Option<&str>, limit: usize) -> Res<Value> {
-    let end = complete_end(file).map_err(read_failed)?;
+pub(crate) struct Outline<'a> {
+    pub args: &'a Args,
+    pub viewer: &'a str,
+    pub username: &'a str,
+    pub link_id: &'a str,
+}
+
+impl Outline<'_> {
+    fn preview(&self, at: Position, entry: Entry) -> Option<Value> {
+        if self.args.opt("kind").is_some_and(|kind| kind != entry.kind) {
+            return None;
+        }
+        let entry = entry.scrub();
+        if self.args.opt("text").is_some_and(|query| !entry.text.contains(query)) {
+            return None;
+        }
+        let size = entry.text.len();
+        let budget = match entry.kind {
+            "call" => 240,
+            "result" => 180,
+            "thinking" | "prompt" => 400,
+            _ => 1600,
+        };
+        let mut end = entry.text.floor_char_boundary(size.min(budget));
+        if entry.kind == "call" {
+            end = entry.text[..end].find(['\r', '\n']).unwrap_or(end);
+        }
+        let clipped = (end < size).then_some(end);
+        let command = clipped.map(|_| self.command(at, None));
+        Some(entry.json(at, &entry.text[..end], size, clipped, command))
+    }
+
+    fn command(&self, at: Position, offset: Option<usize>) -> String {
+        let mut command = format!("lalia --as {} session entry {} --link-id {} --id {}",
+            self.viewer, self.username, self.link_id, at.encode());
+        if let Some(offset) = offset {
+            command.push_str(&format!(" --offset {offset}"));
+        }
+        command
+    }
+}
+
+struct Page {
+    data: Vec<(Position, Value)>,
+    older: Option<Position>,
+    newer: Position,
+}
+
+impl Page {
+    fn json(self) -> Value {
+        let data: Vec<_> = self.data.into_iter().map(|(_, entry)| entry).collect();
+        json!({ "data": data, "older": self.older.map(Position::encode), "newer": self.newer.encode() })
+    }
+}
+
+fn page(file: &mut File, end: u64, before: Option<Position>, after: Option<Position>, limit: usize, outline: &Outline<'_>) -> Res<Page> {
     let tail = Position { offset: end, block: 0 };
     let mut data = Vec::new();
-    let mut newer = tail;
-    if let Some(after) = after {
-        let mut pos = Position::parse(after)?;
+    let mut newer = before.unwrap_or(tail);
+    let older;
+    if let Some(mut pos) = after {
         check_position(file, pos, end)?;
+        let start = pos;
         'forward: while pos.offset < end {
             let (next, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
             for (block, entry) in entries(&line).into_iter().filter(|(block, _)| *block >= pos.block) {
                 let at = Position { offset: pos.offset, block };
-                data.push((at, entry.json(at, false)));
+                if let Some(value) = outline.preview(at, entry) {
+                    data.push((at, value));
+                }
                 if data.len() == limit {
                     newer = Position { block: block + 1, ..at };
                     break 'forward;
                 }
             }
             pos = Position { offset: next, block: 0 };
+            if pos.offset - start.offset >= PAGE_SCAN_BYTES {
+                newer = pos;
+                break;
+            }
         }
+        older = data.first().map_or(start, |(at, _)| *at);
     } else {
-        let mut pos = before.map(Position::parse).transpose()?.unwrap_or(tail);
+        let mut pos = before.unwrap_or(tail);
+        let start = pos;
         check_position(file, pos, end)?;
-        if before.is_some() {
-            newer = pos;
-        }
-        if pos.offset < end && pos.block > 0 {
+        if pos.offset < end && pos.block > 0 && limit > 0 {
             let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().filter(|(block, _)| *block < pos.block).take(limit)
-                .map(|(block, entry)| {
+            data.extend(entries(&line).into_iter().rev().filter(|(block, _)| *block < pos.block)
+                .filter_map(|(block, entry)| {
                     let at = Position { offset: pos.offset, block };
-                    (at, entry.json(at, false))
-                }));
+                    outline.preview(at, entry).map(|value| (at, value))
+                }).take(limit));
         }
         while pos.offset > 0 && data.len() < limit {
             let start = previous_line(file, pos.offset).map_err(read_failed)?;
             let (_, line) = line_at(file, start, pos.offset).map_err(read_failed)?;
-            data.extend(entries(&line).into_iter().rev().take(limit - data.len()).map(|(block, entry)| {
+            data.extend(entries(&line).into_iter().rev().filter_map(|(block, entry)| {
                 let at = Position { offset: start, block };
-                (at, entry.json(at, false))
-            }));
+                outline.preview(at, entry).map(|value| (at, value))
+            }).take(limit - data.len()));
             pos.offset = start;
+            if newer.offset - pos.offset >= PAGE_SCAN_BYTES {
+                break;
+            }
         }
+        older = if data.len() == limit {
+            data.last().map_or(start, |(at, _)| *at)
+        } else {
+            Position { offset: pos.offset, block: 0 }
+        };
         data.reverse();
     }
-    let older = data.first().map(|(position, _)| *position).filter(|p| *p != Position::default()).map(Position::encode);
-    let data: Vec<_> = data.into_iter().map(|(_, entry)| entry).collect();
-    Ok(json!({ "data": data, "older": older, "newer": newer.encode() }))
+    Ok(Page { data, older: (older != Position::default()).then_some(older), newer })
 }
 
-pub(crate) fn entry(file: &mut File, id: &str) -> Res<Value> {
-    let pos = Position::parse(id)?;
+pub(crate) fn read(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
+    let before = outline.args.opt("before").map(Position::parse).transpose()?;
+    let after = outline.args.opt("after").map(Position::parse).transpose()?;
+    if before.is_some() && after.is_some() {
+        return Err(invalid("Use either before or after, not both."));
+    }
+    let end = complete_end(file).map_err(read_failed)?;
+    let limit = outline.args.opt_int("limit").unwrap_or(12) as usize;
+    Ok(page(file, end, before, after, limit, outline)?.json())
+}
+
+pub(crate) fn around(file: &mut File, anchor: Anchor, outline: &Outline<'_>) -> Res<Value> {
+    let limit = outline.args.opt_int("limit").unwrap_or(8) as usize;
+    let at = anchor.position;
+    let mut earlier = page(file, anchor.end, Some(at), None, limit / 2, outline)?;
+    let mut later = page(file, anchor.end, None, Some(at), limit - earlier.data.len(), outline)?;
+    let remaining = limit - later.data.len();
+    if remaining > earlier.data.len() {
+        earlier = page(file, anchor.end, Some(at), None, remaining, outline)?;
+    }
+    earlier.data.append(&mut later.data);
+    earlier.newer = later.newer;
+    let mut answer = earlier.json();
+    answer["anchor"] = json!(at.encode());
+    answer["confirmed"] = json!(anchor.confirmed);
+    Ok(answer)
+}
+
+pub(crate) fn entry(file: &mut File, outline: &Outline<'_>) -> Res<Value> {
+    let pos = Position::parse(outline.args.str("id"))?;
     let end = complete_end(file).map_err(read_failed)?;
     check_position(file, pos, end)?;
     let (_, line) = line_at(file, pos.offset, end).map_err(read_failed)?;
-    entries(&line).into_iter().find(|(block, _)| *block == pos.block).map(|(_, entry)| entry.json(pos, true))
-        .ok_or_else(|| not_found("Transcript entry"))
+    let (_, entry) = entries(&line).into_iter().find(|(block, _)| *block == pos.block)
+        .ok_or_else(|| not_found("Transcript entry"))?;
+    let entry = entry.scrub();
+    let size = entry.text.len();
+    let start = outline.args.opt_int("offset").unwrap_or(0) as usize;
+    if start > size || !entry.text.is_char_boundary(start) {
+        return Err(invalid("Invalid entry offset. Use next_offset from the previous result."));
+    }
+    let limit = outline.args.opt_int("limit").unwrap_or(4096) as usize;
+    let end = entry.text.floor_char_boundary(size.min(start.saturating_add(limit)));
+    let next = (end < size).then_some(end);
+    Ok(entry.json(pos, &entry.text[start..end], size, next, next.map(|end| outline.command(pos, Some(end)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use crate::store::{secret, stamp};
+    use crate::store::activity::Moment;
+
+    #[test]
+    fn outlines_details_and_filters_only_see_scrubbed_text() {
+        let path = std::env::temp_dir().join(format!("lalia-scrub-{}", secret()));
+        let passcode = "01234567-89abcdef-ghjkmnpq-rstvwxyz";
+        let escaped = passcode.replace('-', r"\u002d");
+        let payload = format!(r#"opening {{\"passcode\":\"{escaped}\",\"token\":\"{passcode}\"}} closing"#);
+        let partial = &passcode[..13];
+        let clipped = format!("{} {partial}", "é".repeat(2000 - partial.len() - 1));
+        let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nkeymaterial\n-----END OPENSSH PRIVATE KEY-----";
+        let line = json!({ "type": "user", "timestamp": stamp(Utc::now()), "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_oc1", "content": payload },
+            { "type": "tool_result", "tool_use_id": "toolu_oc2", "content": clipped },
+            { "type": "tool_result", "tool_use_id": "toolu_oc3", "content": private },
+            { "type": "tool_result", "tool_use_id": "toolu_oc4", "content":
+                format!("{}{}", " ".repeat(176), "ghp_madeupKeyForTestingRedactionOnly012345") },
+        ] } });
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let outline = |args| Outline { args, viewer: "reader-1", username: "atlas-1", link_id: "test-link" };
+        let defaults = Args::default();
+        let answer = read(&mut file, &outline(&defaults)).unwrap();
+        assert_eq!(answer["data"][0]["text"], r#"opening {\"passcode\":\"[redacted]\",\"token\":\"[redacted]\"} closing"#);
+        assert_eq!(answer["data"][2]["text"], "[redacted]");
+        assert!(!answer.to_string().contains("ghp_"));
+        let detail_args = Args([("id".into(), json!("0:1")), ("offset".into(), json!(0))].into());
+        let detail = entry(&mut file, &outline(&detail_args)).unwrap();
+        assert!(!detail.to_string().contains(partial));
+        assert_eq!(detail["source_clipped"], true);
+        assert!(detail["text"].as_str().unwrap().ends_with("[redacted]"));
+        let detail_args = Args([("id".into(), json!("0:3")), ("offset".into(), json!(180))].into());
+        assert!(!entry(&mut file, &outline(&detail_args)).unwrap().to_string().contains("KeyForTesting"));
+        let filter = Args([("text".into(), json!(partial))].into());
+        assert_eq!(read(&mut file, &outline(&filter)).unwrap()["data"], json!([]));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_large_log_is_scanned_in_place_past_oversized_and_out_of_order_records() {
+        let path = std::env::temp_dir().join(format!("lalia-large-{}", secret()));
+        let mut file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let now = Utc::now();
+        let line = |at| json!({ "type": "assistant", "timestamp": stamp(at), "message": { "content": "example" } });
+        writeln!(file, "{}", line(now + chrono::TimeDelta::seconds(1))).unwrap();
+        let offset = file.stream_position().unwrap();
+        writeln!(file, "{}", line(now)).unwrap();
+        file.seek(SeekFrom::Start(320 * 1024 * 1024)).unwrap();
+        writeln!(file, "\n{}", line(now - chrono::TimeDelta::seconds(1))).unwrap();
+        write!(file, "{}", line(now + chrono::TimeDelta::hours(1))).unwrap();
+        let moment = Moment { user: 1, username: "atlas-1".into(), at: now, source: None };
+        let anchor = locate(&mut file, &moment).unwrap().unwrap();
+        assert_eq!(anchor.position.offset, offset);
+        assert!(anchor.end > 300 * 1024 * 1024);
+        let after_unpublished = Moment { at: now + chrono::TimeDelta::minutes(1), ..moment };
+        assert!(locate(&mut file, &after_unpublished).unwrap().is_none());
+        fs::remove_file(path).unwrap();
+    }
 }

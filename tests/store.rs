@@ -103,7 +103,7 @@ fn no_limits() -> Limits {
 #[test]
 fn the_registry_matches_the_implementation() {
     assert_eq!(lalia::store::unhandled(), [
-        "session.link", "session.view", "session.read", "session.entry", "session.unlink", "admin.user.reset-passcode", "admin.backup",
+        "session.link", "session.view", "session.around", "session.read", "session.entry", "session.unlink", "admin.user.reset-passcode", "admin.backup",
     ], "only operations needing the filesystem are dispatched outside the store");
     for c in COMMANDS.iter() {
         registry::schema(&c.path.split(' ').collect::<Vec<_>>()).map(drop).or_else(|e| if c.hidden { Ok(()) } else { Err(e) }).unwrap();
@@ -624,7 +624,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.

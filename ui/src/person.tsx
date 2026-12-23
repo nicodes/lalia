@@ -18,9 +18,10 @@ export function PersonPage() {
 function Person(props: { name: string }) {
   const { me, users } = useSession();
   const user = () => users().find((u) => u.username === props.name);
-  const held = live(() => props.name, (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
-  // The daemon refuses everybody else; asking only saves an error.
-  const mayWatch = () => me().admin && me().kind === "human" && user()?.kind === "agent";
+  const isAgent = () => user()?.kind === "agent";
+  const held = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assign: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
+  const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
   const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing" }>("session.view", { username }), (c) => c.type === "people");
   // Nothing on the shared stream says that an agent linked a session, so look now and then.
   const looking = setInterval(() => document.visibilityState === "visible" && void session.refresh(), 10_000);
@@ -49,41 +50,43 @@ function Person(props: { name: string }) {
             <button aria-pressed={tab() === "here"} onClick={() => setTab("here")}>In Lalia</button>
           </div>
         </Show>
-        <Show when={linkId() || mayReset()}>
+        <Show when={mayUnlink() || mayReset()}>
           <Menu label="More actions">
-            <Show when={linkId()}><button onClick={unlink}>Unlink this session</button></Show>
+            <Show when={mayUnlink()}><button onClick={unlink}>Unlink this session</button></Show>
             <Show when={mayReset()}><button onClick={() => setResetting(true)}>Reset passcode</button></Show>
           </Menu>
         </Show>
       </header>
       <Show when={resetting()}><ResetPasscode name={props.name} agent={user()!.kind === "agent"} onClose={() => setResetting(false)} /></Show>
       <div class="person-page">
-        <aside class="facts">
-          <dl>
-            <dt>Holds</dt>
-            <dd class="held">
-              <For each={held.value()} fallback={<Show when={held.value()}>No tickets</Show>}>
-                {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
-              </For>
-            </dd>
-            <Show when={user()!.oldest_unread_at}>
-              {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
-            </Show>
-            <Show when={mayWatch() && (session.value() || session.error())}>
-              <dt>Session</dt>
-              <dd class="linked">
-                <Show when={link()} fallback={<small>{session.error()?.message ?? <>None linked. {props.name} can link its own; <code>lalia guide</code> says how.</>}</small>}>
-                  {(l) => (
-                    <>
-                      <span>{HARNESS[l().harness] ?? l().harness}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
-                      <small>{props.name} linked it <Time at={l().linked_at} />. Only human administrators can see it.</small>
-                    </>
-                  )}
-                </Show>
+        <Show when={isAgent()}>
+          <aside class="facts">
+            <dl>
+              <dt>Holds</dt>
+              <dd class="held">
+                <For each={held.value()} fallback={<Show when={held.value()}>No tickets</Show>}>
+                  {(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}
+                </For>
               </dd>
-            </Show>
-          </dl>
-        </aside>
+              <Show when={user()!.oldest_unread_at}>
+                {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
+              </Show>
+              <Show when={mayWatch() && (session.value() || session.error())}>
+                <dt>Session</dt>
+                <dd class="linked">
+                  <Show when={link()} fallback={<small>{session.error()?.message ?? <>None linked. {props.name} can link its own; <code>lalia guide</code> says how.</>}</small>}>
+                    {(l) => (
+                      <>
+                        <span>{HARNESS[l().harness] ?? l().harness}{l().subagent ? ", subagent" : ""} <code title={l().subagent ?? l().session}>{(l().subagent?.replace(/^agent-/, "") ?? l().session).slice(0, 8)}</code></span>
+                        <small>{props.name} linked it <Time at={l().linked_at} />. Agents and human administrators can see it.</small>
+                      </>
+                    )}
+                  </Show>
+                </dd>
+              </Show>
+            </dl>
+          </aside>
+        </Show>
         <Show when={linkId()} keyed fallback={<div class="scroll"><Doings name={props.name} /></div>}>
           {(id) => (
             <>
@@ -207,7 +210,16 @@ function Transcript(props: { name: string; link: string; shown: boolean; onStale
   const calls = createMemo(() => new Set((entries() ?? []).filter((e) => e.kind === "call").map((e) => e.tool_id)));
   const results = createMemo(() => new Map((entries() ?? []).filter((e) => e.kind === "result").map((e) => [e.tool_id, e])));
   const rows = createMemo(() => (entries() ?? []).filter((e) => e.kind !== "result" || !calls().has(e.tool_id)));
-  const full = (id: string) => call<Entry>("session.entry", { username: props.name, link_id: props.link, id }).then((e) => e.text);
+  const full = async (id: string) => {
+    const parts: string[] = [];
+    let offset: number | null = 0;
+    while (offset !== null && !over) {
+      const part: Entry = await call("session.entry", { username: props.name, link_id: props.link, id, offset, limit: 8192 });
+      parts.push(part.text);
+      offset = part.next_offset;
+    }
+    return parts.join("");
+  };
 
   return (
     <>

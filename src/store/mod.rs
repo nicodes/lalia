@@ -2,7 +2,7 @@
 //! notifications and its retry record commit together, and events go out only afterwards.
 
 mod accounts;
-mod activity;
+pub(crate) mod activity;
 mod archives;
 mod boards;
 mod inbox;
@@ -29,7 +29,7 @@ use crate::registry::{self, Args, Auth, Command, Effect};
 
 pub use accounts::Registration;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 const RETRY_WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -241,6 +241,9 @@ impl Store {
         }
         if version < 8 {
             boards::release_human_holds(&tx, &stamp(Utc::now()), None, None)?;
+        }
+        if version < 9 {
+            tx.execute_batch(include_str!("migrations/0009_transcript_history.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let instance = tx.query_row("SELECT value FROM meta WHERE key = 'instance'", [], |r| r.get(0))?;
