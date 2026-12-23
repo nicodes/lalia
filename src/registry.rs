@@ -362,7 +362,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
             opt("full", Flag, "Include charts and breakdowns"),
             opt("interval", Choice(&["hour", "day", "week", "month"]), "Length of a chart point, up to 200 points (default: chosen by the period, hours up to 3 days)"),
-            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC)"),
+            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC). The built-in zone data is version 2025b, so a zone that changed its rules later can be one hour wrong"),
             opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
             opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
         ], "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
