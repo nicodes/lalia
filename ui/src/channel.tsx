@@ -172,12 +172,12 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
               </button>
             )}
           </Show>
-          <Show when={!m().deleted_at} fallback={<p class="gone">This message was deleted.</p>}>
-            <Markdown text={m().body} />
+          <Show when={!m().deleted_at || m().redacted_at} fallback={<p class="gone">This message was deleted.</p>}>
+            <Markdown text={m().body || (m().redacted_at ? "[redacted by an administrator]" : "")} />
             <Show when={m().edited_at && !m().redacted_at}><small class="edited" title={new Date(m().edited_at!).toLocaleString()}>edited</small></Show>
           </Show>
         </div>
-        <Show when={!m().deleted_at && !m().redacted_at && me().admin}>
+        <Show when={!m().redacted_at && me().kind === "human" && me().admin}>
           <div class="actions"><Menu label="More actions"><button class="danger" onClick={() => confirm(REDACT_WARNING) && attempt(() => call("admin.redact", { kind: "message", id: m().id }))}>Redact</button></Menu></div>
         </Show>
       </li>

@@ -152,39 +152,3 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     load(ctx, args.id())
 }
-
-/// The message, if it is mine to change.
-fn mine(ctx: &Ctx, id: i64, verb: &str) -> Res<Value> {
-    let message = load(ctx, id)?;
-    if message["author"] != ctx.me.name.as_str() {
-        return Err(Error::new("FORBIDDEN", format!("Only the author can {verb} message {id}.")));
-    }
-    archives::require_active(ctx, "channels", message["channel_id"].as_i64().unwrap_or_default(), "This channel")?;
-    Ok(message)
-}
-
-pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    let (id, body) = (args.id(), args.str("body"));
-    let message = mine(ctx, id, "edit")?;
-    if !message["deleted_at"].is_null() || !message["redacted_at"].is_null() {
-        return Err(Error::new("CONFLICT", format!("Message {id} was deleted or redacted and cannot be edited.")));
-    }
-    ctx.tx.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", params![body, ctx.now, id])?;
-    ctx.index("message", id, ctx.me.id, message["created_at"].as_str().unwrap_or_default(), body)?;
-    ctx.emit(json!({ "type": "message", "id": id, "channel_id": message["channel_id"] }));
-    let (mentioned, unresolved) = ctx.mentions("message", id, body)?;
-    let to = mentioned.into_iter().map(|u| (u, "mention")).collect();
-    let source = source(&message);
-    ctx.deliver(load(ctx, id)?, source, body, to, unresolved)
-}
-
-pub fn delete(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    let id = args.id();
-    let message = mine(ctx, id, "delete")?;
-    if message["deleted_at"].is_null() {
-        ctx.tx.execute("UPDATE messages SET body = '', deleted_at = ?1 WHERE id = ?2", params![ctx.now, id])?;
-        ctx.index("message", id, ctx.me.id, &ctx.now, "")?;
-        ctx.emit(json!({ "type": "message", "id": id, "channel_id": message["channel_id"] }));
-    }
-    load(ctx, id)
-}
