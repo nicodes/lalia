@@ -509,11 +509,9 @@ mod tests {
     async fn an_agent_stays_online_while_it_handles_a_notification() {
         let w = World::new("handling", Duration::from_millis(1500));
         let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
-        w.call("channel.create", &atlas, json!({ "name": "general" }));
         w.until(&atlas, "hermes", false).await;
         let waiting = w.wait(&hermes);
         w.until(&atlas, "hermes", true).await;
-        let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
         assert_eq!(sent["notified_online"], json!(["hermes"]));
         let got = waiting.await.unwrap().unwrap();
         assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));

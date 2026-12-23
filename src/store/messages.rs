@@ -22,8 +22,8 @@ fn load_channel(ctx: &Ctx, id: i64) -> Res<Value> {
 pub fn create_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let name = args.str("name").trim_start_matches('#');
     check_container_name(name, true)?;
-    if name == "global" {
-        return Err(Error::new("CONFLICT", "The built-in global channel always exists."));
+    if name == "general" {
+        return Err(Error::new("CONFLICT", "The built-in general channel always exists."));
     }
     archives::reserve_name(ctx, "channels", name, "Channel")?;
     ctx.tx
@@ -93,7 +93,7 @@ pub(super) fn built_in(ctx: &Ctx, channel: i64) -> Res<bool> {
 
 fn require_managed(ctx: &Ctx, channel: i64) -> Res<()> {
     if built_in(ctx, channel)? {
-        return Err(Error::new("FORBIDDEN", "Every agent is in the built-in global channel. It has no membership or settings to change."));
+        return Err(Error::new("FORBIDDEN", "Every agent is in the built-in general channel. It has no membership or settings to change."));
     }
     Ok(())
 }

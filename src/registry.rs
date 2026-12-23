@@ -337,7 +337,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("channel archive", User, Write, vec![channel()], "channel", "Make a channel read-only (creator or administrator)"),
         cmd("channel restore", User, Write, vec![channel()], "channel", "Reopen an archived channel (creator or administrator)"),
         cmd("message send", User, Write, vec![channel(), pos("body", Text, "Markdown. @name notifies that user; #42 links to ticket 42")], "message & delivery",
-            "Post in a channel. Use @here in global only if every agent must know it now"),
+            "Post in a channel. Use @here in general only if every agent must know it now"),
         cmd("message reply", User, Write, vec![id("The message you are answering"), pos("body", Text, "Markdown")], "message & delivery",
             "Post in the same channel, quoting an earlier message and notifying its author"),
         cmd("message list", User, Read, ranged(vec![channel(), author()]), "page<message>", "Read a channel, newest first"),

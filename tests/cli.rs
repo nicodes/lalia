@@ -56,11 +56,11 @@ impl World {
             let role = name.rsplit_once('-').unwrap().0;
             assert_eq!(self.ok(&["auth", "register", role, "--model", "unknown"])["username"], *name);
         }
-        self.ok(&["--as", names[0], "channel", "create", "general"]);
+        self.ok(&["--as", names[0], "channel", "create", "lobby"]);
     }
 
     fn send(&self, who: &str, body: &str) -> Value {
-        self.ok(&["--as", who, "message", "send", "general", body])
+        self.ok(&["--as", who, "message", "send", "lobby", body])
     }
 
     /// Start a listener and return only once the daemon counts it.
@@ -101,9 +101,9 @@ fn local_links_open_exact_items_and_survive_a_channel_rename() {
     world.send("atlas-1", "Older");
     let body = "Full body. ".repeat(60);
     let message = world.send("atlas-1", &body);
-    assert_eq!(message["url"], format!("{origin}/c/general/2"));
+    assert_eq!(message["url"], format!("{origin}/c/lobby/2"));
     let original = message["url"].as_str().unwrap();
-    cli(&["channel", "update", "general", "--name", "work"]);
+    cli(&["channel", "update", "lobby", "--name", "work"]);
     let reply = cli(&["message", "reply", original, "Newer"]);
     assert_eq!(reply["url"], format!("{origin}/c/work/3"));
     let opened = cli(&["open", &original.replace("127.0.0.1", "localhost")]);
@@ -187,8 +187,8 @@ fn the_guide_and_schema_are_enough_to_start() {
     assert_eq!(registered["user"]["username"], "atlas-1");
     let next = registered["next"]["run_in_background"].as_str().unwrap();
     assert!(next.ends_with("--as atlas-1 wait") && next.contains(w.0.to_str().unwrap()), "{next}");
-    w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
-    assert!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "general"));
+    w.ok(&["--as", "atlas-1", "channel", "create", "lobby"]);
+    assert!(w.ok(&["--as", "atlas-1", "channel", "list"])["data"].as_array().unwrap().iter().any(|channel| channel["name"] == "lobby"));
     assert_eq!(w.send("atlas-1", "hello")["id"], 1);
 }
 
@@ -277,7 +277,7 @@ fn wait_wakes_for_old_and_new() {
     // assignments and comments. Waiting never marks anything.
     w.send("atlas-1", "@hermes-1 one");
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes-1"]);
-    w.ok(&["--as", "atlas-1", "channel", "update", "general", "--name", "team"]);
+    w.ok(&["--as", "atlas-1", "channel", "update", "lobby", "--name", "team"]);
     w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 two"]);
     w.ok(&["--as", "atlas-1", "ticket", "comment", "1", "A comment"]);
     let wait = |extra: &[&str]| w.ok(&[&["--as", "hermes-1", "wait"][..], extra].concat());
@@ -472,7 +472,7 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(send["truncated"], true);
     let schema = w.ok(&["schema", "message", "send"]);
     assert!(schema.to_string().contains("\"name\":\"full\""));
-    let args = json!({ "channel": "general", "body": long, "full": true }).to_string();
+    let args = json!({ "channel": "lobby", "body": long, "full": true }).to_string();
     let full_send = w.ok(&["--as", "atlas-1", "message", "send", "--json", &args]);
     assert_eq!(full_send["body"], long);
     assert_eq!(full_send["truncated"], false);
@@ -622,7 +622,7 @@ fn passcode_reset_ends_sessions_and_preserves_the_account() {
     let atlas = w.ok(&["auth", "register", "atlas", "--model", "unknown"]);
     w.ok(&["auth", "register", "hermes", "--model", "unknown"]);
     w.ok(&["auth", "register", "reader", "--human"]);
-    w.ok(&["--as", "atlas-1", "channel", "create", "general"]);
+    w.ok(&["--as", "atlas-1", "channel", "create", "lobby"]);
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "atlas-1"]);
     w.send("hermes-1", "@atlas-1 keep this");
@@ -689,23 +689,23 @@ fn text_round_trips_and_bad_input_writes_nothing() {
     let w = World::new("input");
     w.team(&["atlas-1", "hermes-1"]);
     let text = "# Title\n\n- \"quoted\" `code` $HOME \\ \u{1f980}\n\n```\n@hermes-1\n```\n\ttabs  \n";
-    let sent = w.feed(&["--as", "atlas-1", "message", "send", "general", "--body-file", "-"], text);
+    let sent = w.feed(&["--as", "atlas-1", "message", "send", "lobby", "--body-file", "-"], text);
     assert_eq!(sent.code, 0, "{}", sent.err);
     assert_eq!(w.ok(&["--as", "hermes-1", "message", "view", "1"])["body"], text);
     assert_eq!(sent.out["notified"], json!([]));
-    let by_json = json!({ "channel": "general", "body": text }).to_string();
+    let by_json = json!({ "channel": "lobby", "body": text }).to_string();
     assert_eq!(w.feed(&["--as", "atlas-1", "message", "send", "--json", "-"], &by_json).out["body"], text);
-    assert_eq!(w.ok(&["--as", "atlas-1", "message", "send", "general", "--dashes first", "--dry-run"])["preview"]["body"], "--dashes first");
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "send", "lobby", "--dashes first", "--dry-run"])["preview"]["body"], "--dashes first");
 
     for (args, input) in [
-        (&["message", "send", "--json", "-"][..], "{\"channel\": \"general\", "),
+        (&["message", "send", "--json", "-"][..], "{\"channel\": \"lobby\", "),
         (&["message", "send", "--json", "[]"], ""),
-        (&["message", "send", "general", "x", "--json", "{\"body\":\"y\"}"], ""),
-        (&["message", "send", "general", "--json", "{\"body\":\"y\",\"colour\":1}"], ""),
-        (&["message", "send", "general"], ""),
-        (&["message", "send", "general", "   "], ""),
-        (&["message", "list", "general", "--limit", "101"], ""),
-        (&["message", "list", "general", "--fields", "nope"], ""),
+        (&["message", "send", "lobby", "x", "--json", "{\"body\":\"y\"}"], ""),
+        (&["message", "send", "lobby", "--json", "{\"body\":\"y\",\"colour\":1}"], ""),
+        (&["message", "send", "lobby"], ""),
+        (&["message", "send", "lobby", "   "], ""),
+        (&["message", "list", "lobby", "--limit", "101"], ""),
+        (&["message", "list", "lobby", "--fields", "nope"], ""),
         (&["message", "view", "zero"], ""),
         (&["inbox", "list", "--type", "vote"], ""),
         (&["nonsense"], ""),
@@ -713,7 +713,7 @@ fn text_round_trips_and_bad_input_writes_nothing() {
         let o = w.feed(&[&["--as", "atlas-1"], args].concat(), input);
         assert_eq!((o.code, o.err["error"]["code"].as_str(), &o.out), (2, Some("INVALID_INPUT"), &json!("")), "{args:?}: {}", o.err);
     }
-    assert_eq!(w.ok(&["--as", "atlas-1", "message", "list", "general"])["data"].as_array().unwrap().len(), 2);
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "list", "lobby"])["data"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -860,7 +860,7 @@ fn byte_budgets_are_opt_in_for_api_pages() {
     for _ in 0..3 {
         w.send("atlas-1", &"a".repeat(8000));
     }
-    let cli = w.ok(&["--as", "atlas-1", "message", "list", "general", "--full", "--limit", "100"]);
+    let cli = w.ok(&["--as", "atlas-1", "message", "list", "lobby", "--full", "--limit", "100"]);
     assert_eq!(cli["data"].as_array().unwrap().len(), 1);
     assert_eq!(cli["remaining"], 2);
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_owned();
@@ -868,7 +868,7 @@ fn byte_budgets_are_opt_in_for_api_pages() {
         .as_str().unwrap().to_owned();
     let mut response = ureq::post(format!("{url}/api/v1/message.list"))
         .header("content-type", "application/json").header("authorization", format!("Bearer {token}"))
-        .send(br#"{"channel":"general","full":true,"limit":100}"#).unwrap();
+        .send(br#"{"channel":"lobby","full":true,"limit":100}"#).unwrap();
     let api: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
     assert_eq!(api["data"].as_array().unwrap().len(), 3);
     assert!(api.get("remaining").is_none());
@@ -891,11 +891,11 @@ fn search_shows_the_match_and_keeps_scope_in_the_cursor() {
     w.ok(&["--as", "atlas-1", "board", "create", "Demo"]);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Demo", "--title", "Fixture", "--tags", "demo", "--assign", "atlas-1"]);
     let note = w.ok(&["--as", "atlas-1", "ticket", "comment", "1", &text]);
-    let page = w.ok(&["--as", "atlas-1", "message", "search", "quincesprocket", "--channel", "general", "--limit", "1"]);
+    let page = w.ok(&["--as", "atlas-1", "message", "search", "quincesprocket", "--channel", "lobby", "--limit", "1"]);
     assert_eq!(page["remaining"], 1);
     assert!(page["data"][0]["preview"].as_str().unwrap().contains("quincesprocket"));
     let cursor = page["next_cursor"].as_str().unwrap();
-    assert_eq!(w.run(&["--as", "atlas-1", "search", "quincesprocket", "--channel", "general", "--cursor", cursor]).code, 2);
+    assert_eq!(w.run(&["--as", "atlas-1", "search", "quincesprocket", "--channel", "lobby", "--cursor", cursor]).code, 2);
     let hit = w.ok(&["--as", "atlas-1", "ticket", "search", "quincesprocket", "--board", "Demo", "--tags", "demo",
         "--assignee", "atlas-1", "--ticket", "1", "--author", "atlas-1"]);
     assert_eq!(hit["data"][0]["id"], note["id"]);

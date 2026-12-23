@@ -221,7 +221,7 @@ impl Store {
         db.busy_timeout(BUSY)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        // The global channel migration replaces a table referenced by messages and members.
+        // The built-in channel migration replaces a table referenced by messages and members.
         // SQLite requires foreign keys off during that operation, then a check before commit.
         let rebuild_channels = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 15;
         db.pragma_update(None, "foreign_keys", !rebuild_channels)?;
@@ -275,7 +275,7 @@ impl Store {
             tx.execute_batch(include_str!("migrations/0014_ticket_people.sql"))?;
         }
         if version < 15 {
-            tx.execute_batch(include_str!("migrations/0015_global_channel.sql"))?;
+            tx.execute_batch(include_str!("migrations/0015_builtin_general.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
