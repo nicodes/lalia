@@ -84,6 +84,13 @@ impl Home {
         }
     }
 
+    /// The profile that an earlier version saved for exactly this agent, if it is still there.
+    pub fn legacy_agent_profile(&self, name: &str) -> Option<PathBuf> {
+        let path = self.legacy_profiles().ok()??.join(format!("{}.json", name.to_ascii_lowercase()));
+        let profile: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        (profile["kind"] == "agent" && profile["passcode"].is_string()).then_some(path)
+    }
+
     pub fn remove_legacy_profile(&self, name: &str) -> Res<()> {
         if let Some(dir) = self.legacy_profiles()? {
             match fs::remove_file(dir.join(format!("{}.json", name.to_ascii_lowercase()))) {

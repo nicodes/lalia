@@ -887,7 +887,7 @@ impl Identity {
             let passcode = hidden_passcode("Passcode: ")?;
             return Self::human(client, value, &passcode);
         }
-        Err(login_required())
+        Err(if valid_login_name(value) { passcode_missing(&client.home, value) } else { login_required() })
     }
 
     fn human(client: &mut Client, name: &str, passcode: &str) -> Res<Self> {
@@ -898,10 +898,14 @@ impl Identity {
     }
 
     fn explain(&self, e: Error) -> Error {
-        if e.code == "AUTH_REQUIRED" {
-            e.with("hint", login_required().message)
-        } else {
-            e
+        match e.code {
+            "AUTH_REQUIRED" => e.with("hint", login_required().message),
+            "INVALID_CREDENTIALS" => match self.token.split_once(':') {
+                Some((name, passcode)) if !passcode.starts_with("lp_") => e.with("hint", format!(
+                    "A passcode from before the upgrade works only one time, in `lalia auth migrate --as {name}`. It gives you a new login.")),
+                _ => e,
+            },
+            _ => e,
         }
     }
 }
@@ -909,6 +913,18 @@ impl Identity {
 fn login_required() -> Error {
     Error::new("AUTH_REQUIRED",
         "Use your own username:passcode from registration. If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account.")
+}
+
+/// Explain a username without a passcode. This looks only at local files, so it says
+/// nothing about which accounts exist.
+fn passcode_missing(home: &Home, name: &str) -> Error {
+    let place = home.legacy_agent_profile(name)
+        .map(|path| format!(" The `passcode` field in {} has it.", path.display())).unwrap_or_default();
+    Error::new("AUTH_REQUIRED", format!(
+        "`{name}` is a username without its passcode. Use your own username:passcode from registration. \
+         If `{name}` is your own account from before the upgrade, run `lalia auth migrate --as {name} --passcode-stdin` one time, \
+         with your old passcode as standard input.{place} It gives you a new login and keeps your account. \
+         If you are new, run `lalia auth register <role> --model <model>`. Do not use another agent's account."))
 }
 
 fn valid_login_name(name: &str) -> bool {

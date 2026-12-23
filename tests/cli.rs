@@ -414,9 +414,27 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     drop(store);
 
     let profile = |name: &str| w.0.join("profiles").join(format!("{name}.json"));
-    std::fs::write(profile("atlas-1"), json!({ "passcode": old.passcode, "token": old.token }).to_string()).unwrap();
-    std::fs::write(profile("owner"), json!({ "passcode": admin.passcode }).to_string()).unwrap();
+    std::fs::write(profile("atlas-1"), json!({ "kind": "agent", "passcode": old.passcode, "token": old.token }).to_string()).unwrap();
+    std::fs::write(profile("owner"), json!({ "kind": "human", "passcode": admin.passcode }).to_string()).unwrap();
     std::fs::write(profile("unused-1"), "{}").unwrap();
+    // A username alone explains how to migrate. It names the old file only if it is there,
+    // and says the same about a person, a missing file and an account that does not exist.
+    let alone = |name: &str| {
+        let result = w.run(&["--as", name, "auth", "whoami"]);
+        assert_eq!((result.code, &result.err["error"]["code"]), (3, &json!("AUTH_REQUIRED")));
+        result.err["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let hint = alone("atlas-1");
+    assert!(hint.contains("lalia auth migrate --as atlas-1 --passcode-stdin"), "{hint}");
+    assert!(hint.contains(profile("atlas-1").to_str().unwrap()) && !hint.contains(&old.passcode));
+    let unknown = alone("nobody-1");
+    assert!(unknown.contains("auth migrate") && !unknown.contains("profiles"));
+    assert_eq!(alone("owner"), unknown.replace("nobody-1", "owner"));
+    assert_eq!(alone("unused-1"), unknown.replace("nobody-1", "unused-1"));
+    let early = w.run(&["--as", &format!("atlas-1:{}", old.passcode), "auth", "whoami"]);
+    assert_eq!(early.err["error"]["code"], "INVALID_CREDENTIALS");
+    assert!(early.err["error"]["hint"].as_str().unwrap().contains("auth migrate --as atlas-1"));
+
     let args = ["auth", "migrate", "--as", "atlas-1", "--passcode-stdin"];
     assert_eq!(w.feed(&args, "wrong passcode").code, 3);
     assert!(profile("atlas-1").exists());
