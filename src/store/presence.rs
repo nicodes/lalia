@@ -41,6 +41,8 @@ pub(super) struct Reading {
 pub(crate) struct Observation {
     reading: Reading,
     while_listening: Option<Reading>,
+    /// Only a listener that connected after this time counts for `while_listening`.
+    listener_after: Option<DateTime<Utc>>,
     /// Idle OpenCode sessions can outlive the client that was using them.
     pub inactive_after: Option<DateTime<Utc>>,
     commands: usize,
@@ -52,6 +54,7 @@ impl Observation {
         Self {
             reading: Reading { state, since: at, waiting_for: None, is_guess: false },
             while_listening: None,
+            listener_after: None,
             inactive_after: None,
             commands: 0,
             agents: 0,
@@ -81,8 +84,23 @@ impl Observation {
             .into_iter().flatten().collect::<Vec<_>>().join(", ")
     }
 
-    pub fn works(&self) -> bool {
-        self.reading.state == State::Working || self.reading.state == State::Waiting
+    /// The turn is open since `at`, but this is what the agent does. If it depends on a
+    /// listener, the agent works until that listener connects.
+    pub fn blocks(self, at: DateTime<Utc>, listener_after: Option<DateTime<Utc>>) -> Self {
+        if listener_after.is_none() {
+            return self;
+        }
+        Self {
+            while_listening: Some(self.reading),
+            listener_after,
+            commands: self.commands,
+            agents: self.agents,
+            ..Self::new(State::Working, at)
+        }
+    }
+
+    pub fn works(&self, listening_since: Option<DateTime<Utc>>) -> bool {
+        matches!(self.resolve(Utc::now(), listening_since).state, State::Working | State::Waiting)
     }
 
     /// Name the subagents only when an account is known for each of them.
@@ -108,11 +126,17 @@ impl Observation {
         }
     }
 
-    fn resolve(&self, now: DateTime<Utc>, listening: bool) -> Reading {
-        if listening && let Some(reading) = &self.while_listening {
-            return reading.clone();
+    fn resolve(&self, now: DateTime<Utc>, listening_since: Option<DateTime<Utc>>) -> Reading {
+        if let Some(since) = listening_since && let Some(reading) = &self.while_listening
+            && self.listener_after.is_none_or(|after| since > after)
+        {
+            let mut reading = reading.clone();
+            if self.listener_after.is_some() {
+                reading.since = reading.since.max(since);
+            }
+            return reading;
         }
-        if !listening && let Some(deadline) = self.inactive_after && now >= deadline {
+        if listening_since.is_none() && let Some(deadline) = self.inactive_after && now >= deadline {
             return Self::new(State::Offline, deadline).guess().reading;
         }
         self.reading.clone()
@@ -130,6 +154,18 @@ impl Store {
         self.announce(&mut live);
     }
 
+    /// The accounts that listen for notifications, and since when.
+    pub(crate) fn listening(&self) -> HashMap<i64, DateTime<Utc>> {
+        let mut result = HashMap::new();
+        for session in self.live().sessions.values() {
+            if let Some(since) = session.listening_since() {
+                let latest = result.entry(session.user).or_insert(since);
+                *latest = since.max(*latest);
+            }
+        }
+        result
+    }
+
     pub(super) fn reading(&self, user: i64) -> Option<Reading> {
         self.live().announced.get(&user).cloned()
     }
@@ -142,9 +178,9 @@ impl Store {
         let now = Utc::now();
         let mut signals = HashMap::new();
         for session in live.sessions.values() {
-            let (connected, listening, command): &mut (bool, bool, Option<_>) = signals.entry(session.user).or_default();
+            let (connected, listening, command): &mut (bool, Option<_>, Option<_>) = signals.entry(session.user).or_default();
             *connected |= session.connections > 0;
-            *listening |= session.listeners > 0;
+            *listening = (*listening).max(session.listening_since());
             if !session.web {
                 *command = (*command).max(session.command);
             }

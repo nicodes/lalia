@@ -108,8 +108,16 @@ struct Live {
     /// Held long polls and event streams.
     connections: usize,
     listeners: usize,
+    /// When the newest listener connected.
+    listened_at: Option<DateTime<Utc>>,
     web: bool,
     command: Option<Instant>,
+}
+
+impl Live {
+    fn listening_since(&self) -> Option<DateTime<Utc>> {
+        self.listened_at.filter(|_| self.listeners > 0)
+    }
 }
 
 #[derive(Default)]
@@ -462,7 +470,10 @@ impl Store {
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
-        entry.listeners += usize::from(!web);
+        if !web {
+            entry.listeners += 1;
+            entry.listened_at = Some(Utc::now());
+        }
         self.announce(&mut live);
     }
 

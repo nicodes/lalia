@@ -108,12 +108,13 @@ impl Monitor {
         self.logs.retain(|location, _| locations.contains(location));
         self.starts.retain(|location, _| locations.contains(location));
 
+        let listening = store.listening();
         let db = store.db();
         let mut changed = false;
         for (user, link, start, parent) in parents {
             changed |= resolve_parent(&db, user, link, &start, parent)?;
         }
-        name_children(&db, &mut observations)?;
+        name_children(&db, &mut observations, &listening)?;
         drop(db);
         store.observe_harnesses(observations);
         if changed {
@@ -123,13 +124,13 @@ impl Monitor {
     }
 }
 
-fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>) -> Res<()> {
+fn name_children(db: &Connection, observations: &mut HashMap<i64, Observation>, listening: &HashMap<i64, DateTime<Utc>>) -> Res<()> {
     let mut query = db.prepare("SELECT p.parent_id, u.id, u.name FROM agent_parents p JOIN users u ON u.id = p.user_id
         WHERE p.parent_id IS NOT NULL ORDER BY u.id")?;
     let mut names = HashMap::<i64, Vec<String>>::new();
     for row in query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))? {
         let (parent, child, name) = row?;
-        if observations.get(&child).is_some_and(Observation::works) {
+        if observations.get(&child).is_some_and(|child_state| child_state.works(listening.get(&child).copied())) {
             names.entry(parent).or_default().push(name);
         }
     }
@@ -456,6 +457,29 @@ mod tests {
         w.store.disconnect(&actor, false);
         assert_eq!(w.view(&observer, "child")["state"], "offline");
         w.store.disconnect(&actor, true);
+    }
+
+    #[test]
+    fn a_foreground_listener_ends_the_work_when_it_connects() {
+        let mut w = World::new();
+        let atlas = w.store.register("atlas", false).unwrap();
+        let observer = w.store.register("observer", false).unwrap();
+        let actor = w.store.authenticate(Some(&atlas.token)).unwrap();
+        let at = w.now;
+        w.owner("busy", true);
+        // An older listener in the background says nothing about this command.
+        w.store.connect(&actor, false);
+        let later = Utc::now() + Duration::milliseconds(50);
+        w.append(None, tool(later, "shell", "Bash", json!({ "command": "lalia message send demo \"$(make)\"; lalia wait | tail" })));
+        w.link(&atlas, None, at);
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "working", "the build runs");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        w.store.connect(&actor, false);
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
+        w.store.disconnect(&actor, false);
+        w.store.disconnect(&actor, false);
+        assert_eq!(w.view(&observer, "atlas")["state"], "working", "the rest of the command runs");
     }
 
     #[test]

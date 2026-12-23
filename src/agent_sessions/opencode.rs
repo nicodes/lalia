@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
-use super::claude::{Call, lalia_listener, millis};
+use super::claude::{Blocked, Call, lalia_listener, millis};
 use crate::files::open_at_read;
 use crate::store::presence::{Observation, State};
 use crate::transcripts::{known_id, small_json};
@@ -103,8 +103,8 @@ impl Server {
         (commands, children)
     }
 
-    /// Since when an open turn only waits, and for how many subagent calls.
-    fn blocked_turn(&self, session: &Value) -> Option<(DateTime<Utc>, usize)> {
+    /// Since when an open turn waits, and for what.
+    fn blocked_turn(&self, session: &Value) -> Option<(DateTime<Utc>, Blocked)> {
         let id = session["id"].as_str()?;
         blocked_step(&self.get(&format!("/api/session/{id}/message?type=assistant&order=desc&limit=1"))?["data"][0])
     }
@@ -119,12 +119,12 @@ impl Server {
             if at < self.registered_at - TimeDelta::seconds(5) {
                 return Observation::new(State::Offline, self.registered_at).guess();
             }
-            let Some((since, called)) = self.blocked_turn(session) else {
+            let Some((since, blocked)) = self.blocked_turn(session) else {
                 return Observation::new(State::Working, at);
             };
             // A subagent call can return before its child ends, so count the children.
             let (commands, children) = self.background(session, projected);
-            return Observation::resting(since.max(at), commands, children.max(called));
+            return Observation::resting(since.max(at), commands, children.max(blocked.agents)).blocks(at, blocked.listener_after);
         }
         let at = millis(&time["idle"]).or_else(|| millis(&time["created"])).unwrap_or(now);
         let (commands, children) = self.background(session, projected);
@@ -138,7 +138,7 @@ impl Server {
     }
 }
 
-fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, usize)> {
+fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, Blocked)> {
     // Before `streamed` the model still writes; after `completed` the next step starts.
     if step["time"]["streamed"].is_null() || !step["time"]["completed"].is_null() {
         return None;
@@ -147,17 +147,19 @@ fn blocked_step(step: &Value) -> Option<(DateTime<Utc>, usize)> {
     let calls = step["content"].as_array()?.iter()
         .filter(|part| part["type"] == "tool" && !matches!(part["state"]["status"].as_str(), Some("completed" | "error")))
         .map(|part| {
-            since = since.max(millis(&part["time"]["created"]));
+            let at = millis(&part["time"]["created"]);
+            since = since.max(at);
             match part["name"].as_str() {
                 Some("subagent") => Call::Agent,
                 // It pauses until a background job of the session ends.
-                Some("wait") => Call::Listener { only: true },
-                Some("shell") => part["state"]["input"]["command"].as_str().map_or(Call::Work, Call::shell),
+                Some("wait") => Call::Wait,
+                Some("shell") => part["state"]["input"]["command"].as_str().zip(at)
+                    .map_or(Call::Work, |(command, at)| Call::shell(command, at)),
                 _ => Call::Work,
             }
         }).collect::<Vec<_>>();
-    let agents = Call::blocked_on(calls.into_iter())?;
-    Some((since?, agents))
+    let blocked = Call::blocked_on(calls.into_iter())?;
+    Some((since?, blocked))
 }
 
 fn busy(session: &Value) -> bool {
@@ -189,13 +191,13 @@ mod tests {
         let call = |name: &str, status: &str, input: Value| json!({ "type": "tool", "id": "call", "name": name,
             "state": { "status": status, "input": input }, "time": { "created": at } });
         let step = |time: Value, content: &[Value]| blocked_step(&json!({ "type": "assistant", "time": time, "content": content }))
-            .map(|(since, agents)| (since.timestamp_millis(), agents));
+            .map(|(since, blocked)| (since.timestamp_millis(), blocked.agents, blocked.listener_after.is_some()));
         let open = json!({ "created": at, "streamed": at });
         let child = call("subagent", "running", json!({ "agent": "reviewer" }));
         let listen = call("shell", "running", json!({ "command": "lalia --as atlas wait" }));
         let build = |status| call("shell", status, json!({ "command": "make build" }));
-        assert_eq!(step(open.clone(), &[child.clone(), build("completed")]), Some((at, 1)));
-        assert_eq!(step(open.clone(), &[listen, call("wait", "running", json!({}))]), Some((at, 0)));
+        assert_eq!(step(open.clone(), &[child.clone(), build("completed")]), Some((at, 1, false)));
+        assert_eq!(step(open.clone(), &[listen, call("wait", "running", json!({}))]), Some((at, 0, true)));
         assert_eq!(step(open.clone(), &[child.clone(), build("running")]), None);
         assert_eq!(step(open, &[build("completed")]), None, "the results go back to the model");
         assert_eq!(step(json!({ "created": at }), std::slice::from_ref(&child)), None, "the model still writes");
