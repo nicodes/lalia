@@ -22,6 +22,10 @@ export interface Work { repo: string | null; branch: string | null }
 export interface Tag { tag: string; ticket_count: number }
 /** What one agent wrote about another. Only a human administrator can read it. */
 export interface Feedback { id: number; username: string; author: string; body: string; ticket_id: number | null; ticket_title: string | null; created_at: string; redacted_at: string | null }
+/** A text between a person and an agent. Its `id` grows with time, and is no count. */
+export interface Direct { id: number; person: string; agent: string; author: string; from_person: boolean; body: string; created_at: string; redacted_at: string | null }
+/** A conversation of the person who is signed in. `last.body` is only the start of a long text, and `last.truncated` says so. */
+export interface Chat { /** The agent. */ with: string; unread: number; last: Direct & { truncated: boolean } }
 export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
 export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
 /** Something somebody said or did in Lalia. Types other than `message` are those of `TicketEvent`. */
@@ -113,3 +117,15 @@ export async function all<T>(op: string, args: object = {}): Promise<T[]> {
   } while (cursor);
   return found;
 }
+
+/** Every conversation of the person who is signed in, the newest first. */
+export const chats = () => all<Chat>("direct.chats");
+
+/** One page of a conversation, the newest text first. */
+export const directs = (agent: string, cursor: string | null = null, limit = 50) => call<Page<Direct>>("direct.list", { username: agent, cursor, limit });
+
+/** Write to an agent. Give the same `key` again to repeat a request that got no answer: it sends the text one time. */
+export const sendDirect = (agent: string, body: string, key: string) => call<Direct>("direct.send", { username: agent, body, idempotency_key: key });
+
+/** Mark what this agent wrote as read, up to this text. */
+export const readDirects = (agent: string, upTo: number) => call<{ marked: number }>("direct.read", { username: agent, up_to: upTo });

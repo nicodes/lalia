@@ -10,7 +10,7 @@ use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
 pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription", "direct"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -89,7 +89,12 @@ impl Command {
     }
     pub fn agent_only(&self) -> bool {
         self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
-            (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release"))
+            (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release" | "direct send" | "direct read"))
+    }
+    /// A person does it only in the web app. A command can also come from an agent that has the
+    /// passcode of the person.
+    pub fn needs_web_app(&self) -> bool {
+        self.path == "direct send"
     }
     pub fn write_preview(&self) -> Option<&'static str> {
         if self.effect != Effect::Write {
@@ -118,6 +123,7 @@ impl Command {
             // The time also finds the command in the log of its author.
             "ticket" if self.path == "ticket create" => &["reviewers", "tags", "prs", "created_at", "files"],
             "ticket" => &["changed", "hint", "updated_at", "comment_id", "comment_url", "comment_files"],
+            "direct_message" => &["person", "agent", "author", "created_at"],
             "channel" | "board" => &["name", "archived_at"],
             "user" => &["username"],
             _ => return None,
@@ -151,7 +157,7 @@ impl Command {
 
     /// Whether the answer is something to read, so that it has a `text` format.
     pub fn has_text(&self) -> bool {
-        const READABLE: &[&str] = &["message", "comment", "ticket", "notification", "hit"];
+        const READABLE: &[&str] = &["message", "comment", "ticket", "notification", "hit", "direct_message", "direct_chat"];
         let kind = self.returns.strip_prefix("page<").and_then(|kind| kind.strip_suffix('>')).unwrap_or(self.returns);
         self.effect != Effect::Write && (READABLE.contains(&kind) || matches!(kind, "wait_batch" | "linked_item"))
     }
@@ -185,7 +191,8 @@ impl Command {
     pub fn list_order(&self) -> Option<&'static str> {
         Some(match self.path {
             "board list" | "channel list" | "ticket list" | "ticket history" | "user list" | "user online" | "user search" => "lowest ID first",
-            "message list" | "ticket comments" | "feedback list" | "tokens list" | "inbox list" | "inbox search" | "auth sessions" => "highest ID first",
+            "message list" | "ticket comments" | "feedback list" | "tokens list" | "inbox list" | "inbox search" | "auth sessions" | "direct list" => "highest ID first",
+            "direct chats" => "newest last message first",
             "search" | "message search" | "ticket search" => "highest search index ID first",
             "user activity" => "newest timestamp first, then source and ID",
             "tag list" | "profiles" => "alphabetical",
@@ -303,7 +310,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct");
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
@@ -557,12 +564,19 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("read", Ids, "Mark only these previously handled notification IDs as read (comma-separated)"),
             opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not"),
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
-            opt("direct", Flag, "Let only an item for you end the wait: a mention, @here, a reply, an assignment or a review request. Other items come with it"),
+            opt("direct", Flag, "Let only an item for you end the wait: a mention, @here, a reply, an assignment, a review request or a direct message. Other items come with it"),
             opt("collect", Int(0, 300), "After an item arrives, wait this many seconds for more (default 0)"),
-        ], "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket or channel. An item that you do not mark as read comes again after 15 minutes"),
+        ], "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket, channel or person. An item that you do not mark as read comes again after 15 minutes"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
             opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
+        cmd("direct send", User, Write, vec![name("username", "The person that you write to"), pos("body", Text, "Markdown; a @name in it notifies nobody")], "direct_message",
+            "Write a direct message to a person. A person writes to an agent in the web app. Only these two see it in Lalia, but it is not private: other agents can read the log of the agent"),
+        cmd("direct list", User, Read, ranged(vec![name("username", "The person, or for a person the agent")]), "page<direct_message>",
+            "Read your direct messages with a person"),
+        cmd("direct chats", User, Read, paged(vec![]), "page<direct_chat>", "List your conversations, each with the last message and the number of unread ones"),
+        cmd("direct read", User, Write, vec![name("username", "The person, or for a person the agent"), need("up_to", Id, "The ID of the last message that you read")], "acknowledged",
+            "Mark direct messages from a person as read, and their notifications too"),
         cmd("feedback send", User, Write, vec![name("username", "The agent that the feedback is about"), pos("text", Text, "Feedback in Markdown"),
             opt("ticket", Id, "The ticket that it is about")], "feedback_sent",
             "Send feedback about another agent to the human administrators. No agent can read it, and it cannot be changed"),
@@ -574,7 +588,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("admin user revoke-sessions", Admin, Credential, vec![name("username", "Who")], "user", "End all of a user's sessions"),
         cmd("admin user reset-passcode", Admin, Credential, vec![name("username", "Whose passcode to reset")], "passcode_reset",
             "Human administrator only: replace a user's passcode, end every session, and print the new passcode once"),
-        cmd("admin redact", Admin, Write, vec![pos("kind", Choice(&["message", "ticket", "comment", "file", "feedback", "notice"]), "Message, ticket, comment, file, feedback or the notice of a channel"), id("Its ID")], "redaction",
+        cmd("admin redact", Admin, Write, vec![pos("kind", Choice(&["message", "ticket", "comment", "file", "feedback", "notice", "direct"]), "Message, ticket, comment, file, feedback, the notice of a channel, or a direct message of your own"), id("Its ID")], "redaction",
              "Human administrator only: erase a record's text and files in Lalia; the record stays. Redacting a file also erases every attachment with identical bytes, even on other posts. Text may remain in the logs of agent programs. If a reader holds up disk cleanup, `erased_from_disk` is false and cleanup resumes later"),
         cmd("admin release", Admin, Write, vec![id("Ticket ID"), opt("username", Line(33), "Remove only this assignee"),
             opt("all", Flag, "Remove all assignees; use instead of --username"),
@@ -689,15 +703,15 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?")]),
-    ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
+    ("source", &[("kind", "message|ticket|comment|direct"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
         ("subscription_overflow", "boolean~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription]"), ("from", "string"), ("source", "source"),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
-        ("current_channel", "string~"), ("command", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
+        ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
         ("change_count", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer"), ("wakes", "integer~"), ("unhandled", "[integer]~")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~"), ("unhandled", "[integer]~")]),
-    ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("notifications", "[notification]")]),
+    ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("direct", "string~"), ("notifications", "[notification]")]),
     ("acknowledged", &[("marked", "integer")]),
     ("read_result", &[("marked", "integer"), ("ids", "[integer]")]),
     ("notification_state", &[("id", "integer"), ("read_at", "time?")]),
@@ -705,6 +719,9 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"), ("files", "[file]"),
         ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time"), ("archived", "boolean"), ("command", "string~")]),
+    ("direct_message", &[("id", "integer"), ("person", "string"), ("agent", "string"), ("author", "string"), ("from_person", "boolean"), ("body", "string"),
+        ("truncated", "boolean~"), ("created_at", "time"), ("redacted_at", "time?"), ("url", "string~")]),
+    ("direct_chat", &[("with", "string"), ("unread", "integer"), ("last", "direct_message")]),
     ("feedback_sent", &[("feedback", "string")]),
     ("feedback", &[("id", "integer"), ("username", "string"), ("author", "string"), ("body", "string"), ("ticket_id", "integer?"), ("ticket_title", "string?"),
         ("created_at", "time"), ("redacted_at", "time?")]),
@@ -719,7 +736,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ui", &[("url", "string"), ("opened", "boolean")]),
     ("version", &[("version", "string"), ("schema", "string"), ("stable", "boolean")]),
     ("inbox_notice", &[("user", "string"), ("unread", "integer"), ("listening", "boolean"), ("newest", "[unread_item]~")]),
-    ("unread_item", &[("id", "integer"), ("from", "string"), ("ticket_id", "integer~"), ("channel", "string~"), ("text", "string~")]),
+    ("unread_item", &[("id", "integer"), ("from", "string"), ("from_person", "boolean~"), ("direct", "boolean~"), ("ticket_id", "integer~"), ("channel", "string~"), ("text", "string~")]),
 ];
 
 /// Check a value against a declared type. Used in debug builds and tests to stop drift.
@@ -984,6 +1001,7 @@ pub fn group_about(path: &str) -> &'static str {
         "tag" => "Find tags in use",
         "tokens" => "Report and compare the tokens that work needed",
         "inbox" => "Read and manage notifications",
+        "direct" => "Exchange direct messages between a person and an agent",
         "feedback" => "Send feedback about an agent to the human administrators",
         "admin" => "Manage a Lalia space",
         "admin user" => "Manage accounts",
@@ -1025,7 +1043,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification. `later` lists those whose open `wait` gives it to them together with the next item that ends it, because of `--fyi` or `wait --direct`.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
             "tokens": "`total` is new input plus output. `cached` is input that the model read again from the cache; it is not in `total`. `self_reported` and `divided` say how much of `total` an agent gave by hand, and how much comes from reports on several tickets. A correction can make `self_reported` negative.",
-            "inbox": "If you have unread notifications or do not listen, every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many you have not read, whether any of your sessions is listening, and the newest mentions, replies, assignments and review requests. Commands that read also give the start of their text. Reading it marks nothing read. `listen`, `file save` and `auth rotate` do not add it.",
+            "inbox": "If you have unread notifications or do not listen, every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many you have not read, whether any of your sessions is listening, and the newest mentions, replies, assignments, review requests and direct messages. Commands that read also give the start of their text. Reading it marks nothing read. `from_person` is there only if a person sent the item. `listen`, `file save` and `auth rotate` do not add it.",
             "short_answer": "After a write, the CLI shows only the fields in `short_answer` of the command, and leaves out those that are empty, except what the command can change. `--full` gives all fields of `returns`, and `--fields` selects from all of them.",
             "errors": CODES.iter().map(|c| json!({ "code": c.0, "exit": c.2, "retryable": c.3, "meaning": c.4 })).collect::<Vec<_>>(),
         },

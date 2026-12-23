@@ -1,7 +1,7 @@
 use super::*;
 
 /// The reasons that mean this agent itself, also with `@here`.
-pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review"];
+pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct"];
 /// How long an item that `wait` gave to its agent does not end the next one. After that, the
 /// agent probably lost it, for example in a crash.
 const REPEAT_AFTER: TimeDelta = TimeDelta::minutes(15);
@@ -12,9 +12,10 @@ const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, f.name, n.source, n.c
       WHEN 'message' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' WHEN deleted_at IS NOT NULL THEN 'deleted'
           WHEN edited_at > n.created_at THEN 'edited' END FROM messages WHERE id = n.source_id)
       WHEN 'ticket' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM tickets WHERE id = n.source_id)
+      WHEN 'direct' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM direct_messages WHERE id = n.source_id)
       ELSE (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
     END,
-    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id)";
+    (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id), f.kind = 'human'";
 
 fn select(search: bool) -> String {
     let (snippet, join) = if search {
@@ -43,6 +44,9 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     });
     if let Some(fyi) = fyi {
         record["fyi"] = fyi;
+    }
+    if r.get(9)? {
+        record["from_person"] = true.into();
     }
     if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
         record["change_count"] = ids.into();
@@ -111,7 +115,7 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
             add_changes(ctx, row, &mut record)?;
         }
         if search && !full {
-            let (text, truncated) = search::excerpt(&row.get::<_, String>(9)?, record["content"].as_str().unwrap_or_default());
+            let (text, truncated) = search::excerpt(&row.get::<_, String>(10)?, record["content"].as_str().unwrap_or_default());
             record["content"] = text.into();
             record["truncated"] = truncated.into();
         }
@@ -131,11 +135,19 @@ pub fn count(ctx: &mut Ctx, _: &Args) -> Res<Value> {
         .map_err(Error::from)
 }
 
-/// Keep the inbox in step across every session of this identity.
-fn changed(ctx: &mut Ctx) {
-    let me = ctx.me.id;
-    ctx.events.push(Event { to: Some(me), body: json!({ "type": "inbox" }) });
-    ctx.emit(json!({ "type": "online" }));
+/// Change the read state of some notifications, and keep every session of this identity in step.
+/// The others see how much is unread, but without the direct messages.
+fn mark(ctx: &mut Ctx, update: &str, values: &[&dyn ToSql]) -> Res<usize> {
+    let public: Vec<bool> = ctx.tx.prepare_cached(&format!("{update} RETURNING source_kind <> 'direct'"))?
+        .query_map(values, |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if !public.is_empty() {
+        let me = ctx.me.id;
+        ctx.events.push(Event { to: Some(me), body: json!({ "type": "inbox" }) });
+    }
+    if public.contains(&true) {
+        ctx.emit(json!({ "type": "online" }));
+    }
+    Ok(public.len())
 }
 
 pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -147,9 +159,8 @@ pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     // The agent asks for it again, so the next `wait` gives it at once.
     ctx.tx.execute("DELETE FROM deliveries WHERE notification_id = ?1 AND notification_id IN (SELECT id FROM notifications WHERE user_id = ?2)", [args.id(), ctx.me.id])?;
-    if ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2 AND read_at IS NOT NULL", [args.id(), ctx.me.id])? > 0 {
-        changed(ctx);
-    }
+    let me = ctx.me.id;
+    mark(ctx, "UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2 AND read_at IS NOT NULL", &[&args.id(), &me])?;
     let notice = load(ctx, args.id())?;
     Ok(json!({ "id": notice["id"], "read_at": notice["read_at"] }))
 }
@@ -157,10 +168,8 @@ pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let newest = high_water(ctx)?;
     let up_to = args.opt_int("up_to").unwrap_or(newest).min(newest);
-    let marked = ctx.tx.execute("UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND id <= ?3 AND read_at IS NULL", params![ctx.now, ctx.me.id, up_to])?;
-    if marked > 0 {
-        changed(ctx);
-    }
+    let (now, me) = (ctx.now.clone(), ctx.me.id);
+    let marked = mark(ctx, "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND id <= ?3 AND read_at IS NULL", &[&now, &me, &up_to])?;
     Ok(json!({ "marked": marked, "up_to": up_to }))
 }
 
@@ -175,13 +184,9 @@ pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if let Some(id) = missing {
         return Err(not_found(format!("Notification {id}")));
     }
-    let marked = ctx.tx.execute(
-        "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND id IN (SELECT value FROM json_each(?3))",
-        params![ctx.now, ctx.me.id, ids],
-    )?;
-    if marked > 0 {
-        changed(ctx);
-    }
+    let (now, me) = (ctx.now.clone(), ctx.me.id);
+    let marked = mark(ctx, "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND id IN (SELECT value FROM json_each(?3))",
+        &[&now, &me, &ids])?;
     Ok(json!({ "marked": marked }))
 }
 
@@ -199,9 +204,9 @@ pub fn delivered(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 /// how the first line begins.
 pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
     let mut query = db.prepare_cached(
-        "SELECT n.id, f.name, n.source, n.content FROM notifications n JOIN users f ON f.id = n.from_id
+        "SELECT n.id, f.name, n.source, n.content, f.kind = 'human' FROM notifications n JOIN users f ON f.id = n.from_id
          WHERE n.user_id = ?1 AND n.read_at IS NULL
-           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review'))
+           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review', 'direct'))
          ORDER BY n.id DESC LIMIT 3")?;
     let mut rows = query.query([user])?;
     let mut newest = Vec::new();
@@ -211,7 +216,11 @@ pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
         match source["kind"].as_str() {
             Some("message") => item["channel"] = source["channel"].clone(),
             Some("ticket") => item["ticket_id"] = source["id"].clone(),
+            Some("direct") => item["direct"] = true.into(),
             _ => item["ticket_id"] = source["ticket_id"].clone(),
+        }
+        if row.get(4)? {
+            item["from_person"] = true.into();
         }
         if text {
             let content: String = row.get(3)?;

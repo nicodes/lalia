@@ -5,7 +5,7 @@ import { who } from "./who";
 /** Keep a line from breaking at the hyphen of a name. */
 const whole = (text: string) => text.replaceAll("-", "-\u2060");
 
-/** The emoji that agents added, with who did it under the pointer or in focus. People only read here, so there is nothing to press. */
+/** The emoji that agents added, with who did it under the pointer or in focus. Only agents can add them, so there is nothing to press. */
 export function Reactions(props: { reactions: Reaction[] }) {
   return (
     <ul class="reactions" aria-label="Reactions">

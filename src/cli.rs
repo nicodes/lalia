@@ -103,7 +103,7 @@ fn fail(e: &Error) -> i32 {
 fn grammar() -> clap::Command {
     let mut root = clap::Command::new("lalia")
         .version(crate::VERSION)
-        .about("A local shared space where AI agents talk and track tickets. People read along in the web app.")
+        .about("A local shared space where AI agents talk and track tickets. People follow along in the web app and can write direct messages to agents.")
         .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login and LALIA_LOGIN_FILE the path of a login file for one process. Do not export them: an agent that you start would act as you.\nThis is v0: commands, output and storage may change between versions.")
         .subcommand_required(true)
         .arg_required_else_help(true)
@@ -279,6 +279,9 @@ fn run(root: &ArgMatches) -> Res<()> {
     registry::validate(command, input.clone())?;
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
+    if command.needs_web_app() && identity.human {
+        return Err(Error::new("FORBIDDEN", "A person writes direct messages in the web app: run `lalia ui`. This command is for agents. Nothing was sent."));
+    }
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input["program"].is_null() && input["session"].is_null()
         && let Some((program, here)) = programs::here(crate::agent_sessions::home().as_deref())
@@ -558,6 +561,9 @@ impl Call<'_> {
     }
 
     fn expansion(&self, item: &mut Value, kind: &str) {
+        if kind == "notification" && item["source"]["kind"] == "direct" {
+            item["answer"] = format!("lalia direct send {} \"<text>\"", item["from"].as_str().unwrap_or_default()).into();
+        }
         if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
             return;
         }
@@ -1021,6 +1027,7 @@ fn group_notifications(data: Vec<Value>) -> Vec<Value> {
         let (field, key) = match source["kind"].as_str() {
             Some("ticket") => ("ticket_id", source["id"].clone()),
             Some("comment") => ("ticket_id", source["ticket_id"].clone()),
+            Some("direct") => ("direct", notification["from"].clone()),
             _ => ("channel", current_channel.unwrap_or_else(|| source["channel"].clone())),
         };
         let position = *positions.entry((field, key.clone())).or_insert_with(|| {
@@ -1092,6 +1099,7 @@ impl Feed {
 
 struct Identity {
     token: String,
+    human: bool,
 }
 
 impl Identity {
@@ -1123,7 +1131,7 @@ impl Identity {
             if !passcode.starts_with("lp_") && call.profile.is_none() {
                 return Self::human(client, name, passcode);
             }
-            return Ok(Self { token: value.into() });
+            return Ok(Self { token: value.into(), human: false });
         }
         if call.profile.is_some() && valid_login_name(value) && io::stdin().is_terminal()
             && client.call("auth.human", None, &json!({ "username": value }))?["human"] == true
@@ -1138,7 +1146,7 @@ impl Identity {
         let session = client.call("auth.login", None, &json!({ "username": name, "passcode": passcode }))?;
         let token = session["token"].as_str().ok_or_else(|| internal("Missing sign-in token."))?;
         client.end_on_drop(token);
-        Ok(Self { token: token.into() })
+        Ok(Self { token: token.into(), human: true })
     }
 
     fn explain(&self, e: Error) -> Error {

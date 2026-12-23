@@ -3,7 +3,7 @@ import { createEffect, createSignal, on, onCleanup } from "solid-js";
 import { createStore, reconcile, unwrap } from "solid-js/store";
 import { ApiError, token } from "./api";
 
-export interface Change { type: string; id?: number; channel_id?: number; board_id?: number; reaction?: boolean; username?: string }
+export interface Change { type: string; id?: number; channel_id?: number; board_id?: number; reaction?: boolean; username?: string; /** For `direct`: the agent of the conversation that has something new, or that this person read or redacted. */ with?: string }
 type Listener = (change: Change) => void;
 
 const listeners = new Set<Listener>();

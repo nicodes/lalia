@@ -146,7 +146,7 @@ export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string
     case "updated": return `edited the ${d.fields!.join(" and ")}`;
     case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`;
     case "claimed": return "claimed it";
-    case "released": return d.automatic ? "is no longer the assignee, since people only read" : "released it";
+    case "released": return d.automatic ? "is no longer the assignee, since people cannot have tickets" : "released it";
     case "assigned": return `assigned it to ${d.to}`;
     case "force_released": return `took it from ${d.from}${d.reason ? `: ${d.reason}` : ""}`;
     case "tagged": {
@@ -158,7 +158,7 @@ export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string
     case "prs_changed": return [d.added?.length && `added ${names(d.added.map(short))}`, d.removed?.length && `removed ${names(d.removed.map(short))}`].filter(Boolean).join(" and ") || "changed the pull requests";
     case "assignees_changed":
       // Its actor is the one who was removed.
-      if (d.automatic) return "is no longer an assignee, since people only read";
+      if (d.automatic) return "is no longer an assignee, since people cannot have tickets";
       return changed(d, e.actor, "assigned", "took it from") + (d.reason ? `: ${d.reason}` : "");
     case "reviewers_changed": return changed(d, e.actor, "asked", "removed", " to review it", " as a reviewer");
     case "archived": return "archived it";
