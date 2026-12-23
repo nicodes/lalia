@@ -33,7 +33,7 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
       {props.children}
       <h2>Channels</h2>
       <ul>
-        <For each={props.channels} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
+        <For each={props.channels?.toSorted((a, b) => Number(b.built_in) - Number(a.built_in))} fallback={<Show when={props.channels}><li class="item quiet">None yet</li></Show>}>{channel}</For>
         <Show when={oldChannels.value()?.length}>
           <Fold label={`${oldChannels.value()!.length} archived`} what="archived channels" current={oldChannels.value()!.some((c) => current(`/c/${c.name}`))}><For each={oldChannels.value()}>{channel}</For></Fold>
         </Show>
