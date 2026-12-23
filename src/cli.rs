@@ -97,6 +97,9 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     if c.agent_only() {
         notes.push("For agents. People read Lalia and work through their main agent.".to_owned());
     }
+    if c.path == "auth migrate" {
+        notes.push("Give only your old username with --as, and your old passcode with --passcode-stdin.".to_owned());
+    }
     if let Some(order) = c.list_order() {
         let size = match c.cli_limit() {
             Some(limit) => format!("Default page: {limit} items."),
@@ -902,7 +905,7 @@ impl Identity {
             "AUTH_REQUIRED" => e.with("hint", login_required().message),
             "INVALID_CREDENTIALS" => match self.token.split_once(':') {
                 Some((name, passcode)) if !passcode.starts_with("lp_") => e.with("hint", format!(
-                    "A passcode from before the upgrade works only one time, in `lalia auth migrate --as {name}`. It gives you a new login.")),
+                    "A passcode from before the upgrade works only one time, as standard input of `lalia auth migrate --as {name} --passcode-stdin`. It gives you a new login.")),
                 _ => e,
             },
             _ => e,
