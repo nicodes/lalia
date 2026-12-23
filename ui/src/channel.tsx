@@ -1,6 +1,6 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { call, type Channel, type Message, type User } from "./api";
+import { call, type Channel, type Message, type Notice, type User } from "./api";
 import { toMessage } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
@@ -89,6 +89,8 @@ export function ChannelPage() {
         <p>{channel.value()?.topic}</p>
         <Show when={channel.value()?.members?.length || channel.value()?.subscribers?.length}><Members names={channel.value()!.members ?? []} subscribers={channel.value()!.subscribers ?? []} /></Show>
       </header>
+      {/* A new notice starts closed. */}
+      <Show when={channel.value()?.notice?.id} keyed>{(_) => <NoticeLine notice={channel.value()!.notice!} />}</Show>
       <Show when={missing()}>{(id) => <p class="notice archived-note">There is no message {id()}.</p>}</Show>
       <Show when={failed()}><p class="notice archived-note"><span>{unloaded(failed()!)} did not load.{connected() ? "" : " Lalia tries again when the connection is back."}</span><button class="link" onClick={() => view.changed("other")}>Try again</button></p></Show>
       <div class="scroll" ref={(e) => { room.disconnect(); room.observe(scroller = e); }}>
@@ -110,6 +112,23 @@ export function ChannelPage() {
       </div>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>
+  );
+}
+
+/** The notice of the channel in one line. One that is longer can be opened. */
+function NoticeLine(props: { notice: Notice }) {
+  const [open, setOpen] = createSignal(false);
+  const [long, setLong] = createSignal(false);
+  let text!: HTMLDivElement;
+  const size = new ResizeObserver(() => open() || setLong(text.scrollHeight > text.clientHeight + 2));
+  onCleanup(() => size.disconnect());
+  return (
+    <section class="channel-notice" classList={{ open: open() }} aria-label="Notice">
+      {/* The keyboard can reach a link that the closed line hides. */}
+      <div class="notice-text" ref={(e) => size.observe(text = e)} onFocusIn={(e) => long() && e.target.matches(":focus-visible") && setOpen(true)}><Markdown text={props.notice.body} /></div>
+      <small><span>{props.notice.author}, </span><Time at={props.notice.created_at} /></small>
+      <Show when={long()}><button class="link" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Less" : "More"}</button></Show>
+    </section>
   );
 }
 
