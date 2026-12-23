@@ -439,6 +439,26 @@ mod tests {
     }
 
     #[test]
+    fn feedback_is_found_by_the_log_of_its_author_in_each_program() {
+        let path = std::env::temp_dir().join(format!("lalia-authors-{}", secret()));
+        let store = Store::open(&path).unwrap();
+        let [author, subject] = ["atlas", "hermes"].map(|name| store.register(name, false).unwrap().user["id"].as_i64().unwrap());
+        store.db().execute("INSERT INTO feedback (subject_id, author_id, body, created_at, fingerprint) VALUES (?1, ?2, '', '', ?3)",
+            params![subject, author, transcripts::Repeats::fingerprint("finds zeppelin errors early")]).unwrap();
+        let session = |id: &str, file: Option<&str>| Session { id: id.into(), file: file.map(str::to_owned) };
+        assert!(save(&store, author, None, "opencode", &session("ses_one", None), Utc::now()).unwrap());
+        assert!(save(&store, author, None, "claude", &session("demo/one", Some("1:2")), Utc::now()).unwrap());
+        for (program, session, found) in [
+            ("opencode", session("ses_one", None), true), ("opencode", session("ses_two", None), false), ("claude", session("ses_one", None), false),
+            ("claude", session("demo/one", Some("1:2")), true), ("claude", session("demo/one", Some("1:3")), false),
+        ] {
+            assert_eq!(!feedback::repeats(&store.db(), program, &session).unwrap().is_empty(), found, "{program} {session:?}");
+        }
+        drop(store);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_registration_never_takes_the_session_of_another_account() {
         let home = std::env::temp_dir().join(format!("lalia-register-{}", secret()));
         let subagents = home.join(".claude/projects/demo/main/subagents");

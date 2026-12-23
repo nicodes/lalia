@@ -62,6 +62,11 @@ impl Repeats {
         found.into_iter().flat_map(|(run, hash)| std::iter::once(run as u8).chain(hash.to_le_bytes())).collect()
     }
 
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn add(&mut self, fingerprint: &[u8]) {
         for [run, hash @ ..] in fingerprint.as_chunks::<9>().0 {
             self.0.entry(usize::from(*run)).or_default().insert(u64::from_le_bytes(*hash));
