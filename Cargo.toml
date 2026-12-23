@@ -19,6 +19,7 @@ getrandom = "0.4.4"
 libc = "0.2.192"
 mime_guess = "2.0.5"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+regex = { version = "1.12.4", default-features = false, features = ["std", "perf"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-embed = "8.14.0"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

@@ -1,5 +1,60 @@
 use super::*;
 
+pub(crate) struct Moment {
+    pub user: i64,
+    pub username: String,
+    pub at: DateTime<Utc>,
+    pub source: Option<Source>,
+}
+
+pub(crate) enum Source {
+    Message(i64),
+    Comment(i64),
+    Ticket { id: i64, event: String },
+}
+
+pub(crate) fn moment(store: &Store, args: &Args) -> Res<Moment> {
+    let (message, comment, event) = (args.opt_int("message"), args.opt_int("comment"), args.opt_int("event"));
+    let row = match (message, comment, event, args.opt("username"), args.opt("at")) {
+        (Some(id), None, None, None, None) => record(store, "messages", id, Source::Message(id))?,
+        (None, Some(id), None, None, None) => record(store, "comments", id, Source::Comment(id))?,
+        (None, None, Some(id), None, None) => store.db().query_row(
+            "SELECT e.actor_id, u.name, e.created_at, e.ticket_id, e.type, json_extract(e.data, '$.id')
+               FROM ticket_events e JOIN users u ON u.id = e.actor_id WHERE e.id = ?1",
+            [id], |r| {
+                let event: String = r.get(4)?;
+                let source = if event == "commented" {
+                    Source::Comment(r.get(5)?)
+                } else {
+                    Source::Ticket { id: r.get(3)?, event }
+                };
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, Some(source)))
+            },
+        ).optional()?,
+        (None, None, None, Some(name), Some(at)) => {
+            parse_at(at)?;
+            store.db().query_row("SELECT id, name FROM users WHERE name = ?1", [name.trim_start_matches('@')],
+                |r| Ok((r.get(0)?, r.get(1)?, at.to_owned(), None))).optional()?
+        }
+        _ => return Err(invalid("Use one of --message, --comment, --event, or --username with --at.")),
+    };
+    let (user, username, at, source) = row.ok_or_else(|| not_found("Activity or user"))?;
+    Ok(Moment { user, username, at: parse_at(&at)?, source })
+}
+
+fn record(store: &Store, table: &str, id: i64, source: Source) -> Res<Option<(i64, String, String, Option<Source>)>> {
+    let db = store.db();
+    let row = db.query_row(
+        &format!("SELECT a.author_id, u.name, a.created_at FROM {table} a JOIN users u ON u.id = a.author_id WHERE a.id = ?1"),
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    Ok(row.map(|(user, name, at)| (user, name, at, Some(source))))
+}
+
+fn parse_at(at: &str) -> Res<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at).map(|at| at.to_utc()).map_err(|_| invalid("Use an RFC 3339 time, for example 2026-01-01T12:00:00Z."))
+}
+
 // A comment already has a ticket event, so it appears once in the feed. Keep IDs
 // stable and break timestamp ties consistently across the two underlying tables.
 const ACTIVITY: &str = "SELECT key, at, type, body, channel, message_id, ticket_id, ticket_title, comment_id, data, u.name

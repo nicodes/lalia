@@ -9,10 +9,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::error::{Error, Res, invalid, not_found};
+use crate::error::{Error, Res, not_found};
 use crate::registry;
+use crate::registry::Args;
+use crate::store::activity;
 use crate::store::{Store, secret, stamp};
-use crate::transcripts::{self, Location};
+use crate::transcripts::{self, Location, Outline};
 
 // Give the harness a fixed window to append the result and any delayed projections.
 // Do not make any transcript readable under this binding until the window closes.
@@ -26,15 +28,24 @@ struct Pending {
     session: i64,
 }
 
+#[derive(PartialEq, Eq)]
 struct Link {
     id: String,
     linked_at: String,
     location: Location,
 }
 
+impl Link {
+    fn json(&self) -> Value {
+        json!({ "id": self.id, "harness": "claude", "session": transcripts::safe_label(&self.location.session),
+            "subagent": self.location.subagent.as_deref().map(transcripts::safe_label), "linked_at": self.linked_at })
+    }
+}
+
 pub(crate) struct Sessions {
     home: Option<PathBuf>,
     pending: Mutex<HashMap<i64, Pending>>,
+    looking: Mutex<()>,
 }
 
 impl Sessions {
@@ -42,6 +53,7 @@ impl Sessions {
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()),
             pending: Mutex::default(),
+            looking: Mutex::default(),
         }
     }
 
@@ -62,48 +74,114 @@ impl Sessions {
             });
             return Ok(json!({ "link_code": code }));
         }
-        if !actor.human || !actor.admin {
-            return Err(Error::new("FORBIDDEN", "Only a human administrator can access session transcripts."));
+        if (op == "session.unlink" && !(actor.human && actor.admin)) || (actor.human && !actor.admin) {
+            return Err(Error::new("FORBIDDEN", "Agents and human administrators can read transcripts. Only a human administrator can unlink them."));
         }
         let args = registry::validate(command, input)?.args;
+        if op == "session.around" {
+            return self.around(store, &actor.name, &args);
+        }
         let username = args.str("username").trim_start_matches('@');
         let user: i64 = store.db().query_row("SELECT id FROM users WHERE name = ?1 AND kind = 'agent'", [username], |r| r.get(0))
             .optional()?.ok_or_else(|| not_found("Agent"))?;
-        let link = load(store, user)?;
         if op == "session.view" {
-            let Some(link) = link else { return Ok(json!({ "link": null, "state": "missing" })) };
+            let Some(link) = load(store, user, None)? else { return Ok(json!({ "link": null, "state": "missing" })) };
             let present = self.home.as_ref().is_some_and(|home| link.location.open(home).is_ok());
             return Ok(json!({
-                "link": { "id": link.id, "harness": "claude", "session": link.location.session, "subagent": link.location.subagent, "linked_at": link.linked_at },
+                "link": link.json(),
                 "state": if present { "ok" } else { "missing" },
             }));
         }
-        let link = link.filter(|link| link.id == args.str("link_id")).ok_or_else(changed)?;
+        let link = load(store, user, Some(args.str("link_id")))?.ok_or_else(changed)?;
         if op == "session.unlink" {
             let mut pending = self.pending.lock().expect("session links mutex");
-            if store.db().execute("DELETE FROM transcript_links WHERE user_id = ?1 AND link_id = ?2", params![user, link.id])? != 1 {
+            // Re-linking the same file records another link. Unlink all pointers
+            // to that file for this account so an older pointer cannot expose it.
+            if store.db().execute("DELETE FROM transcript_links WHERE user_id = ?1 AND device = ?2 AND inode = ?3",
+                params![user, link.location.device, link.location.inode])? == 0 {
                 return Err(changed());
             }
             pending.remove(&user);
             return Ok(json!({ "unlinked": true }));
         }
         let mut file = self.home.as_ref().and_then(|home| link.location.open(home).ok()).ok_or_else(|| not_found("Transcript"))?;
+        let outline = Outline { args: &args, viewer: &actor.name, username, link_id: &link.id };
         let answer = match op {
-            "session.read" => {
-                let (before, after) = (args.opt("before"), args.opt("after"));
-                if before.is_some() && after.is_some() {
-                    return Err(invalid("Use either before or after, not both."));
-                }
-                transcripts::read(&mut file, before, after, args.opt_int("limit").unwrap_or(30) as usize)
-            }
-            "session.entry" => transcripts::entry(&mut file, args.str("id")),
+            "session.read" => transcripts::read(&mut file, &outline),
+            "session.entry" => transcripts::entry(&mut file, &outline),
             _ => Err(not_found("Session operation")),
         }?;
-        // A replacement or unlink during the file read invalidates this page.
-        if !load(store, user)?.is_some_and(|current| current.id == link.id) {
+        if load(store, user, Some(&link.id))?.is_none() {
             return Err(changed());
         }
         Ok(answer)
+    }
+
+    fn around(&self, store: &Store, viewer: &str, args: &Args) -> Res<Value> {
+        let moment = activity::moment(store, args)?;
+        let reply = |state: &str, reason: Option<&str>, link: Option<&Link>, page: Option<Value>, candidates: Vec<Value>, next: Option<&str>| {
+            json!({ "username": moment.username, "at": stamp(moment.at), "state": state, "reason": reason,
+                "link": link.map(Link::json), "page": page, "candidates": candidates, "next_candidate": next })
+        };
+        let missing = |reason| Ok(reply("missing", Some(reason), None, None, vec![], None));
+        let Some(home) = &self.home else { return missing("The daemon has no transcript home.") };
+        // Only one whole-file lookup at a time; tail reads and ordinary commands
+        // keep running on separate blocking workers without this lock.
+        let _scan = self.looking.try_lock().map_err(|_| Error::new("CONFLICT", "A transcript time lookup is running. Try again shortly."))?;
+        let explicit = args.opt("link_id");
+        let links = list(store, moment.user, explicit)?;
+        if explicit.is_some() && links.is_empty() {
+            return Err(changed());
+        }
+        let mut unavailable = HashSet::new();
+        let mut covering = Vec::new();
+        let mut seen = HashSet::new();
+        for link in &links {
+            let identity = (link.location.device, link.location.inode);
+            if seen.contains(&identity) {
+                continue;
+            }
+            let Ok(mut file) = link.location.open(home) else {
+                unavailable.insert(identity);
+                continue;
+            };
+            seen.insert(identity);
+            unavailable.remove(&identity);
+            if let Some(anchor) = transcripts::locate(&mut file, &moment)? {
+                covering.push((link, anchor));
+            }
+        }
+        if list(store, moment.user, explicit)? != links {
+            return Err(changed());
+        }
+        let unavailable = !unavailable.is_empty();
+        if covering.is_empty() {
+            return missing(if unavailable { "A linked transcript file is gone or unavailable." }
+                else { "No linked session covers this time." });
+        }
+        let mut confirmed = covering.iter().filter(|(_, anchor)| anchor.confirmed);
+        let unique_match = confirmed.next().filter(|_| confirmed.next().is_none());
+        let selected = unique_match.or_else(|| (covering.len() == 1 && !unavailable).then(|| &covering[0]));
+        if let Some((link, anchor)) = selected {
+            let mut file = link.location.open(home).map_err(|_| not_found("Transcript"))?;
+            let outline = Outline { args, viewer, username: &moment.username, link_id: &link.id };
+            let page = transcripts::around(&mut file, *anchor, &outline)?;
+            if load(store, moment.user, Some(&link.id))?.is_none() {
+                return Err(changed());
+            }
+            return Ok(reply("ok", None, Some(link), Some(page), vec![], None));
+        }
+        let start = if let Some(after) = args.opt("candidate_after") {
+            covering.iter().position(|(link, _)| link.id == after).ok_or_else(changed)? + 1
+        } else {
+            0
+        };
+        let end = (start + 16).min(covering.len());
+        let candidates = covering[start..end].iter().map(|(link, _)| link.json()).collect();
+        let next = (end < covering.len()).then(|| covering[end - 1].0.id.as_str());
+        let reason = if unavailable { "A linked log is unavailable. Choose a candidate to inspect it." }
+            else { "More than one session covers this time. Choose a candidate with --link-id." };
+        Ok(reply("ambiguous", Some(reason), None, None, candidates, next))
     }
 
     pub fn scan(&self, store: &Store) -> Res<()> {
@@ -156,10 +234,7 @@ impl Sessions {
                     "INSERT INTO transcript_links (user_id, link_id, project, session, subagent, device, inode, linked_at)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
                        WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
-                                     WHERE s.id = ?9 AND u.id = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL)
-                     ON CONFLICT(user_id) DO UPDATE SET link_id = excluded.link_id, project = excluded.project,
-                       session = excluded.session, subagent = excluded.subagent, device = excluded.device,
-                       inode = excluded.inode, linked_at = excluded.linked_at",
+                                      WHERE s.id = ?9 AND u.id = ?1 AND s.revoked_at IS NULL AND u.suspended_at IS NULL)",
                     params![user, secret(), location.project, location.session, location.subagent,
                         location.device, location.inode, stamp(Utc::now()), request.session],
                 )?;
@@ -174,14 +249,28 @@ fn changed() -> Error {
     Error::new("CONFLICT", "The linked session changed. Reload the session link.")
 }
 
-fn load(store: &Store, user: i64) -> Res<Option<Link>> {
+fn load(store: &Store, user: i64, id: Option<&str>) -> Res<Option<Link>> {
     Ok(store.db().query_row(
-        "SELECT link_id, linked_at, project, session, subagent, device, inode FROM transcript_links WHERE user_id = ?1",
-        [user], |r| Ok(Link {
-            id: r.get(0)?, linked_at: r.get(1)?,
-            location: Location { project: r.get(2)?, session: r.get(3)?, subagent: r.get(4)?, device: r.get(5)?, inode: r.get(6)? },
-        }),
-    ).optional()?)
+        "SELECT link_id, linked_at, project, session, subagent, device, inode
+         FROM transcript_links WHERE user_id = ?1 AND (?2 IS NULL OR link_id = ?2)
+         ORDER BY linked_at DESC, rowid DESC LIMIT 1",
+        params![user, id], link_row).optional()?)
+}
+
+fn list(store: &Store, user: i64, id: Option<&str>) -> Res<Vec<Link>> {
+    let db = store.db();
+    let mut query = db.prepare("SELECT link_id, linked_at, project, session, subagent, device, inode
+        FROM transcript_links WHERE user_id = ?1 AND (?2 IS NULL OR link_id = ?2)
+        ORDER BY linked_at DESC, rowid DESC")?;
+    let links = query.query_map(params![user, id], link_row)?;
+    Ok(links.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Link> {
+    Ok(Link {
+        id: r.get(0)?, linked_at: r.get(1)?,
+        location: Location { project: r.get(2)?, session: r.get(3)?, subagent: r.get(4)?, device: r.get(5)?, inode: r.get(6)? },
+    })
 }
 
 #[cfg(test)]
@@ -198,7 +287,7 @@ mod tests {
         let store = Store::open(&home.join("store.db")).unwrap();
         let registration = store.register("atlas", false).unwrap();
         let user = registration.user["id"].as_i64().unwrap();
-        let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default() };
+        let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default(), looking: Mutex::default() };
         let code = sessions.call(&store, Some(&registration.token), "session.link", json!({})).unwrap();
         let issued = sessions.pending.lock().unwrap()[&user].issued;
         let record = |at, block| json!({
@@ -212,15 +301,93 @@ mod tests {
         let child = subagents.join("agent-child.jsonl");
         fs::write(&parent, format!("{}\n", result(issued + TimeDelta::seconds(1)))).unwrap();
         sessions.scan_due(&store, issued + TimeDelta::seconds(7)).unwrap();
-        assert!(load(&store, user).unwrap().is_none(), "the early parent result is not published");
+        assert!(load(&store, user, None).unwrap().is_none(), "the early parent result is not published");
         assert!(sessions.pending.lock().unwrap().contains_key(&user));
         fs::write(&child, format!("{}\n", result(issued + TimeDelta::seconds(9)))).unwrap();
         sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
-        assert!(load(&store, user).unwrap().is_none());
+        assert!(load(&store, user, None).unwrap().is_none());
         assert!(!sessions.pending.lock().unwrap().contains_key(&user));
         fs::remove_file(parent).unwrap();
         sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
-        assert!(load(&store, user).unwrap().is_none(), "an ambiguous code cannot later be replayed");
+        assert!(load(&store, user, None).unwrap().is_none(), "an ambiguous code cannot later be replayed");
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn context_uses_historical_links_and_resolves_overlaps_by_the_record() {
+        let home = std::env::temp_dir().join(format!("lalia-history-{}", secret()));
+        let project = home.join(".claude/projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        let store = Store::open(&home.join("store.db")).unwrap();
+        let owner = store.bootstrap("owner").unwrap().unwrap();
+        let author = store.register_role("atlas").unwrap();
+        let reader = store.register_role("reader").unwrap();
+        let user = author.user["id"].as_i64().unwrap();
+        let sessions = Sessions { home: Some(home.clone()), pending: Mutex::default(), looking: Mutex::default() };
+        let write = |op, args| store.call(op, Some(&author.token), args).unwrap();
+        write("channel.create", json!({ "name": "demo" }));
+        write("board.create", json!({ "name": "Example" }));
+        let ticket = write("ticket.create", json!({ "board": "Example", "title": "Do the work" }));
+        let comment = write("ticket.comment", json!({ "id": ticket["id"], "body": "First comment" }));
+        let event = write("ticket.history", json!({ "id": ticket["id"] }))["data"][0]["id"].clone();
+        let message = write("message.send", json!({ "channel": "demo", "body": "A finished task" }));
+        let at = DateTime::parse_from_rfc3339(message["created_at"].as_str().unwrap()).unwrap().to_utc();
+        let assistant = |at, content| json!({ "type": "assistant", "timestamp": stamp(at), "message": { "content": content } });
+        let result = |at, id, output| json!({ "type": "user", "timestamp": stamp(at), "message": { "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": output }
+        ] } });
+        let earlier = at - TimeDelta::seconds(20);
+        let later = at + TimeDelta::seconds(20);
+        let link = |name, records: &[Value]| {
+            let code = sessions.call(&store, Some(&author.token), "session.link", json!({})).unwrap();
+            let issued = sessions.pending.lock().unwrap()[&user].issued;
+            let path = project.join(format!("{name}.jsonl"));
+            let mut data = records.iter().map(Value::to_string).collect::<Vec<_>>();
+            data.push(result(issued, "link", code.to_string()).to_string());
+            fs::write(path, data.join("\n") + "\n").unwrap();
+            sessions.scan_due(&store, issued + DISCOVERY_WINDOW).unwrap();
+            let linked = load(&store, user, None).unwrap().unwrap();
+            assert_eq!(linked.location.session, name);
+            linked.id
+        };
+        let old = link("old", &[
+            assistant(later, json!("last by time")),
+            // Real projected results can be appended before their call records.
+            result(at, "toolu_oc1", message.to_string()),
+            assistant(at, json!([{
+                "type": "tool_use", "name": "mcp__opencode__action", "id": "toolu_oc1",
+                "input": { "action": "shell lalia --as atlas-1 message send demo 'A finished task'" },
+            }])),
+            assistant(earlier, json!("old note")),
+        ]);
+        let new = link("new", &[
+            assistant(earlier, json!("new note")),
+            result(at, "not-a-call", message.to_string()),
+            assistant(later, json!("new latest")),
+        ]);
+        store.call("admin.user.suspend", Some(&owner.token), json!({ "username": "atlas-1" })).unwrap();
+        let around = |args| sessions.call(&store, Some(&reader.token), "session.around", args).unwrap();
+        let match_by_message = around(json!({ "message": message["id"], "limit": 2 }));
+        assert_eq!(match_by_message["link"]["id"], old);
+        assert_eq!(match_by_message["page"]["data"][1]["kind"], "result");
+        for args in [
+            json!({ "comment": comment["id"] }),
+            json!({ "event": event }),
+            json!({ "username": "atlas-1", "at": stamp(at) }),
+        ] {
+            let answer = around(args);
+            assert_eq!(answer["state"], "ambiguous");
+            assert_eq!(answer["candidates"].as_array().unwrap().len(), 2);
+        }
+        let chosen = around(json!({ "username": "atlas-1", "at": stamp(at), "link_id": new, "kind": "text", "text": "note" }));
+        assert_eq!(chosen["link"]["id"], new);
+        assert_eq!(chosen["page"]["data"].as_array().unwrap().len(), 1);
+        assert_eq!(chosen["page"]["data"][0]["text"], "new note");
+        assert_eq!(around(json!({ "username": "atlas-1", "at": stamp(earlier - TimeDelta::seconds(1)) }))["state"], "missing");
+        fs::remove_file(project.join("old.jsonl")).unwrap();
+        assert_eq!(around(json!({ "message": message["id"], "link_id": old }))["state"], "missing");
+        assert_eq!(around(json!({ "message": message["id"] }))["state"], "ambiguous");
         drop(store);
         fs::remove_dir_all(home).unwrap();
     }
