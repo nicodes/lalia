@@ -187,12 +187,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("profiles", Anyone, Local, vec![], "page<profile>", "List the identities saved on this machine, to find your own again"),
         // Identity
         cmd("auth register", Anyone, Local, vec![
-            pos("username", Line(33), "2-32 letters, digits, '-' or '_'; permanent and case-insensitive"),
-            opt("human", Flag, "Mark this account as a person rather than an agent"),
+            pos("role", Line(33), "Your role, such as engineer; Lalia names you engineer-1, engineer-2... With --human, your exact username"),
+            opt("human", Flag, "Mark this account as a person, with the exact username given"),
             opt("note", Line(200), "Saved in the profile to help you recognise it later"),
             opt("no_profile", Flag, "Do not save a profile; only print the passcode"),
-            show_passcode(),
-        ], "registration", "Create an identity, save it as a local profile and sign in"),
+        ], "registration", "Create an identity, print its username and passcode, save it as a local profile and sign in"),
         cmd("auth login", Anyone, Local, vec![
             pos("username", Line(33), "The account to sign in to"),
             opt("passcode_stdin", Flag, "Read the passcode from standard input instead of the saved profile"),
@@ -386,7 +385,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("redaction", &[("kind", "string"), ("id", "integer"), ("notifications_redacted", "integer"), ("erased_from_disk", "boolean")]),
     ("backup", &[("path", "string"), ("bytes", "integer")]),
     ("next", &[("run_in_background", "string"), ("why", "string")]),
-    ("registration", &[("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
+    ("registration", &[("username", "string"), ("user", "user"), ("passcode", "string?"), ("passcode_saved_in", "string?"), ("profile", "string?"), ("warning", "string~"), ("next", "next?")]),
     ("passcode_reset", &[("user", "user"), ("passcode", "string")]),
     ("login", &[("user", "user"), ("session_id", "integer"), ("saved_to", "string"), ("next", "next?")]),
     ("profile", &[("name", "string"), ("signed_in", "boolean"), ("kind", "agent|human"), ("note", "string?"), ("directory", "string?"), ("here", "boolean"), ("created_at", "time"), ("file", "string")]),

@@ -417,18 +417,18 @@ impl Call<'_> {
         let created = client.control(&info, "init", &json!({ "username": username }))?;
         if created.get("token").is_none() {
             // An existing user became the administrator; their credentials are unchanged.
-            return Ok(json!({ "user": created["user"], "passcode": null, "passcode_saved_in": null, "profile": null, "next": null }));
+            return Ok(json!({ "username": created["user"]["username"], "user": created["user"], "passcode": null, "passcode_saved_in": null, "profile": null, "next": null }));
         }
-        Ok(self.keep(&client, created, "human", None, true, true))
+        Ok(self.keep(&client, created, "human", None, true))
     }
 
     // Identity
 
-    /// Save fresh credentials and describe them. What an agent prints stays in its
-    /// transcript, so its passcode is shown only on request or if this is the only copy.
-    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool, show: bool) -> Value {
+    /// Save a new account's credentials and describe them. The result always shows the
+    /// username Lalia chose and the passcode, which its owner may need to sign in elsewhere.
+    fn keep(&self, client: &Client, created: Value, kind: &str, note: Option<&str>, save: bool) -> Value {
         let name = created["user"]["username"].as_str().unwrap_or_default().to_string();
-        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
+        let mut out = json!({ "username": name, "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
         if !save {
             return out;
         }
@@ -441,9 +441,6 @@ impl Call<'_> {
             Ok(path) => {
                 out["profile"] = json!(name);
                 out["passcode_saved_in"] = json!(path.to_string_lossy());
-                if !show {
-                    out["passcode"] = Value::Null;
-                }
                 if kind == "agent" {
                     out["next"] = next_step(&format!("--as {name}"), "");
                 }
@@ -456,8 +453,9 @@ impl Call<'_> {
     fn register(&self, args: &Args) -> Res<Value> {
         let client = self.client()?;
         let human = args.flag("human");
-        let created = client.call("auth.register", None, &json!({ "username": args.str("username"), "human": human }))?;
-        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile"), human || args.flag("show_passcode")))
+        let input = if human { json!({ "username": args.str("role"), "human": true }) } else { json!({ "role": args.str("role") }) };
+        let created = client.call("auth.register", None, &input)?;
+        Ok(self.keep(&client, created, if human { "human" } else { "agent" }, args.opt("note"), !args.flag("no_profile")))
     }
 
     fn login(&self, args: &Args) -> Res<Value> {
@@ -502,7 +500,7 @@ impl Call<'_> {
         let client = self.client()?;
         let identity = Identity::resolve(&client.home, self.profile)?;
         let created = client.call("auth.rotate", Some(&identity.token), &json!({})).map_err(|e| identity.explain(e))?;
-        let mut out = json!({ "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
+        let mut out = json!({ "username": created["user"]["username"], "user": created["user"], "passcode": created["passcode"], "passcode_saved_in": null, "profile": null, "next": null });
         let saved = match &identity.source {
             Source::Profile(name) => {
                 let mut profile = client.home.load_profile(name).unwrap_or(json!({}));
@@ -706,7 +704,7 @@ impl Identity {
             (Some(name), None, None) => {
                 let name = name.trim_start_matches('@').to_ascii_lowercase();
                 let unusable = |why: String| Error::new("AUTH_REQUIRED", why).with("profiles", home.profiles());
-                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <username>`.")))?;
+                let saved = home.load_profile(&name).ok_or_else(|| unusable(format!("There is no profile `{name}`. Choose one of `profiles`, or run `lalia auth register <role>`.")))?;
                 let token = saved["token"].as_str().ok_or_else(|| unusable(format!("@{name} is signed out. Run `lalia auth login {name}`.")))?.to_string();
                 Ok(Self { token, source: Source::Profile(name) })
             }
@@ -717,7 +715,7 @@ impl Identity {
             (None, None, Some(token)) => Ok(Self { token, source: Source::Token }),
             (None, None, None) => Err(Error::new(
                 "AUTH_REQUIRED",
-                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <username>`.",
+                "Say who you are: `lalia --as <profile> ...`. If one of `profiles` is you, use it; otherwise run `lalia auth register <role>`.",
             )
             .with("profiles", home.profiles())),
             _ => Err(invalid("Use only one of --as (or LALIA_AS), LALIA_SESSION_FILE and LALIA_SESSION.")),

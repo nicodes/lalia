@@ -6,6 +6,10 @@ use super::*;
 /// Handles that would read as addressing everyone, which v0 does not support.
 const RESERVED: &[&str] = &["all", "everyone", "channel", "here", "agents", "humans"];
 
+/// An agent's username is its role, `-` and a number of at most this many digits.
+const NUMBER_DIGITS: usize = 7;
+const MAX_ROLE: usize = crate::mentions::MAX_NAME - 1 - NUMBER_DIGITS;
+
 /// A fresh identity or fresh credentials. The only values that ever carry secrets.
 pub struct Registration {
     pub user: Value,
@@ -63,6 +67,39 @@ fn no_administrator(db: &Connection) -> Res<()> {
     }
 }
 
+fn username(name: &str) -> Res<String> {
+    let name = name.trim_start_matches('@').to_ascii_lowercase();
+    let valid = (2..=crate::mentions::MAX_NAME).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+    if !valid || RESERVED.contains(&name.as_str()) {
+        return Err(invalid("A username is 2-32 letters, digits, '-' or '_', starts and ends with a letter or digit, and does not address everyone.").with("argument", "username"));
+    }
+    Ok(name)
+}
+
+/// One above every number the role has had, whoever holds it. Lalia never makes a number
+/// with a leading zero or more than NUMBER_DIGITS digits, so names like that do not count.
+fn next_name(tx: &Connection, role: &str) -> Res<String> {
+    let prefix = format!("{role}-");
+    // Not LIKE: `_` is a wildcard there.
+    let mut statement = tx.prepare("SELECT substr(name, ?1 + 1) FROM users WHERE substr(name, 1, ?1) = ?2")?;
+    let rows = statement.query_map(params![prefix.len() as i64, prefix], |r| r.get::<_, String>(0))?;
+    let mut top = 0;
+    for number in rows {
+        let number = number?;
+        if number.len() <= NUMBER_DIGITS && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()) {
+            top = top.max(number.parse::<u64>().unwrap_or(0));
+        }
+    }
+    let next = (top + 1).to_string();
+    if next.len() > NUMBER_DIGITS {
+        return Err(Error::new("CONFLICT", format!("The role `{role}` has used every number. Choose another role.")).with("argument", "role"));
+    }
+    Ok(prefix + &next)
+}
+
 fn revoke_rows(tx: &Connection, user: i64, only: Option<i64>) -> Res<Vec<i64>> {
     let mut statement = tx.prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL AND (?3 IS NULL OR id = ?3) RETURNING id")?;
     Ok(statement.query_map(params![stamp(Utc::now()), user, only], |r| r.get(0))?.collect::<Result<_, _>>()?)
@@ -81,8 +118,25 @@ pub(super) fn sessions_changed() -> Value {
 }
 
 impl Store {
+    /// An account with this exact username: for people, and for tests.
     pub fn register(&self, name: &str, human: bool) -> Res<Registration> {
-        self.create(name, human, false)
+        let name = username(name)?;
+        self.create(human, false, |_| Ok(name))
+    }
+
+    /// An agent's account, named after its role and the role's next number: `engineer-3`.
+    pub fn register_role(&self, role: &str) -> Res<Registration> {
+        let role = role.trim().to_ascii_lowercase();
+        let valid = (2..=MAX_ROLE).contains(&role.len())
+            && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && role.starts_with(|c: char| c.is_ascii_alphabetic())
+            && role.ends_with(|c: char| c.is_ascii_alphabetic());
+        if !valid || RESERVED.contains(&role.as_str()) {
+            let message = format!("A role is 2-{MAX_ROLE} letters, digits, '-' or '_', starts and ends with a letter, and does not address everyone, for example `engineer`. Lalia adds the number.");
+            return Err(invalid(message).with("argument", "role"));
+        }
+        // Decided inside the transaction that inserts it, so two registrations never get the same number.
+        self.create(false, false, |tx| next_name(tx, &role))
     }
 
     /// Create the first administrator, or promote an existing user to be it.
@@ -97,22 +151,15 @@ impl Store {
                 return Ok(Err(load(self, &db, id)?));
             }
         }
-        self.create(name, true, true).map(Ok)
+        let name = username(name)?;
+        self.create(true, true, |_| Ok(name)).map(Ok)
     }
 
     pub fn has_admin(&self) -> bool {
         self.db().query_row("SELECT 1 FROM users WHERE is_admin", [], |_| Ok(())).is_ok()
     }
 
-    fn create(&self, name: &str, human: bool, admin: bool) -> Res<Registration> {
-        let name = name.trim_start_matches('@').to_ascii_lowercase();
-        let valid = (2..=crate::mentions::MAX_NAME).contains(&name.len())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && name.ends_with(|c: char| c.is_ascii_alphanumeric());
-        if !valid || RESERVED.contains(&name.as_str()) {
-            return Err(invalid("A username is 2-32 letters, digits, '-' or '_', starts and ends with a letter or digit, and does not address everyone.").with("argument", "username"));
-        }
+    fn create(&self, human: bool, admin: bool, name: impl FnOnce(&Connection) -> Res<String>) -> Res<Registration> {
         let passcode = secret();
         let verifier = verifier(&passcode)?;
         let mut db = self.db();
@@ -121,6 +168,7 @@ impl Store {
             // Checked again here, because another one may have been made while hashing.
             no_administrator(&tx)?;
         }
+        let name = name(&tx)?;
         tx.execute(
             "INSERT INTO users (name, kind, is_admin, verifier, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![name, if human { "human" } else { "agent" }, admin, verifier, stamp(Utc::now())],

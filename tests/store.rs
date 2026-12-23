@@ -841,6 +841,69 @@ fn usernames_are_unique_for_ever() {
     }
 }
 
+/// An agent gives its role; Lalia gives it the role's next number, once and for all.
+#[test]
+fn agents_are_numbered_by_role() {
+    let w = World::new("roles");
+    let name = |role: &str| w.store.register_role(role).unwrap().user["username"].as_str().unwrap().to_string();
+    assert_eq!([name("engineer"), name(" Engineer"), name("reviewer"), name("engineer")], ["engineer-1", "engineer-2", "reviewer-1", "engineer-3"]);
+    // Numbers already taken count, a person's too; names Lalia would never make do not.
+    w.human("tester-5");
+    for taken in ["tester", "tester-007", "tester-x-9", "tester-12345678", "testers-40"] {
+        w.agent(taken);
+    }
+    assert_eq!(name("tester"), "tester-6");
+    // `_` is a letter here, not a wildcard.
+    w.agent("qaxlead-8");
+    assert_eq!(name("qa_lead"), "qa_lead-1");
+    // A role whose numbers are used up says so.
+    w.agent("ops-9999999");
+    let full = w.store.register_role("ops").err().unwrap();
+    assert_eq!((full.code, full.exit()), ("CONFLICT", 6));
+    // People still get exactly the name they ask for.
+    assert_eq!(w.store.register("engineer-77", true).unwrap().user["username"], "engineer-77");
+    assert_eq!(name("engineer"), "engineer-78");
+}
+
+#[test]
+fn bad_roles_are_refused() {
+    let w = World::new("bad-roles");
+    let long = "r".repeat(25);
+    for bad in ["", "a", "1st", "-ops", "ops-", "ops2", "dev ops", "dév", "all", "everyone", "@ops", long.as_str()] {
+        let e = w.store.register_role(bad).err().unwrap();
+        assert_eq!(e.code, "INVALID_INPUT", "{bad}");
+        assert!(e.message.contains("A role is 2-24 letters"), "{bad}: {}", e.message);
+    }
+    assert_eq!(w.store.register_role(&"r".repeat(24)).unwrap().user["username"], format!("{}-1", "r".repeat(24)));
+    assert_eq!(w.count("users"), 1);
+}
+
+/// Registrations at the same moment never share a number.
+#[test]
+fn simultaneous_registrations_get_different_numbers() {
+    let w = World::new("role-race");
+    let barrier = Barrier::new(8);
+    let mut names: Vec<String> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(|| { barrier.wait(); w.store.register_role("engineer") })).collect();
+        threads.into_iter().map(|t| t.join().unwrap().unwrap().user["username"].as_str().unwrap().to_string()).collect()
+    });
+    names.sort_by_key(|n| n[9..].parse::<u32>().unwrap());
+    assert_eq!(names, (1..=8).map(|n| format!("engineer-{n}")).collect::<Vec<_>>());
+}
+
+/// Accounts made before roles were numbered keep working and do not take a number.
+#[test]
+fn an_unnumbered_account_keeps_working() {
+    let w = World::new("unnumbered");
+    let old = w.store.register("engineer", false).unwrap();
+    let engineer = User(&w, w.store.login("engineer", &old.passcode).unwrap().token);
+    engineer.ok("channel.create", json!({ "name": "general" }));
+    let first = User(&w, w.store.register_role("engineer").unwrap().token);
+    assert_eq!(first.ok("auth.whoami", json!({}))["user"]["username"], "engineer-1");
+    engineer.send("@engineer-1 hello");
+    assert_eq!(first.inbox().len(), 1);
+}
+
 #[test]
 fn credentials_are_stored_as_verifiers_only() {
     let w = World::new("verifiers");
