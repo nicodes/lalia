@@ -272,6 +272,12 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .facts dt { font-size: 0.82rem; color: var(--soft); }
 .facts dd { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 0.75rem; }
 .ticket-tags .tag-field { width: 100%; }
+.facts dd.work { gap: 0.1rem 0.6rem; }
+.work > * { flex-basis: 100%; overflow-wrap: anywhere; }
+.work code, .commit { font-family: var(--code); font-size: 0.85rem; }
+.work small.problem { font-size: 0.8rem; }
+.pr { color: var(--link); font-weight: 500; }
+.pr:hover { text-decoration: underline; }
 .column-about { flex-basis: 100%; }
 .history { margin-top: 0.4rem; font-size: 0.87rem; color: var(--soft); }
 .history li { padding: 0.28rem 0; overflow-wrap: anywhere; }
