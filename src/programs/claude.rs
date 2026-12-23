@@ -119,7 +119,7 @@ impl Program for Claude {
     fn open(&self, session: &Session) -> Result<Box<dyn Log>, String> {
         let file = Location::parse(&session.id).and_then(|location| location.open(&self.home, session).ok())
             .ok_or("Claude Code moved or deleted the log of this session.")?;
-        Ok(Box::new(Lines { file, entries }))
+        Ok(Box::new(Lines { file, start: 0, entries }))
     }
 }
 

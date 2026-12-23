@@ -1899,17 +1899,29 @@ fn registration_names_the_creator_and_links_its_own_log() {
         let mut shell = Command::new("sh");
         shell.args(["-c", script, linked.get_program().to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (name, value) in linked.get_envs() {
+            // The shell stands for a program, and a login of the program counts for no session.
+            let name = if name == "LALIA_LOGIN" && value.is_some() { "OWN".as_ref() } else { name };
             match value { Some(value) => shell.env(name, value), None => shell.env_remove(name) };
         }
         finish(shell.env("HOME", &home).spawn().unwrap()).out
     };
-    let uncertain = "CLAUDECODE=1 CLAUDE_PID=$$ CODEX_THREAD_ID=demo \"$0\" session link; exit $?";
+    let uncertain = "CLAUDECODE=1 CLAUDE_PID=$$ CODEX_THREAD_ID=demo LALIA_LOGIN=$OWN \"$0\" session link; exit $?";
     assert!(nested(uncertain)["note"].as_str().unwrap().contains("nothing is linked yet"));
     if cfg!(target_os = "linux") {
         // The inner shell stands for a program that inherited the variable.
-        let inner = "export CODEX_THREAD_ID=demo; sh -c 'CLAUDECODE=1 CLAUDE_PID=$$ \"$0\" session link; exit $?' \"$0\"; exit $?";
+        let inner = "export CODEX_THREAD_ID=demo; sh -c 'CLAUDECODE=1 CLAUDE_PID=$$ LALIA_LOGIN=$OWN \"$0\" session link; exit $?' \"$0\"; exit $?";
         let link = nested(inner);
         assert!(link["link_code"].is_string() && link["note"].is_null(), "{link}");
+
+        // A login that the program itself has belongs to no session. One for a single command is fine.
+        let login = "export LALIA_LOGIN_FILE=\"$HOME/logins/saver-1.login\"; ";
+        let whoami = |before: &str, after: &str| nested(&format!("{before}sh -c 'export CLAUDECODE=1 CLAUDE_PID=$$; {after}; exit $?' \"$0\"; exit $?"));
+        assert!(whoami(login, "\"$0\" auth whoami")["user"].is_null(), "another session can have it too");
+        assert_eq!(whoami(login, "\"$0\" --login-file \"$LALIA_LOGIN_FILE\" auth whoami")["user"]["username"], "saver-1");
+        assert_eq!(whoami("", "LALIA_LOGIN_FILE=\"$HOME/logins/saver-1.login\" \"$0\" auth whoami")["user"]["username"], "saver-1");
+        let codex = nested("export CODEX_THREAD_ID=01a2a1fb-5994-7ba0-b052-572dfc49a9b1; \"$0\" auth register pilot --model unknown; exit $?");
+        w.remember(&codex);
+        assert!(codex["next"]["run_in_background"].as_str().unwrap().contains(" wait; codex queue --thread 01a2a1fb-5994-7ba0-b052-572dfc49a9b1 "), "{codex}");
     }
 
     let line = json!({ "type": "user", "timestamp": lalia::store::stamp(chrono::Utc::now()),

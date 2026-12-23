@@ -923,9 +923,17 @@ struct Identity {
 
 impl Identity {
     fn resolve(client: &mut Client, call: &Call) -> Res<Self> {
-        let environment = env_setting("LALIA_LOGIN")?;
-        let named_file = env_setting("LALIA_LOGIN_FILE")?;
         let from_stdin = call.matches.get_flag("login-stdin");
+        // An agent program gives its own variables to all its sessions and subagents.
+        let shared = ["LALIA_LOGIN", "LALIA_LOGIN_FILE"].into_iter()
+            .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()) && programs::shares(crate::agent_sessions::home().as_deref(), name));
+        if let Some(name) = shared.filter(|_| call.profile.is_none() && !from_stdin && call.login_file.is_none()) {
+            return Err(Error::new("AUTH_REQUIRED", format!("{name} is set for the whole agent program, so another session can have the same login. \
+                Give your own login with this command: use `--login-file <path>` or `--as <your-login>`.")));
+        }
+        let own = |name| if shared.is_some() { Ok(None) } else { env_setting(name) };
+        let environment = own("LALIA_LOGIN")?;
+        let named_file = own("LALIA_LOGIN_FILE")?;
         let given = [call.profile.is_some(), from_stdin, call.login_file.is_some(), environment.is_some(), named_file.is_some()];
         if given.into_iter().filter(|given| *given).count() > 1 {
             return Err(invalid("Use only one of --as, --login-stdin, --login-file, LALIA_LOGIN and LALIA_LOGIN_FILE."));
@@ -1057,8 +1065,9 @@ fn next_step(profile: &str, env: &str) -> Value {
     let program = std::env::args().next().unwrap_or("lalia".into());
     let program = if program.contains('/') { std::path::absolute(&program).map_or(program, |p| p.to_string_lossy().into_owned()) } else { program };
     let profile = if profile.is_empty() { String::new() } else { format!("{profile} ") };
+    let wake = programs::wake(crate::agent_sessions::home().as_deref()).map_or(String::new(), |command| format!("; {command}"));
     json!({
-        "run_in_background": format!("{home}{env}{} {profile}wait", quote(&program)),
+        "run_in_background": format!("{home}{env}{} {profile}wait{wake}", quote(&program)),
         "why": "It exits when somebody needs you, which wakes hosts that watch background commands. Handle the notification, mark it read with `inbox read <id>`, then run it again. `lalia guide` explains.",
     })
 }

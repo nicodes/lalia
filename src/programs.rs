@@ -4,6 +4,7 @@
 //! addresses and names. Everything else works with the traits below.
 
 mod claude;
+mod codex;
 mod jsonl;
 mod opencode;
 mod shell;
@@ -76,6 +77,11 @@ pub(crate) trait Program: Send + Sync {
     fn process(&self, ancestors: &[u32]) -> Option<u32>;
     /// How this process finds its session, if it runs in a shell of the program.
     fn here(&self) -> Option<Here>;
+    /// What a background command must run at its end to start a new turn, if the end alone
+    /// does not do that.
+    fn wake(&self) -> Option<String> {
+        None
+    }
     /// Whether this is the ID of a session that exists on this computer.
     fn confirm(&self, session: &str) -> bool;
     /// Find link codes printed since a time. False means that not everything could be read.
@@ -151,7 +157,7 @@ pub(crate) trait Watch: Send {
 /// The adapters. If two of them know the same session, the first one is preferred, so
 /// a program comes before one that only mirrors its sessions.
 pub(crate) fn all(home: &Path) -> Vec<Box<dyn Program>> {
-    vec![Box::new(opencode::OpenCode::new(home)), Box::new(claude::Claude::new(home))]
+    vec![Box::new(opencode::OpenCode::new(home)), Box::new(codex::Codex::new(home)), Box::new(claude::Claude::new(home))]
 }
 
 /// What `here` answers if it is not certain which program runs this process.
@@ -159,7 +165,7 @@ pub(crate) const UNKNOWN: &str = "unknown";
 
 /// The variables of programs without an adapter, as their documentation gives them. They
 /// only prevent a link to the session of a program that started one of these.
-const OTHER_MARKS: [&str; 3] = ["CODEX_THREAD_ID", "GROK_SESSION_ID", "COPILOT_AGENT_SESSION_ID"];
+const OTHER_MARKS: [&str; 2] = ["GROK_SESSION_ID", "COPILOT_AGENT_SESSION_ID"];
 
 /// The program whose shell runs this process. An agent can start a different program, which
 /// then inherits the variables of the first one, so one variable alone proves nothing if
@@ -180,6 +186,20 @@ pub(crate) fn here(home: Option<&Path>) -> Option<(&'static str, Here)> {
         .chain(others.into_iter().map(|mark| (mark, None))).collect::<Vec<_>>();
     let program = nearest(&marks, &ancestors, &inherited).and_then(|index| programs.get(index));
     Some(program.and_then(|program| Some((program.key(), program.here()?))).unwrap_or((UNKNOWN, Here::Code)))
+}
+
+/// Whether the program that runs this process has a variable itself. Then the value belongs to
+/// the start of the program, and all its sessions and subagents get it.
+pub(crate) fn shares(home: Option<&Path>, name: &str) -> bool {
+    let ancestors = ancestors();
+    all(home.unwrap_or(Path::new(""))).iter().filter(|program| std::env::var_os(program.mark()).is_some())
+        .filter_map(|program| program.process(&ancestors)).any(|pid| inherited(pid, name))
+}
+
+/// What wakes the session of this process after a background command.
+pub(crate) fn wake(home: Option<&Path>) -> Option<String> {
+    let (key, _) = here(home)?;
+    all(home.unwrap_or(Path::new(""))).iter().find(|program| program.key() == key)?.wake()
 }
 
 /// Which of several programs is the innermost, if that is certain. It must be an ancestor of
@@ -206,6 +226,21 @@ fn ancestors() -> Vec<u32> {
         pid = parent;
     }
     found
+}
+
+/// When a process started. The system counts it from its own start, in hundredths of a second.
+#[cfg(target_os = "linux")]
+fn started(pid: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    // SAFETY: sysconf only reads a constant of the system.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    let age = uptime - claude::proc_start(pid)? as f64 / ticks;
+    now.checked_sub_signed(chrono::TimeDelta::milliseconds((age * 1000.0) as i64))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn started(_: u32, _: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    None
 }
 
 /// Whether a process started with the value that a variable has here.
@@ -278,7 +313,7 @@ fn invalid_cursor() -> Error {
 
 #[cfg(test)]
 pub(crate) fn claude_log(file: std::fs::File) -> Box<dyn Log> {
-    Box::new(jsonl::Lines { file, entries: claude::entries })
+    Box::new(jsonl::Lines { file, start: 0, entries: claude::entries })
 }
 
 #[cfg(test)]
@@ -289,10 +324,10 @@ mod tests {
     fn the_nearest_of_several_programs_runs_this_process() {
         const A: &str = "OPENCODE_SESSION_ID";
         const B: &str = "CLAUDECODE";
-        const C: &str = "CODEX_THREAD_ID";
+        const C: &str = "GROK_SESSION_ID";
         // Each case: the marks with their processes, what a process inherited, the answer.
         type Case<'a> = (&'a str, &'a [(&'a str, Option<u32>)], &'a [(u32, &'a str)], Option<usize>);
-        let cases: [Case<'_>; 8] = [
+        let cases: [Case<'_>; 9] = [
             ("OpenCode (30) started Claude Code (10)", &[(A, Some(30)), (B, Some(10))], &[(10, A)], Some(1)),
             ("Claude Code (30) started OpenCode (10)", &[(A, Some(10)), (B, Some(30))], &[(10, B)], Some(0)),
             ("Claude Code (99) uses an OpenCode service that already ran", &[(A, Some(10)), (B, Some(99))], &[], Some(0)),
@@ -300,6 +335,7 @@ mod tests {
             ("Claude Code started an unknown OpenCode process", &[(A, None), (B, Some(30))], &[], None),
             ("Claude Code started a program without an adapter", &[(B, Some(30)), (C, None)], &[], None),
             ("a program without an adapter started Claude Code", &[(B, Some(10)), (C, None)], &[(10, C)], Some(0)),
+            ("Codex (99) gave its variables to an OpenCode service that already ran", &[(A, Some(10)), ("CODEX_THREAD_ID", Some(99))], &[], Some(0)),
             ("the processes are not visible", &[(A, None), (B, Some(99))], &[], None),
         ];
         for (case, marks, inherited, expected) in cases {
