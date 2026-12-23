@@ -152,7 +152,7 @@ function AgentTree(props: { agents: User[] }) {
                 </a>
               }>
                 {(f) => (
-                  <button class="item quiet fold" classList={{ holds: f().hides.some((n) => current(`/a/${n}`)) }} aria-expanded={f().open} aria-label={`${f().count} offline${f().under ? `, started by ${f().under}` : ""}`} onClick={() => toggle(f().under)}>{f().count} offline</button>
+                  <button class="item quiet fold" classList={{ holds: f().hides.some((n) => current(`/a/${n}`)) }} aria-expanded={f().open} aria-label={`${f().count} offline${f().under ? `, created by ${f().under}` : ""}`} onClick={() => toggle(f().under)}>{f().count} offline</button>
                 )}
               </Show>
             </li>

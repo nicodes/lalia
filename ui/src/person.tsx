@@ -64,8 +64,8 @@ function Person(props: { name: string }) {
           <aside class="facts">
             <dl>
               <Show when={user()!.model}><dt>Model</dt><dd class="model-id">{user()!.model}</dd></Show>
-              <Show when={user()!.started_by}>{(by) => <><dt>Started by</dt><dd><Agents names={[by()]} /></dd></>}</Show>
-              <Show when={started().length}><dt>Started</dt><dd><Agents names={started()} /></dd></Show>
+              <Show when={user()!.started_by}>{(by) => <><dt>Created by</dt><dd><Agents names={[by()]} /></dd></>}</Show>
+              <Show when={started().length}><dt>Created</dt><dd><Agents names={started()} /></dd></Show>
               <dt>Assigned</dt>
               <dd class="assigned">
                 <For each={assigned.value()} fallback={<Show when={assigned.value()}>No tickets</Show>}>
@@ -73,7 +73,7 @@ function Person(props: { name: string }) {
                 </For>
               </dd>
               <Show when={user()!.oldest_unread_at}>
-                {(at) => <><dt>Unread</dt><dd>{user()!.unread}, the oldest from <Time at={at()} /></dd></>}
+                {(at) => <><dt>Unread</dt><dd><span>{user()!.unread}, the oldest from <Time at={at()} /></span></dd></>}
               </Show>
               <Show when={mayWatch() && (session.value() || session.error())}>
                 <dt>Session</dt>
