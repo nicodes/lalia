@@ -108,7 +108,9 @@ pub fn update(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn set_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     if archives::set_container(ctx, "boards", board, archived)? {
-        if !archived {
+        if archived {
+            subscriptions::flush_on_archive(ctx, subscriptions::ArchiveScope::Board(board))?;
+        } else {
             release_human_holds(ctx.tx, &ctx.now, Some(board), None)?;
         }
         board_changed(ctx, board);
@@ -318,6 +320,7 @@ pub fn record(ctx: &mut Ctx, ticket: i64, kind: &str, data: Value) -> Res<()> {
         "INSERT INTO ticket_events (ticket_id, actor_id, type, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![ticket, ctx.me.id, kind, data.to_string(), ctx.now],
     )?;
+    subscriptions::queue(ctx, ticket, kind, ctx.tx.last_insert_rowid())?;
     touched(ctx, ticket)
 }
 
@@ -444,6 +447,7 @@ pub fn view_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let after_description = fields.keys().position(|name| name == "description").expect("ticket has a description") + 1;
     fields.shift_insert(after_description, "comments".to_owned(), json!(comments));
     fields.shift_insert(after_description + 1, "comment_count".to_owned(), fields["comment_count"].clone());
+    subscriptions::view(ctx, &mut ticket, "ticket", args.id())?;
     Ok(ticket)
 }
 
@@ -602,10 +606,13 @@ fn set_ticket_archived(ctx: &mut Ctx, args: &Args, archived: bool) -> Res<Value>
     if !archived {
         release_human_holds(ctx.tx, &ctx.now, None, Some(ticket.id))?;
     }
-    if archived && !ticket.assignees.is_empty() {
+    if archived {
+        subscriptions::collect_for_archive(ctx, ticket.id)?;
+        let mut recipients = ticket.assignees.iter().map(|&user| (user, "archive")).collect();
+        subscriptions::recipients(ctx, "ticket", ticket.id, &mut recipients)?;
         let content = format!("Ticket #{} was archived.\n\n{}", ticket.id, ticket.snapshot());
-        let recipients = ticket.assignees.iter().map(|&user| (user, "archive")).collect();
         ctx.deliver(json!({}), ticket.source(), &content, recipients, MentionFailures::default())?;
+        subscriptions::flush_on_archive(ctx, subscriptions::ArchiveScope::Ticket(ticket.id))?;
     }
     Ok(load(ctx, ticket.id)?.json)
 }
@@ -806,6 +813,7 @@ fn post_comment(ctx: &mut Ctx, ticket: &Ticket, body: &str, extra: Vec<(i64, &'s
     to.extend(ticket.assignees.iter().map(|&u| (u, "comment")));
     to.extend(extra);
     ctx.broadcast(here::Scope::Ticket(ticket.id), &mut to, &mut unresolved)?;
+    subscriptions::recipients(ctx, "ticket", ticket.id, &mut to)?;
     let comment = ctx.tx.query_row(&format!("{COMMENT} WHERE k.id = ?1"), [id], |r| Ok(comment_json(r)))??;
     let source = json!({ "kind": "comment", "id": id, "ticket_id": ticket.id, "board": ticket.json["board"] });
     ctx.deliver(comment, source, body, to, unresolved)

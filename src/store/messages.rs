@@ -48,6 +48,7 @@ pub fn list_channels(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 pub fn view_channel(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = ctx.container("channels", args.str("channel"))?;
     let mut channel = load_channel(ctx, id)?;
+    subscriptions::view(ctx, &mut channel, "channel", id)?;
     if channel["built_in"] == true {
         channel["members"] = json!([]);
         channel["member_states"] = json!([]);
@@ -195,6 +196,7 @@ fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> R
     let mut to: Vec<_> = mentioned.into_iter().map(|u| (u, "mention")).collect();
     to.extend(reply.map(|r| (r.1, "reply")));
     ctx.broadcast(here::Scope::Channel(channel), &mut to, &mut unresolved)?;
+    subscriptions::recipients(ctx, "channel", channel, &mut to)?;
     let message = load(ctx, id)?;
     let source = source(&message);
     ctx.deliver(message, source, body, to, unresolved)

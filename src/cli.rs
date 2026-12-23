@@ -393,7 +393,7 @@ impl Call<'_> {
     }
 
     fn expansion(&self, item: &mut Value, kind: &str) {
-        if item["truncated"] != true && kind != "hit" {
+        if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
             return;
         }
         let (kind, id) = match kind {

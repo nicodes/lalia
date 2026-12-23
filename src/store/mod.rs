@@ -9,6 +9,7 @@ mod boards;
 mod here;
 mod inbox;
 mod messages;
+mod subscriptions;
 pub(crate) mod presence;
 mod search;
 mod tags;
@@ -35,7 +36,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -161,6 +162,9 @@ fn handler(op: &str) -> Option<Handler> {
         "channel.view" => messages::view_channel,
         "channel.join" => messages::join_channel,
         "channel.leave" => messages::leave_channel,
+        "channel.subscribe" | "ticket.subscribe" => subscriptions::subscribe,
+        "channel.unsubscribe" | "ticket.unsubscribe" => subscriptions::unsubscribe,
+        "subscription.list" => subscriptions::list,
         "channel.update" => messages::update_channel,
         "channel.archive" => messages::archive_channel,
         "channel.restore" => messages::restore_channel,
@@ -278,6 +282,9 @@ impl Store {
         }
         if version < 15 {
             tx.execute_batch(include_str!("migrations/0015_builtin_general.sql"))?;
+        }
+        if version < 16 {
+            tx.execute_batch(include_str!("migrations/0016_subscriptions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -818,14 +825,15 @@ impl Ctx<'_> {
     }
 
     /// Stop two agents answering each other for ever.
-    fn break_loop(&self, user: i64, name: &str) -> Res<()> {
+    fn break_loop(&self, user: i64, name: &str, subscription: bool) -> Res<()> {
         for (count, minutes) in self.store.limits.pair {
             self.window(
                 "SELECT created_at FROM notifications
-                 WHERE user_id = ?1 AND from_id = ?2 AND (source_kind IN ('message', 'comment')
-                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here'))
+                 WHERE user_id = ?1 AND from_id = ?2 AND json_extract(source, '$.subscription_overflow') IS NULL AND (
+                    (source_kind IN ('message', 'comment') AND reasons <> '[\"subscription\"]')
+                    OR EXISTS (SELECT 1 FROM json_each(reasons) WHERE value = 'here' OR (?4 AND value = 'subscription')))
                  ORDER BY id DESC LIMIT 1 OFFSET ?3",
-                &[&user, &self.me.id, &(count - 1)],
+                &[&user, &self.me.id, &(count - 1), &subscription],
                 minutes,
                 || format!("You have notified @{name} {count} times within {minutes} minutes, which looks like a loop. Nothing was posted. Stop replying unless there is something new to say, or ask a human."),
             )?;
@@ -898,16 +906,62 @@ impl Ctx<'_> {
         }
         let mut notified = Vec::new();
         let mut here_count = 0;
-        for (user, reasons) in merged {
+        let stream = subscriptions::Stream::of(&source, &result);
+        for (user, mut reasons) in merged {
             let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
                 continue;
             };
-            if source["kind"] != "ticket" || reasons.contains(&"here") {
-                self.break_loop(user, &name)?;
+            let ticket = if source["kind"] == "ticket" { source["id"].as_i64() } else { source["ticket_id"].as_i64() };
+            let changes = match ticket {
+                Some(ticket) => subscriptions::pending(self, ticket, user)?.map(|changes| (ticket, changes)),
+                None => None,
+            };
+            if changes.is_some() && !reasons.contains(&"subscription") {
+                reasons.push("subscription");
             }
+            let direct = reasons.iter().any(|reason| *reason != "subscription");
+            let protected_direct = direct && (source["kind"] != "ticket" || reasons.contains(&"here"));
+            let mut notice_source = source.clone();
+            let mut catch_up = None;
+            if protected_direct {
+                self.break_loop(user, &name, false)?;
+                if stream.is_some() && reasons.contains(&"subscription") {
+                    match self.break_loop(user, &name, true) {
+                        Ok(()) => notice_source["subscription_resumed"] = true.into(),
+                        Err(error) if error.code == "RATE_LIMITED" => {},
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else if !direct {
+                match self.break_loop(user, &name, true) {
+                    Err(error) if error.code == "RATE_LIMITED" => {
+                        reasons.retain(|reason| *reason != "subscription");
+                        if let Some((ticket, _)) = &changes {
+                            let seconds = error.extra["retry_after_seconds"].as_i64().unwrap_or(60);
+                            subscriptions::retry(self, *ticket, user, seconds)?;
+                        }
+                        if let Some(stream) = &stream {
+                            catch_up = stream.catch_up(self, user, &name, &source)?;
+                            if catch_up.is_some() {
+                                notice_source["subscription_overflow"] = true.into();
+                                reasons.push("subscription");
+                            }
+                        }
+                    }
+                    outcome => outcome?,
+                }
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+            if let Some((ticket, changes)) = changes.filter(|_| catch_up.is_none() && reasons.contains(&"subscription")) {
+                subscriptions::clear(self, ticket, user)?;
+                notice_source["change_ids"] = changes;
+            }
+            let content = catch_up.as_deref().unwrap_or(content);
             self.tx.execute(
                 "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), source.to_string(), content, self.now],
+                params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), notice_source.to_string(), content, self.now],
             )?;
             let id = self.tx.last_insert_rowid();
             self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;

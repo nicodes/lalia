@@ -23,16 +23,43 @@ fn json_of(r: &Row, full: bool, limit: usize) -> Res<Value> {
     let body: String = r.get(4)?;
     let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
-    Ok(json!({
-        "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": parse(3)?,
+    let mut source = parse(3)?;
+    let changes = source.as_object_mut().and_then(|fields| {
+        fields.remove("subscription_resumed");
+        fields.remove("change_ids")
+    });
+    let mut record = json!({
+        "id": r.get::<_, i64>(0)?, "reasons": parse(1)?, "from": r.get::<_, String>(2)?, "source": source,
         "source_state": r.get::<_, Option<String>>(7)?.unwrap_or("available".into()), "content": content, "truncated": truncated,
         "created_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?,
-    }))
+    });
+    if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
+        record["change_count"] = ids.into();
+    }
+    Ok(record)
+}
+
+fn add_changes(ctx: &Ctx, row: &Row, record: &mut Value) -> Res<()> {
+    if record["change_count"].is_u64() {
+        let raw: String = ctx.tx.query_row(
+            "SELECT json_group_array(json_object('id', e.id, 'type', e.type, 'actor', u.name,
+                        'data', json(e.data), 'created_at', e.created_at) ORDER BY e.id)
+             FROM json_each(?1, '$.change_ids') ids JOIN ticket_events e ON e.id = ids.value JOIN users u ON u.id = e.actor_id",
+            [row.get::<_, String>(3)?], |r| r.get(0),
+        )?;
+        record["changes"] = serde_json::from_str(&raw).map_err(internal)?;
+    }
+    Ok(())
 }
 
 fn load(ctx: &Ctx, id: i64) -> Res<Value> {
     ctx.tx
-        .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| Ok(json_of(r, true, PREVIEW)))
+        .query_row(&format!("{} WHERE n.id = ?1 AND n.user_id = ?2", select(false)), [id, ctx.me.id], |r| {
+            Ok(json_of(r, true, PREVIEW).and_then(|mut record| {
+                add_changes(ctx, r, &mut record)?;
+                Ok(record)
+            }))
+        })
         .optional()?
         .ok_or_else(|| not_found(format!("Notification {id}")))?
 }
@@ -69,6 +96,9 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let search = args.opt("query").is_some();
     ctx.page(args, &select(search), "n.id", filter(ctx, args)?, true, |_, row| {
         let mut record = json_of(row, full || search, PREVIEW)?;
+        if full {
+            add_changes(ctx, row, &mut record)?;
+        }
         if search && !full {
             let (text, truncated) = search::excerpt(&row.get::<_, String>(9)?, record["content"].as_str().unwrap_or_default());
             record["content"] = text.into();

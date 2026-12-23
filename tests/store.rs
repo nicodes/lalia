@@ -91,11 +91,11 @@ const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldown
 const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
 ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
-const DROP_MEMBERS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;";
+const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
 const DROP_TICKET_PEOPLE: &str = "ALTER TABLE tickets ADD COLUMN assignee_id INTEGER REFERENCES users(id);
     UPDATE tickets SET assignee_id = (SELECT user_id FROM ticket_people p WHERE p.ticket_id = tickets.id AND p.role = 'assignee' ORDER BY p.id LIMIT 1);
     DROP TABLE ticket_people;";
-const DROP_AGENT_FIELDS: &str = "DROP TABLE channel_members; DROP TABLE here_cooldowns;
+const DROP_AGENT_FIELDS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;
     DROP VIEW agent_parents; DROP TABLE opencode_links; DROP TABLE model_history;
     DROP INDEX transcript_links_session; ALTER TABLE transcript_links DROP COLUMN started_by;
     ALTER TABLE users DROP COLUMN model; ALTER TABLE sessions DROP COLUMN last_command_at;
@@ -430,7 +430,7 @@ fn upgrade_uses_the_current_channel_name_to_find_general() {
     let old = atlas.ok("channel.view", json!({ "channel": "general" }));
     let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "Before the rename" }));
     w.sql("UPDATE channels SET name = 'lobby', created_by = (SELECT id FROM users WHERE name = 'atlas')
-           WHERE name = 'general'; PRAGMA user_version = 14;");
+           WHERE name = 'general'; DROP TABLE subscriptions; DROP TABLE subscription_batches; PRAGMA user_version = 14;");
     let token = atlas.1.clone();
     let w = w.reopen();
     let atlas = User(&w, token);
@@ -441,6 +441,157 @@ fn upgrade_uses_the_current_channel_name_to_find_general() {
     let general = atlas.ok("channel.view", json!({ "channel": "general" }));
     assert_ne!(general["id"], old["id"]);
     assert_eq!(general["built_in"], true);
+}
+
+#[test]
+fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
+    let w = World::new("subscriptions");
+    let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    let channel = json!({ "channel": "lobby" });
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    iris.ok("channel.join", channel.clone());
+    hermes.ok("channel.subscribe", channel.clone());
+    assert_eq!(hermes.ok("channel.subscribe", channel.clone())["changed"], false);
+    let view = hermes.ok("channel.view", channel.clone());
+    assert_eq!(view["subscribers"], json!(["hermes"]));
+    assert_eq!(view["members"], json!(["iris"]));
+    assert_eq!(view["subscribed"], true);
+    atlas.send("New work @hermes");
+    assert_eq!(hermes.inbox()[0]["reasons"], json!(["mention", "subscription"]));
+    atlas.send("Another update");
+    assert_eq!(hermes.inbox()[1]["reasons"], json!(["subscription"]));
+    assert!(iris.inbox().is_empty());
+    hermes.send("My turn");
+    assert_eq!(hermes.inbox().len(), 2);
+    atlas.ok("channel.archive", channel.clone());
+    assert_eq!(hermes.ok("subscription.list", json!({ "kind": "channel" }))["data"][0]["archived"], true);
+    atlas.ok("channel.restore", channel.clone());
+    hermes.ok("channel.unsubscribe", channel);
+    assert_eq!(hermes.ok("subscription.list", json!({}))["data"], json!([]));
+    let general = json!({ "channel": "general" });
+    hermes.ok("channel.subscribe", general.clone());
+    let built_in = hermes.ok("channel.view", general.clone());
+    assert_eq!(built_in["subscribers"], json!(["hermes"]));
+    assert_eq!(built_in["members"], json!([]));
+    let sent = atlas.ok("message.send", json!({ "channel": "general", "body": "For subscribers only" }));
+    assert_eq!(sent["notified"], json!(["hermes"]));
+    hermes.ok("channel.unsubscribe", general);
+}
+
+#[test]
+fn a_passive_subscription_stops_waking_an_agent_at_the_pair_limit() {
+    let w = World::new("subscription-loop").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    hermes.ok("channel.subscribe", json!({ "channel": "lobby" }));
+    atlas.send("First update");
+    atlas.send("Second update");
+    assert_eq!(w.count("messages"), 2, "passive subscription does not block a normal post");
+    assert_eq!(hermes.inbox()[1]["source"]["subscription_overflow"], true);
+    atlas.send("@hermes Explicit mention");
+    assert_eq!(hermes.inbox()[2]["reasons"], json!(["mention", "subscription"]));
+    let err = atlas.err("message.send", json!({ "channel": "lobby", "body": "@hermes Another mention" }));
+    assert_eq!(err.code, "RATE_LIMITED");
+    assert_eq!(w.count("messages"), 3);
+    w.sql("UPDATE notifications SET created_at = '2000-01-01T00:00:00.000Z'");
+    atlas.send("Normal delivery resumes");
+    atlas.send("The limit applies again");
+    let inbox = hermes.inbox();
+    assert_eq!(inbox[3]["content"], "Normal delivery resumes");
+    assert_eq!(inbox[4]["source"]["subscription_overflow"], true);
+    assert!(inbox[4]["content"].as_str().unwrap().contains("--after 4"));
+}
+
+#[test]
+fn a_review_with_a_subscription_does_not_spend_the_direct_message_limit() {
+    let w = World::new("subscription-review-limit").limits(Limits { pair: [(1, 10), (60, 60)], ..Limits::default() });
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.ok("board.create", json!({ "name": "Tasks" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.review", json!({ "id": 1, "username": "hermes" }));
+    atlas.send("@hermes Direct mention");
+    let inbox = hermes.inbox();
+    assert_eq!(inbox[0]["reasons"], json!(["review", "subscription"]));
+    assert_eq!(inbox[1]["reasons"], json!(["mention"]));
+}
+
+#[test]
+fn a_ticket_comment_carries_all_pending_changes_once_even_after_reopen() {
+    let w = World::new("subscription-batches");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review,Done" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 }))["subscribers"], json!(["hermes"]));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Done" }));
+    assert!(hermes.inbox().is_empty());
+    let (atlas_token, hermes_token) = (atlas.1.clone(), hermes.1.clone());
+    let w = w.reopen();
+    let (atlas, hermes) = (User(&w, atlas_token), User(&w, hermes_token));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "Finished @hermes" }));
+    let inbox = hermes.inbox();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["reasons"], json!(["mention", "subscription"]));
+    assert_eq!(inbox[0]["change_count"], 2);
+    let notice = hermes.ok("inbox.view", json!({ "id": inbox[0]["id"] }));
+    assert_eq!(notice["changes"][0]["data"]["from"], "Ready");
+    assert_eq!(notice["changes"][1]["data"]["to"], "Done");
+    atlas.ok("ticket.archive", json!({ "id": 1 }));
+    let inbox = hermes.inbox();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(hermes.ok("inbox.view", json!({ "id": inbox[1]["id"] }))["changes"][0]["type"], "archived");
+    let page = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc" }));
+    let next = hermes.ok("inbox.list", json!({ "limit": 1, "order": "asc", "cursor": page["next_cursor"], "full": true }));
+    assert_eq!(next["data"][0]["changes"][0]["type"], "archived");
+    atlas.ok("ticket.restore", json!({ "id": 1 }));
+    atlas.ok("ticket.review", json!({ "id": 1, "username": "hermes" }));
+    let inbox = hermes.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(inbox["data"][0]["reasons"], json!(["review", "subscription"]));
+    assert_eq!(inbox["data"][0]["changes"][1]["type"], "reviewers_changed");
+}
+
+#[test]
+fn archiving_flushes_another_authors_pending_ticket_change() {
+    let w = World::new("subscription-archive");
+    let (atlas, hermes, iris) = (w.agent("atlas"), w.agent("hermes"), w.agent("iris"));
+    atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    iris.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
+    iris.ok("ticket.archive", json!({ "id": 1 }));
+    let inbox = hermes.ok("inbox.list", json!({ "order": "asc", "full": true }));
+    assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["data"][0]["from"], "iris");
+    assert_eq!(inbox["data"][0]["changes"][0]["actor"], "atlas");
+    assert_eq!(inbox["data"][0]["changes"][0]["type"], "moved");
+    assert_eq!(inbox["data"][0]["changes"][1]["actor"], "iris");
+    assert_eq!(inbox["data"][0]["changes"][1]["type"], "archived");
+    let own_inbox = iris.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(own_inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(own_inbox["data"][0]["from"], "atlas");
+    assert_eq!(own_inbox["data"][0]["change_count"], 1);
+    assert_eq!(own_inbox["data"][0]["changes"][0]["type"], "moved");
+    assert_eq!(w.store.db().query_row("SELECT count(*) FROM subscription_batches", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn archiving_a_board_delivers_its_pending_ticket_changes() {
+    let w = World::new("subscription-board-archive");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({ "name": "Tasks", "columns": "Ready,Review" }));
+    atlas.ok("ticket.create", json!({ "board": "Tasks", "title": "First" }));
+    hermes.ok("ticket.subscribe", json!({ "id": 1 }));
+    atlas.ok("ticket.move", json!({ "id": 1, "column": "Review" }));
+    assert!(hermes.inbox().is_empty());
+    atlas.ok("board.archive", json!({ "board": "Tasks" }));
+    let inbox = hermes.ok("inbox.list", json!({ "full": true }));
+    assert_eq!(inbox["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["data"][0]["changes"][0]["data"]["to"], "Review");
+    assert_eq!(w.store.db().query_row("SELECT count(*) FROM subscription_batches", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[test]
@@ -944,7 +1095,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.

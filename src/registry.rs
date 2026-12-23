@@ -10,7 +10,7 @@ use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
 pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -232,7 +232,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription");
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
@@ -334,6 +334,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("channel view", User, Read, vec![channel()], "channel", "Show one channel and its members with their current state"),
         cmd("channel join", User, Write, vec![channel()], "channel_membership", "Join a channel to receive its @here notifications"),
         cmd("channel leave", User, Write, vec![channel()], "channel_membership", "Leave a channel but keep the ability to read it"),
+        cmd("channel subscribe", User, Write, vec![channel()], "subscription_state", "Get notified for each new message and reply, separate from @here membership"),
+        cmd("channel unsubscribe", User, Write, vec![channel()], "subscription_state", "Stop channel subscription notifications; keep @here membership"),
         cmd("channel update", User, Write, vec![channel(), opt("name", Line(80), "New name"), opt("topic", Line(300), "New topic")], "channel", "Rename a channel or change its topic (creator or administrator)"),
         cmd("channel archive", User, Write, vec![channel()], "channel", "Make a channel read-only (creator or administrator)"),
         cmd("channel restore", User, Write, vec![channel()], "channel", "Reopen an archived channel (creator or administrator)"),
@@ -382,6 +384,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters)"),
+        cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket"),
+        cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications"),
         cmd("ticket work view", User, Read, vec![id("Ticket ID")], "ticket_work", "Show the ticket's branch or pull request and resolve the current local commit"),
         cmd("ticket work set", User, Write, vec![
             id("Ticket ID"), opt("branch", Line(1024), "Local branch name"), opt("repo", Line(4096), "Repository path (CLI default: current directory)"),
@@ -410,6 +414,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("limit", Int(1, 100), "Maximum records per page"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
         ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
         // Inbox and delivery
+        cmd("subscription list", User, Read, paged(vec![opt("kind", Choice(&["channel", "ticket"]), "Only subscriptions of this kind")]),
+            "page<subscription>", "List your channel and ticket subscriptions, including archived ones"),
         cmd("inbox list", User, Read, ranged(vec![
             opt("unread", Flag, "Only unread"), opt("read", Flag, "Only read"), author(), kinds(),
         ]), "page<notification>", "List your notifications, newest first; never marks anything read"),
@@ -483,9 +489,13 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("whoami", &[("user", "user"), ("session_id", "integer")]),
     ("session", &[("id", "integer"), ("current", "boolean"), ("listening", "boolean"), ("created_at", "time"), ("last_used_at", "time"), ("revoked_at", "time?"), ("warning", "string~")]),
     ("channel", &[("id", "integer"), ("name", "string"), ("topic", "string"), ("created_by", "string?"), ("message_count", "integer"), ("last_message_at", "time?"),
-        ("created_at", "time"), ("archived_at", "time?"), ("built_in", "boolean"), ("members", "[string]~"), ("member_states", "[channel_member]~")]),
+        ("created_at", "time"), ("archived_at", "time?"), ("built_in", "boolean"), ("members", "[string]~"), ("member_states", "[channel_member]~"),
+        ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("channel_member", &[("username", "string"), ("state", "working|waiting|idle|offline")]),
     ("channel_membership", &[("channel_id", "integer"), ("joined", "boolean"), ("changed", "boolean")]),
+    ("subscription", &[("kind", "channel|ticket"), ("id", "integer"), ("name", "string"), ("archived", "boolean")]),
+    ("subscription_state", &[("kind", "channel|ticket"), ("id", "integer"), ("subscribed", "boolean"), ("changed", "boolean")]),
+    ("subscription_change", &[("id", "integer"), ("type", "string"), ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("quote", &[("id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("state", "available|deleted|redacted")]),
     ("message", &[("id", "integer"), ("channel", "string"), ("channel_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"),
         ("reply_to", "quote?"), ("created_at", "time"), ("edited_at", "time?"), ("deleted_at", "time?"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
@@ -526,7 +536,8 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
         ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("created_by", "string"), ("finished", "boolean"),
-        ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~")]),
+        ("comment_count", "integer"), ("comments", "[comment]~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
+        ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("tag_count", &[("tag", "string"), ("ticket_count", "integer")]),
     ("comment", &[("id", "integer"), ("ticket_id", "integer"), ("author", "string"), ("body", "string"), ("truncated", "boolean"), ("created_at", "time"), ("redacted_at", "time?"), ("command", "string~"), ("url", "string~")]),
     ("linked_item", &[("kind", "message|comment|ticket"), ("url", "string"), ("item", "message|comment|ticket"), ("before", "message|comment~"), ("after", "message|comment~")]),
@@ -535,10 +546,12 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("pr", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?"), ("pr", "string?")]),
-    ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here]"), ("from", "string"), ("source", "source"),
+    ("source", &[("kind", "message|ticket|comment"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
+        ("subscription_overflow", "boolean~")]),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription]"), ("from", "string"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"),
-        ("current_channel", "string~"), ("command", "string~"), ("remaining", "integer~")]),
+        ("current_channel", "string~"), ("command", "string~"), ("remaining", "integer~"),
+        ("change_count", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~")]),
     ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("notifications", "[notification]")]),
