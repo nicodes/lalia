@@ -42,6 +42,13 @@ test("a point is called by the clock of its time zone", () => {
   expect(name).not.toContain("21");
 });
 
+test("the hour that comes twice when the clock goes back has two names", () => {
+  // 0:00 to 4:00 in Los Angeles on the day of the change.
+  const names = periods({ series: hours("2026-11-01T07:00:00Z", 5), bucket: "hour", timezone: "America/Los_Angeles" });
+  expect(new Set(names).size).toBe(5);
+  expect(names.map((n) => /P[DS]T|GMT/.test(n))).toEqual([false, true, true, false, false]);
+});
+
 test("only intervals with some points, but not too many, are offered", () => {
   const days = (n: number) => intervals(n * 86400);
   expect([days(0.25), days(1), days(3), days(7), days(30), days(90), days(900)]).toEqual([["hour"], ["hour"], ["hour", "day"], ["hour", "day"], ["day", "week"], ["day", "week", "month"], ["week", "month"]]);

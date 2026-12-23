@@ -490,6 +490,7 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .chart { position: relative; }
 .chart svg { display: block; touch-action: pan-y; }
 .chart .grid { stroke: var(--line); }
+.chart .notch { stroke: var(--soft); }
 .chart .tick { fill: var(--soft); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart .bar, .chart .point { fill: var(--chart); }
 .chart .second .bar { fill: var(--chart-2); }
