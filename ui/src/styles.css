@@ -212,6 +212,8 @@ button.quote:hover { border-color: var(--link); }
 /* Six of them fit beside the list on a usual screen. */
 .column { flex: 1 1 236px; min-width: 150px; max-width: 360px; display: flex; flex-direction: column; min-height: 0; border-radius: 10px; }
 .column { position: relative; }
+.column.finished > header { border-color: var(--line); }
+.mark-finished { display: flex; color: var(--soft); }
 /* An empty column needs no more than its name, which leaves the room to the others. */
 .column.bare { flex: 0 0 7.6rem; min-width: 0; }
 .column > header { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.2rem 0.45rem 0.4rem; border-bottom: 2px solid var(--ink); }
