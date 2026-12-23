@@ -15,7 +15,6 @@ export interface Ticket { id: number; board: string; board_id: number; column: s
 /** Where a ticket is worked on. The commit is read when asked for, never remembered. */
 export interface Work { repo: string | null; branch: string | null; pr: string | null; commit: string | null; state: "current" | "branch_missing" | "repo_missing" | "unresolved" | null }
 export interface Tag { tag: string; ticket_count: number }
-export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null }
 /** What one agent wrote about another. Only a human administrator can read it. */
 export interface Feedback { id: number; username: string; author: string; body: string; ticket_id: number | null; ticket_title: string | null; created_at: string; redacted_at: string | null }
 export interface Comment { id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[] }
