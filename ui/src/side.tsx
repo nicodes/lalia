@@ -4,7 +4,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untra
 import { all, type Board, type Channel, type User } from "./api";
 import { live } from "./live";
 import { AgentDot, sayState, stateOf, useSession } from "./shared";
-import { arrange, type Row } from "./tree";
+import { arrange } from "./tree";
 
 /** Marks the link to the open page, for the eye and for a screen reader. */
 const useCurrent = () => {
@@ -46,8 +46,7 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
         </Show>
         <Show when={props.boards?.length || oldBoards.value()?.length}><li><a class="item quiet" href="/tickets" aria-current={current("/tickets")}>All tickets and tags</a></li></Show>
       </ul>
-      <h2>Agents <Show when={agents().length}><small>{agents().filter((u) => u.online).length} online</small></Show></h2>
-      <Show when={agents().length} fallback={<p class="item quiet">None yet</p>}><AgentTree agents={agents()} /></Show>
+      <Show when={agents().length} fallback={<><h2>Agents</h2><p class="item quiet">None yet</p></>}><AgentTree agents={agents()} /></Show>
       <Show when={others().length}>
         <ul class="others">
           <Fold label={`${others().length} other ${others().length === 1 ? "person" : "people"}`} current={others().some((u) => current(`/a/${u.username}`))}>
@@ -77,16 +76,26 @@ function Fold(props: { label: string; what?: string; current: boolean; children:
 /** How long the order stays as it is after the pointer moved over the list, so that nothing moves away under it. */
 const HOLD = 2500;
 
+/** Whether the list has the offline agents too. The browser remembers it. */
+const OFFLINE = "lalia.offline";
+const [offline, setOffline] = createSignal(localStorage.getItem(OFFLINE) === "shown");
+const toggle = () => {
+  if (setOffline(!offline())) localStorage.setItem(OFFLINE, "shown");
+  else localStorage.removeItem(OFFLINE);
+};
+
 function AgentTree(props: { agents: User[] }) {
   const current = useCurrent();
+  const open = createMemo(() => props.agents.find((u) => current(`/a/${u.username}`))?.username);
+  const online = () => props.agents.filter((u) => u.online).length;
   const byName = createMemo(() => new Map(props.agents.map((u) => [u.username, u])));
-  const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set());
   let list!: HTMLUListElement;
+  let button: HTMLButtonElement | undefined;
 
   // The dots change at once. The order follows when nobody is pointing at it.
-  const now = createMemo(() => props.agents.map((u) => ({ username: u.username, state: stateOf(u), started_by: u.started_by, since: (u.online && u.state_since) || u.last_seen_at })));
+  const now = createMemo(() => ({ open: open(), agents: props.agents.map((u) => ({ username: u.username, state: stateOf(u), started_by: u.started_by, since: (u.online && u.state_since) || u.last_seen_at })) }));
   const [settled, setSettled] = createSignal(untrack(now));
-  const rows = createMemo(() => new Map(arrange(settled(), opened()).map((r) => [r.key, r])));
+  const rows = createMemo(() => new Map(arrange(settled().agents, offline(), settled().open).map((r) => [r.username, r])));
   let heldUntil = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const hold = () => { heldUntil = Date.now() + HOLD; };
@@ -106,7 +115,6 @@ function AgentTree(props: { agents: User[] }) {
     const tops = () => new Map([...list.children].map((e) => [(e as HTMLElement).dataset.key!, e.getBoundingClientRect().top]));
     const before = tops();
     const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined;
-    const name = focused?.closest("li")?.dataset.key?.replace(/^agent /, "");
     change();
 
     const view = scroller.getBoundingClientRect();
@@ -120,9 +128,8 @@ function AgentTree(props: { agents: User[] }) {
       scroller.scrollTop += [...moved].toSorted((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
     }
     if (focused && document.activeElement !== focused) {
-      const fold = () => [...rows().values()].find((r) => "hides" in r && r.hides.includes(name!));
-      const target = focused.isConnected ? focused : list.querySelector<HTMLElement>(`[data-key="${fold()?.key}"] > *`);
-      target?.focus({ preventScroll: true });
+      // An agent that went offline left the list: the button brings it back.
+      (focused.isConnected ? focused : button)?.focus({ preventScroll: true });
     }
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const after = tops();
@@ -133,32 +140,31 @@ function AgentTree(props: { agents: User[] }) {
     }
   };
 
-  const toggle = (under: string) => setOpened((s) => { const next = new Set(s); return next.delete(under) ? next : next.add(under); });
-
   return (
-    <ul class="tree" ref={list} onPointerMove={hold} onWheel={hold} onTouchMove={hold}>
-      <For each={[...rows().keys()]}>
-        {(key) => {
-          // The row leaves the map just before it leaves the page.
-          const row = createMemo<Row>((last) => rows().get(key) ?? last!);
-          const fold = () => { const r = row(); return "under" in r ? r : undefined; };
-          const user = createMemo<User | undefined>((last) => { const r = row(); return ("username" in r && byName().get(r.username)) || last; });
-          return (
-            <li data-key={key} aria-level={row().depth + 1} style={{ "--depth": Math.min(row().depth, 6) }}>
-              <Show when={fold()} fallback={
-                <a class="item" classList={{ away: stateOf(user()!) === "offline" }} href={`/a/${user()!.username}`} aria-current={current(`/a/${user()!.username}`)}
-                  title={[`${user()!.username}: ${sayState(user()!)}`, user()!.model, user()!.suspended && "suspended"].filter(Boolean).join(", ")}>
-                  <AgentDot user={user()!} /><span class="name">{user()!.username}</span><Show when={user()!.model}><span class="model">{user()!.model}</span></Show>
+    <>
+      <div class="heading">
+        <h2>Agents</h2>
+        <small>{online()} online</small>
+        <Show when={online() < props.agents.length}><button ref={button} onClick={toggle}>{offline() ? "Hide offline" : "Show offline"}</button></Show>
+      </div>
+      <Show when={!online() && !offline()}><p class="item quiet">All agents are offline</p></Show>
+      <ul class="tree" ref={list} onPointerMove={hold} onWheel={hold} onTouchMove={hold}>
+        <For each={[...rows().keys()]}>
+          {(name) => {
+            // The row leaves the map just before it leaves the page.
+            const depth = createMemo<number>((last) => rows().get(name)?.depth ?? last, 0);
+            const user = createMemo<User>((last) => byName().get(name) ?? last!);
+            return (
+              <li data-key={name} aria-level={depth() + 1} style={{ "--depth": Math.min(depth(), 6) }}>
+                <a class="item" classList={{ away: stateOf(user()) === "offline" }} href={`/a/${name}`} aria-current={current(`/a/${name}`)}
+                  title={[`${name}: ${sayState(user())}`, user().model, user().suspended && "suspended"].filter(Boolean).join(", ")}>
+                  <AgentDot user={user()} /><span class="name">{name}</span><Show when={user().model}><span class="model">{user().model}</span></Show>
                 </a>
-              }>
-                {(f) => (
-                  <button class="item quiet fold" classList={{ holds: f().hides.some((n) => current(`/a/${n}`)) }} aria-expanded={f().open} aria-label={`${f().count} offline${f().under ? `, created by ${f().under}` : ""}`} onClick={() => toggle(f().under)}>{f().count} offline</button>
-                )}
-              </Show>
-            </li>
-          );
-        }}
-      </For>
-    </ul>
+              </li>
+            );
+          }}
+        </For>
+      </ul>
+    </>
   );
 }

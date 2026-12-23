@@ -2,20 +2,16 @@
 import type { AgentState } from "./api";
 
 export interface Node { username: string; state: AgentState; started_by: string | null; since: string | null }
-export type Row =
-  | { key: string; depth: number; username: string }
-  /** Stands for the offline agents below `under`, which it hides until somebody opens it. */
-  | { key: string; depth: number; under: string; count: number; open: boolean; hides: string[] };
+export interface Row { depth: number; username: string }
 
 const RANK: Record<AgentState, number> = { working: 0, waiting: 1, idle: 2, offline: 3 };
 const byName = new Intl.Collator(undefined, { numeric: true }).compare;
 
 /**
- * The tree as rows from top to bottom. An offline agent is hidden behind a line that counts it,
- * unless one of the agents below it is still there. `opened` has the parents whose line is open,
- * with "" for the top level.
+ * The tree as rows from top to bottom. Offline agents are only there if `offline` asks for them, after the others.
+ * One that has an online agent below it always stays, and so does `open`, the agent whose page is open.
  */
-export function arrange(agents: Node[], opened: ReadonlySet<string>): Row[] {
+export function arrange(agents: Node[], offline: boolean, open?: string): Row[] {
   const known = new Map(agents.map((a) => [a.username, a]));
   const parent = (a: Node) => {
     // A circle cannot happen, but it would hide everybody in it, so it counts as no parent.
@@ -29,17 +25,18 @@ export function arrange(agents: Node[], opened: ReadonlySet<string>): Row[] {
   const below = new Map<string, Node[]>();
   for (const a of agents) below.set(parent(a), [...(below.get(parent(a)) ?? []), a]);
 
-  /** Of an agent and everybody below it: who is there, the best state, the last sign of life. */
-  const sums = new Map<string, { here: boolean; rank: number; last: string; names: string[] }>();
+  /** Of an agent and everybody below it: whether somebody is online, whether it is shown, the best state, the last sign of life. */
+  const sums = new Map<string, { here: boolean; shown: boolean; rank: number; last: string }>();
   const sum = (a: Node): void => {
-    const all = { here: a.state !== "offline", rank: RANK[a.state], last: a.since ?? "", names: [a.username] };
+    const here = a.state !== "offline";
+    const all = { here, shown: here || offline || a.username === open, rank: RANK[a.state], last: a.since ?? "" };
     for (const child of below.get(a.username) ?? []) {
       sum(child);
       const its = sums.get(child.username)!;
       all.here ||= its.here;
+      all.shown ||= its.shown;
       all.rank = Math.min(all.rank, its.rank);
       if (its.last > all.last) all.last = its.last;
-      all.names.push(...its.names);
     }
     sums.set(a.username, all);
   };
@@ -57,15 +54,12 @@ export function arrange(agents: Node[], opened: ReadonlySet<string>): Row[] {
   const add = (under: string, depth: number) => {
     const members = (below.get(under) ?? []).toSorted(under ? byState : recent);
     const put = (a: Node) => {
-      rows.push({ key: `agent ${a.username}`, depth, username: a.username });
+      rows.push({ depth, username: a.username });
       add(a.username, depth + 1);
     };
-    members.filter((a) => sums.get(a.username)!.here).forEach(put);
-    const gone = members.filter((a) => !sums.get(a.username)!.here);
-    if (!gone.length) return;
-    const open = opened.has(under);
-    rows.push({ key: `offline ${under}`, depth, under, count: gone.length, open, hides: open ? [] : gone.flatMap((a) => sums.get(a.username)!.names) });
-    if (open) gone.forEach(put);
+    const sumOf = (a: Node) => sums.get(a.username)!;
+    members.filter((a) => sumOf(a).here).forEach(put);
+    members.filter((a) => !sumOf(a).here && sumOf(a).shown).forEach(put);
   };
   add("", 0);
   return rows;

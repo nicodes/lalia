@@ -5,6 +5,8 @@ import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { ArchivedNote, Avatar, Failure, Menu } from "./shared";
 
+const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
+
 export function BoardPage() {
   const params = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -44,10 +46,9 @@ export function BoardPage() {
           {(column) => {
             const cards = createMemo(() => (inColumn().get(column.id) ?? []).filter(matches));
             return (
-              <section class="column" aria-label={column.name}>
+              <section class="column" classList={{ bare: !inColumn().get(column.id)?.length }} aria-label={column.name}>
                 <header>
-                  <h2>{column.name} <span>{cards().length}</span></h2>
-                  <Show when={column.description}><p>{column.description}</p></Show>
+                  <h2 title={column.description || undefined}>{column.name} <span>{cards().length}</span></h2>
                 </header>
                 <ul>
                   <For each={cards()}>
@@ -59,7 +60,7 @@ export function BoardPage() {
                         </Show>
                         <footer>
                           <span class="number">#{ticket.id}</span>
-                          <Show when={ticket.comment_count}><span>{ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}</span></Show>
+                          <Show when={ticket.comment_count}><span class="count" role="img" aria-label={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`} title={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}><Bubble />{ticket.comment_count}</span></Show>
                           <Show when={ticket.assignee}>{(name) => <span class="assignee" title={`Assigned to ${name()}`}><Avatar name={name()} /></span>}</Show>
                         </footer>
                       </li>

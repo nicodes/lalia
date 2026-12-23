@@ -78,8 +78,12 @@ main { display: flex; flex-direction: column; min-height: 0; min-width: 0; posit
 .side ::placeholder { color: var(--side-text); }
 .side form { margin-bottom: 0.7rem; }
 .side h2 { margin: 1.1rem 0.55rem 0.2rem; font-size: 0.82rem; font-weight: 600; color: #8e98ad; }
-.side h2 { display: flex; justify-content: space-between; }
-.side h2 small { font-weight: 400; color: inherit; }
+.side .heading { container-type: inline-size; display: flex; align-items: center; gap: 0.6rem; margin: 1.1rem 0.55rem 0.2rem; color: #8e98ad; font-size: 0.82rem; white-space: nowrap; }
+.heading h2 { margin: 0; }
+.heading small { color: inherit; font-size: inherit; }
+.heading button { margin: -0.3rem -0.4rem -0.3rem auto; padding: 0.15rem 0.4rem; border: 0; background: none; color: inherit; font-size: inherit; font-weight: 500; }
+.heading button:hover { background: rgb(255 255 255 / 0.08); color: #fff; }
+@container (max-width: 12.5rem) { .heading small { display: none; } }
 .item { display: flex; align-items: center; gap: 0.45rem; padding: 0.3rem 0.55rem; border-radius: var(--radius); overflow-wrap: anywhere; }
 .item:hover { background: rgb(255 255 255 / 0.07); }
 .item[aria-current] { background: rgb(255 255 255 / 0.15); color: #fff; }
@@ -205,11 +209,13 @@ button.quote:hover { border-color: var(--link); }
 
 /* Boards */
 .board { flex: 1; display: flex; gap: 0.9rem; min-height: 0; padding: 1rem 1.4rem 0.6rem; overflow-x: auto; background: var(--ground); }
-.column { flex: 1 0 264px; max-width: 360px; display: flex; flex-direction: column; min-height: 0; border-radius: 10px; }
+/* Six of them fit beside the list on a usual screen. */
+.column { flex: 1 1 236px; min-width: 150px; max-width: 360px; display: flex; flex-direction: column; min-height: 0; border-radius: 10px; }
 .column { position: relative; }
-.column > header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; align-content: start; min-height: 2.6rem; padding: 0.2rem 0 0.45rem 0.4rem; border-bottom: 2px solid var(--ink); }
-.column > header h2 { overflow-wrap: anywhere; }
-.column > header p { grid-column: 1 / -1; padding-right: 0.4rem; color: var(--soft); font-size: 0.82rem; line-height: 1.35; overflow-wrap: anywhere; }
+/* An empty column needs no more than its name, which leaves the room to the others. */
+.column.bare { flex: 0 0 7.6rem; min-width: 0; }
+.column > header { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.2rem 0.45rem 0.4rem; border-bottom: 2px solid var(--ink); }
+.column > header h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .column .menu summary { color: var(--soft); }
 .column .menu summary:hover { background: var(--wash); color: var(--ink); }
 .column h2 span, .comments h2 span { color: var(--soft); font-weight: 400; margin-left: 0.2rem; }
@@ -221,6 +227,8 @@ button.quote:hover { border-color: var(--link); }
 .card > a:focus-visible { outline: none; }
 .card > a:focus-visible::before { outline: 2px solid var(--link); outline-offset: 1px; }
 .card footer { display: flex; align-items: center; gap: 0.7rem; min-height: 28px; margin-top: 0.45rem; color: var(--soft); font-size: 0.82rem; }
+.count { display: inline-flex; align-items: center; gap: 0.3rem; }
+.glyph { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
 .assignee { margin-left: auto; }
 .column-empty { padding: 0.3rem 0.4rem; color: var(--soft); font-size: 0.87rem; }
 
@@ -404,7 +412,8 @@ dialog::backdrop { background: rgb(15 20 32 / 0.5); }
   .actions { position: static; align-self: start; opacity: 1; background: none; box-shadow: none; }
   .actions > button { display: none; }
   .message .menu-items { min-width: 11rem; }
-  .column { flex-basis: 80vw; }
+  .column { flex: 1 0 80vw; }
+  .column.bare { flex: 0 0 45vw; }
   .board { scroll-snap-type: x proximity; }
   .column { scroll-snap-align: center; }
   .ticket { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
