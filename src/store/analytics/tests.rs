@@ -358,3 +358,47 @@ fn time_board_stats_10_000_tickets() {
     drop(board);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn hours_add_up_to_their_day_in_the_time_zone() {
+    let board = Board::new(true);
+    board.fill(6);
+    let stats = |args: Value| board.stats(args);
+    // The end is one hour after midnight in UTC, so it is still January 8 in Los Angeles.
+    let period = json!({ "since": "2025-01-01T00:00:00Z", "until": "2025-01-09T01:00:00Z", "full": true, "timezone": "america/los_angeles" });
+    let with = |interval: &str| { let mut args = period.clone(); args["interval"] = interval.into(); stats(args) };
+    let (days, hours) = (with("day"), with("hour"));
+    assert_eq!((&days["bucket"], &hours["bucket"]), (&json!("day"), &json!("hour")));
+    assert_eq!(hours["timezone"], "America/Los_Angeles");
+    let list = |stats: &Value| stats["series"].as_array().unwrap().clone();
+    assert_eq!((list(&days).len(), list(&hours).len()), (9, 193));
+    assert_eq!(list(&days)[1]["since"], "2025-01-01T08:00:00.000Z");
+    for day in list(&days) {
+        let inside: Vec<_> = list(&hours).into_iter().filter(|hour| hour["since"].as_str() >= day["since"].as_str() && hour["until"].as_str() <= day["until"].as_str()).collect();
+        for what in ["created", "finished"] {
+            assert_eq!(inside.iter().map(|hour| hour[what]["count"].as_i64().unwrap()).sum::<i64>(), day[what]["count"].as_i64().unwrap(), "{what} {}", day["since"]);
+        }
+        let last = inside.last().unwrap();
+        assert_eq!((&last["until"], &last["open"]["count"]), (&day["until"], &day["open"]["count"]));
+    }
+    assert_eq!(list(&days).iter().map(|day| day["created"]["count"].as_i64().unwrap()).sum::<i64>(), 6);
+
+    // A key names a point, so the same options find its tickets.
+    let hour = list(&hours).into_iter().find(|hour| hour["created"]["count"] == 1).unwrap();
+    let mut behind = period.clone();
+    behind["interval"] = "hour".into();
+    behind["drilldown"] = hour["created"]["key"].clone();
+    assert_eq!(stats(behind)["data"], json!([2]));
+
+    let bucket = |until: &str| stats(json!({ "until": until, "full": true }));
+    assert_eq!(bucket("2025-01-04T00:00:02Z")["bucket"], "hour", "three days, and the time that a request needs");
+    assert_eq!(bucket("2025-01-05T00:00:00Z")["bucket"], "day");
+    assert_eq!(bucket("2025-01-05T00:00:00Z")["timezone"], "UTC");
+    for (key, args) in [("timezone", json!({ "timezone": "Mars/Base" })), ("interval", json!({ "interval": "hour", "until": at(20), "full": true }))] {
+        let mut args = args;
+        args["board"] = "Workshop".into();
+        args["since"] = at(1).into();
+        let error = board.store.call("board.stats", Some(&board.token), args).unwrap_err();
+        assert_eq!((error.code, &error.extra["argument"]), ("INVALID_INPUT", &json!(key)));
+    }
+}

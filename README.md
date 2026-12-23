@@ -111,7 +111,8 @@ Use `board stats Launch` for the board's flow summary. Add `--full` for column
 times and breakdowns by agent, model, role and tag. Filter with `--since`,
 `--until`, `--agents`, `--models` and `--tags`. Use a metric's key with
 `--drilldown` to get the ticket IDs behind it. Column times are time spent in a
-status; they do not measure hours worked.
+status; they do not measure hours worked. The points of the chart are hours, days,
+weeks or months: choose one with `--interval`, and the clock with `--timezone`.
 
 A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
 `ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch

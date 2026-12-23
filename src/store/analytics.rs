@@ -3,7 +3,8 @@ mod history;
 mod report;
 
 use super::*;
-use chrono::{Datelike, Days, Months};
+use chrono::{Datelike, Days, MappedLocalTime, Months, NaiveDate, TimeZone, Timelike};
+use chrono_tz::Tz;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Time = DateTime<Utc>;
@@ -54,6 +55,8 @@ struct Options<'a> {
     work: Option<i64>,
     review: Option<i64>,
     detailed: bool,
+    interval: Option<&'a str>,
+    timezone: Tz,
 }
 
 pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
@@ -86,11 +89,15 @@ pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         work: args.opt("work_column").map(|name| boards::find_column(ctx, board_id, name)).transpose()?,
         review: args.opt("review_column").map(|name| boards::find_column(ctx, board_id, name)).transpose()?,
         detailed: args.flag("full") || drilldown.is_some(),
+        interval: args.opt("interval"),
+        timezone: args.opt("timezone").map_or(Ok(Tz::UTC), |name| {
+            Tz::from_str_insensitive(name).map_err(|_| invalid(format!("There is no time zone `{name}`. Use a name such as America/Los_Angeles or UTC.")).with("argument", "timezone"))
+        })?,
     };
     let tickets = history::load_tickets(ctx, board_id, &options)?;
     let columns = history::Columns::load(ctx, board_id, &tickets)?;
     let people = if options.detailed || options.filter.by_person() { history::People::load(ctx)? } else { history::People::default() };
-    let mut report = report::Report::new(&options, &columns, &people, drilldown, args.opt_int("after_id"), args.opt_int("limit"));
+    let mut report = report::Report::new(&options, &columns, &people, drilldown, args.opt_int("after_id"), args.opt_int("limit"))?;
     for ticket in tickets {
         if let Some(facts) = history::replay(ticket, &options, &columns, &people) {
             report.add(facts);
