@@ -1,5 +1,11 @@
 use super::*;
 
+/// The reasons that mean this agent itself, also with `@here`.
+pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review"];
+/// How long an item that `wait` gave to its agent does not end the next one. After that, the
+/// agent probably lost it, for example in a crash.
+const REPEAT_AFTER: TimeDelta = TimeDelta::minutes(15);
+
 /// `source_state` is worked out from the live item; the content is always the stored copy.
 const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content, n.created_at, n.read_at,
     CASE n.source_kind
@@ -24,9 +30,9 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     let (content, truncated) = if full { (body, false) } else { preview_at(&body, limit) };
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
     let mut source = parse(3)?;
-    let changes = source.as_object_mut().and_then(|fields| {
+    let (fyi, changes) = source.as_object_mut().map_or((None, None), |fields| {
         fields.remove("subscription_resumed");
-        fields.remove("change_ids")
+        (fields.remove("fyi"), fields.remove("change_ids"))
     });
     let files = attachments::list(ctx, source["kind"].as_str().unwrap_or_default(), source["id"].as_i64().unwrap_or_default())?;
     let mut record = json!({
@@ -35,6 +41,9 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
         "created_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?,
         "files": files,
     });
+    if let Some(fyi) = fyi {
+        record["fyi"] = fyi;
+    }
     if let Some(ids) = changes.and_then(|ids| ids.as_array().map(Vec::len)) {
         record["change_count"] = ids.into();
     }
@@ -136,6 +145,8 @@ pub fn read(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 }
 
 pub fn unread(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    // The agent asks for it again, so the next `wait` gives it at once.
+    ctx.tx.execute("DELETE FROM deliveries WHERE notification_id = ?1 AND notification_id IN (SELECT id FROM notifications WHERE user_id = ?2)", [args.id(), ctx.me.id])?;
     if ctx.tx.execute("UPDATE notifications SET read_at = NULL WHERE id = ?1 AND user_id = ?2 AND read_at IS NOT NULL", [args.id(), ctx.me.id])? > 0 {
         changed(ctx);
     }
@@ -171,6 +182,16 @@ pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if marked > 0 {
         changed(ctx);
     }
+    Ok(json!({ "marked": marked }))
+}
+
+/// Save that `wait` gave these items to their agent. They stay unread.
+pub fn delivered(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let marked = ctx.tx.execute(
+        "INSERT INTO deliveries SELECT id, ?1 FROM notifications WHERE user_id = ?2 AND id IN (SELECT value FROM json_each(?3))
+         ON CONFLICT (notification_id) DO UPDATE SET delivered_at = excluded.delivered_at",
+        params![ctx.now, ctx.me.id, args.0["ids"].to_string()],
+    )?;
     Ok(json!({ "marked": marked }))
 }
 
@@ -212,15 +233,85 @@ pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if args.opt_int("after").is_none() && !args.flag("unread") && args.opt("unread_at").is_none() {
         return Ok(json!({ "data": [], "high_water": high_water, "now": ctx.now, "remaining": 0 }));
     }
+    if args.flag("fresh") {
+        return fresh(ctx, args, high_water);
+    }
     let filter = filter(ctx, args)?;
-    let mut page = ctx.page(args, &select(false), "n.id", filter, false, |_, row| {
-        let mut item = json_of(ctx, row, false, STREAM_PREVIEW)?;
-        // A channel can be renamed between delivery and a grouped wait.
-        if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
-            item["current_channel"] = channel.into();
-        }
-        Ok(item)
-    })?;
+    let mut page = ctx.page(args, &select(false), "n.id", filter, false, |_, row| for_listener(ctx, args, row))?;
+    fill(ctx, args, page["data"].as_array_mut())?;
     Ok(json!({ "data": page["data"].take(), "high_water": high_water, "now": ctx.now,
         "remaining": page["remaining"].as_i64().unwrap_or_default() }))
+}
+
+fn for_listener(ctx: &Ctx, args: &Args, row: &Row) -> Res<Value> {
+    let mut item = json_of(ctx, row, false, STREAM_PREVIEW)?;
+    // A channel can be renamed between delivery and a grouped wait.
+    if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
+        item["current_channel"] = channel.into();
+    }
+    Ok(item)
+}
+
+/// Give long texts whole, oldest first, as far as there is space.
+fn fill(ctx: &Ctx, args: &Args, items: Option<&mut Vec<Value>>) -> Res<()> {
+    let Some(items) = items.filter(|_| args.flag("whole")) else { return Ok(()) };
+    // The caller groups the items and adds fields of its own.
+    let space = args.opt_int("byte_limit").unwrap_or(i64::MAX) as usize;
+    let mut used = 1000 + items.iter().map(|item| item.to_string().len()).sum::<usize>();
+    for item in items.iter_mut().filter(|item| item["truncated"] == true) {
+        let whole: String = ctx.tx.query_row("SELECT content FROM notifications WHERE id = ?1", [item["id"].as_i64()], |r| r.get(0))?;
+        let whole = Value::from(whole);
+        let more = whole.to_string().len().saturating_sub(item["content"].to_string().len());
+        if used + more <= space {
+            used += more;
+            item["content"] = whole;
+            item["truncated"] = false.into();
+        }
+    }
+    Ok(())
+}
+
+/// What a `wait` gives to its agent: nothing until there is an item that ends it, then all that is
+/// unread and was not delivered a short time ago. The items that end it come first, as many as
+/// `wakes` says, so the rest is left out first if there is no space.
+fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
+    let since = stamp(ctx.time - REPEAT_AFTER);
+    let recent = "EXISTS (SELECT 1 FROM deliveries d WHERE d.notification_id = n.id AND d.delivered_at > ?)";
+    let direct = DIRECT.iter().map(|reason| format!("n.reasons LIKE '%\"{reason}\"%'")).collect::<Vec<_>>().join(" OR ");
+    let wakes = format!("(json_extract(n.source, '$.fyi') IS NULL{})", if args.flag("direct") { format!(" AND ({direct})") } else { String::new() });
+    let mut data = Vec::new();
+    let (mut remaining, mut waking) = (0, 0);
+    let limit = args.opt_int("limit").unwrap_or(20);
+    let mut left = args.opt_int("byte_limit").unwrap_or(i64::MAX);
+    for (condition, ends) in [(wakes.clone(), true), (format!("NOT {wakes}"), false)] {
+        let mut filter = filter(ctx, args)?;
+        filter.and(&format!("NOT {recent}"), since.clone());
+        filter.raw(condition);
+        let mut page = args.clone();
+        // Nothing overtakes an item that ends the wait and had no space.
+        let space = remaining == 0 && left > 0 && (data.len() as i64) < limit;
+        page.0.insert("limit".into(), if space { limit - data.len() as i64 } else { 1 }.into());
+        page.0.insert("byte_limit".into(), left.max(1).into());
+        let mut found = ctx.page(&page, &select(false), "n.id", filter, false, |_, row| for_listener(ctx, args, row))?;
+        let items = found["data"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        if ends && items.is_empty() {
+            break;
+        }
+        remaining += found["remaining"].as_i64().unwrap_or_default();
+        let bytes = items.iter().map(|item| item.to_string().len() as i64 + 1).sum::<i64>();
+        // A page has at least one item, also without space for it.
+        if !ends && (!space || bytes > left) {
+            remaining += items.len() as i64;
+            break;
+        }
+        left -= bytes;
+        waking += if ends { items.len() } else { 0 };
+        data.extend(items);
+    }
+    fill(ctx, args, Some(&mut data))?;
+    let mut filter = filter(ctx, args)?;
+    filter.and(recent, since);
+    let mut query = ctx.tx.prepare(&format!("SELECT n.id FROM notifications n WHERE {} ORDER BY n.id LIMIT 50", filter.clauses.join(" AND ")))?;
+    let unhandled = query.query_map(rusqlite::params_from_iter(filter.values.iter()), |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({ "data": data, "high_water": high_water, "now": ctx.now, "remaining": remaining, "wakes": waking, "unhandled": unhandled }))
 }

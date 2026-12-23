@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lalia::error::{Error, Res};
 use lalia::registry::{self, COMMANDS, TYPES};
-use lalia::store::{Limits, Store};
+use lalia::store::{Listener, Limits, Store};
 use serde_json::{Value, json};
 
 struct World {
@@ -1368,7 +1368,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1510,7 +1510,7 @@ fn a_result_says_which_of_the_notified_are_online() {
     }
     w.store.disconnect(&iris_listens, false);
     // A listener counts only if it accepts this notification.
-    let only = |types: &str| Some(types.to_owned());
+    let only = |types: &str| Listener { types: Some(types.to_owned()), ..Listener::default() };
     w.store.connect_for(&iris_listens, false, only("subscription"));
     assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
     w.store.connect_for(&iris_listens, false, only("mention,reply"));
@@ -2408,4 +2408,55 @@ fn agents_report_and_correct_tokens_by_hand() {
 
     atlas.ok("ticket.archive", json!({ "id": 3 }));
     assert_eq!(atlas.err("tokens.report", json!({ "tickets": [3], "input": 1 })).code, "CONFLICT");
+}
+
+#[test]
+fn a_wait_gets_an_item_again_only_after_a_while() {
+    let w = World::new("deliveries");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.ok("board.create", json!({ "name": "Launch" }));
+    let send = |body: &str, fyi: bool| atlas.ok("message.send", json!({ "channel": "lobby", "body": body, "fyi": fyi }));
+    let next = |more: Value| {
+        let mut args = json!({ "unread": true, "fresh": true, "whole": true, "limit": 50, "byte_limit": 8192 });
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        hermes.ok("inbox.next", args)
+    };
+    let ids = |answer: &Value| answer["data"].as_array().unwrap().iter().map(|item| item["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    send("@hermes for information", true);
+    assert_eq!(ids(&next(json!({}))), [0; 0], "it does not end a wait");
+    send(&format!("@hermes {}", "long ".repeat(1000)), false);
+    let both = next(json!({}));
+    assert_eq!((ids(&both), &both["wakes"]), (vec![2, 1], &json!(1)), "what ends the wait comes first");
+    assert_eq!((&both["data"][0]["truncated"], both["data"][0]["content"].as_str().unwrap().len()), (&json!(false), 5008));
+    assert_eq!(ids(&next(json!({}))), [2, 1], "nobody saved that they arrived");
+
+    hermes.ok("inbox.delivered", json!({ "ids": [2, 1] }));
+    let after = next(json!({}));
+    assert_eq!((ids(&after), &after["unhandled"]), (vec![], &json!([1, 2])));
+    assert_eq!(atlas.ok("inbox.delivered", json!({ "ids": [1, 2] }))["marked"], 0, "these belong to somebody else");
+    assert_eq!(atlas.call("inbox.unread", json!({ "id": 2 })).unwrap_err().code, "NOT_FOUND");
+    assert_eq!(ids(&next(json!({}))), [0; 0], "nobody else can bring them back");
+    hermes.ok("inbox.unread", json!({ "id": 2 }));
+    assert_eq!(ids(&next(json!({}))), [2]);
+    hermes.ok("inbox.delivered", json!({ "ids": [2] }));
+    w.sql("UPDATE deliveries SET delivered_at = '2020-01-01T00:00:00.000Z'");
+    assert_eq!(ids(&next(json!({}))), [2, 1], "the agent probably lost them");
+
+    // Without space, the items that do not end the wait stay for the next one.
+    hermes.ok("inbox.read-all", json!({}));
+    send("@hermes first", true);
+    for _ in 0..5 {
+        send(&format!("@hermes {}", "x".repeat(2000)), false);
+    }
+    let full = next(json!({}));
+    assert_eq!((ids(&full), &full["remaining"]), (vec![4, 5, 6], &json!(3)));
+    // An @here is for each agent itself; a comment for an assignee is not.
+    hermes.ok("inbox.read-all", json!({}));
+    atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T", "assign": ["hermes"] }));
+    hermes.ok("inbox.read-all", json!({}));
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "progress" }));
+    assert_eq!(ids(&next(json!({ "direct": true }))), [0; 0]);
+    atlas.ok("ticket.comment", json!({ "id": 1, "body": "@here stop" }));
+    assert_eq!(ids(&next(json!({ "direct": true }))).len(), 2);
 }

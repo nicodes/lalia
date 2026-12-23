@@ -554,7 +554,7 @@ fn explicit_logins_do_not_get_posted_or_copied_into_commands() {
         assert!(!result.err.to_string().contains(passcode));
     }
     assert!(w.ok(&["--as", "hermes-1", "inbox", "list"])["data"].as_array().unwrap().is_empty());
-    w.ok(&["--as", "atlas-1", "message", "send", "general", &format!("@hermes-1 {}", "a".repeat(4000))]);
+    w.ok(&["--as", "atlas-1", "message", "send", "general", &format!("@hermes-1 {}", "a".repeat(9000))]);
     let notice = w.ok(&["--as", "hermes-1", "wait"]);
     let command = notice["groups"][0]["notifications"][0]["command"].as_str().unwrap();
     assert!(command.starts_with("lalia inbox view"), "{command}");
@@ -705,18 +705,25 @@ fn wait_wakes_for_old_and_new() {
     assert_eq!(ids(&first["groups"][0]), [1, 3]);
     assert_eq!(first["groups"][1]["ticket_id"], 1);
     assert_eq!(ids(&first["groups"][1]), [2, 4]);
-    assert_eq!(wait(&[]), first, "unhandled items come back");
+    let again = w.run(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    assert_eq!(again.code, 7, "delivered items do not come back at once");
     assert_eq!(w.run(&["--as", "hermes-1", "wait", "--read", "2,999"]).code, 5);
-    assert_eq!(wait(&[]), first, "invalid acknowledgments are atomic");
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "count"])["unread"], 4, "invalid acknowledgments are atomic");
 
     // Acknowledgement is exact, and a newer arrival is still unread.
     w.ok(&["--as", "atlas-1", "message", "send", "team", "@hermes-1 newer"]);
     let remaining = wait(&["--read", "2,4"]);
-    assert_eq!(ids(&remaining["groups"][0]), [1, 3, 5]);
-    assert_eq!(remaining["marked"], 2);
-    let repeated = wait(&["--read", "2,4"]);
-    assert_eq!(repeated["groups"], remaining["groups"], "acknowledgments are retryable");
-    assert_eq!(repeated["marked"], 0);
+    assert_eq!(ids(&remaining["groups"][0]), [5]);
+    assert_eq!((&remaining["marked"], &remaining["unhandled"]), (&json!(2), &json!([1, 3])));
+    let repeated = w.run(&["--as", "hermes-1", "wait", "--read", "2,4", "--timeout", "0"]);
+    assert_eq!((repeated.code, &repeated.err["error"]["marked"]), (7, &json!(0)), "acknowledgments are retryable");
+    // An item that the agent marks as unread ends the wait that is open now.
+    let waiting = w.command(&["--as", "hermes-1", "wait", "--timeout", "20"]).spawn().unwrap();
+    w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+    w.ok(&["--as", "hermes-1", "inbox", "unread", "4"]);
+    let back = finish(waiting).out;
+    assert_eq!((ids(&back["groups"][0]), &back["unhandled"]), (vec![4], &json!([1, 3, 5])));
+    w.ok(&["--as", "hermes-1", "inbox", "read", "4"]);
     assert_eq!(ids(&wait(&["--after", "1"])["groups"][0]), [2, 4], "a cursor ignores read state");
 
     // Acknowledgments take effect even if the command then times out; the
@@ -734,6 +741,84 @@ fn wait_wakes_for_old_and_new() {
     w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--assign", "hermes-1"]);
     assert_eq!(finish(waiting).out["groups"][0]["notifications"][0]["reasons"], json!(["assignment"]));
+}
+
+/// An item counts as delivered only after `wait` printed it.
+#[test]
+fn a_wait_that_cannot_print_leaves_its_items_for_the_next() {
+    let w = World::new("lost-output");
+    w.team(&["atlas-1", "hermes-1"]);
+    w.send("atlas-1", "@hermes-1 one");
+    let mut lost = w.command(&["--as", "hermes-1", "wait"]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    assert!(lost.stdout(writer).spawn().unwrap().wait().unwrap().success());
+    // Two at the same time both get a new item, so no session misses it.
+    let first = w.ok(&["--as", "hermes-1", "wait", "--timeout", "0"]);
+    assert_eq!(first["groups"][0]["notifications"][0]["content"], "@hermes-1 one");
+    let both = [0, 1].map(|_| w.command(&["--as", "hermes-1", "wait", "--timeout", "20"]).spawn().unwrap());
+    w.until("both are listening", || w.ok(&["--as", "hermes-1", "auth", "sessions"]).to_string().contains("\"listening\":true"));
+    std::thread::sleep(Duration::from_millis(500));
+    w.send("atlas-1", "@hermes-1 two");
+    for waiting in both {
+        let got = finish(waiting);
+        assert_eq!(got.out["groups"][0]["notifications"][0]["content"], "@hermes-1 two", "{}", got.err);
+    }
+}
+
+#[test]
+fn a_wait_can_leave_less_urgent_items_for_later_and_collect() {
+    let w = World::new("quiet-wait");
+    w.team(&["atlas-1", "hermes-1", "iris-1"]);
+    w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "T", "--assign", "hermes-1"]);
+    w.ok(&["--as", "hermes-1", "inbox", "read-all"]);
+    let start = |extra: &[&str]| {
+        let waiting = w.command(&[&["--as", "hermes-1", "wait", "--timeout", "30"][..], extra].concat()).spawn().unwrap();
+        w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+        waiting
+    };
+    let texts = |answer: &Value| answer["groups"].as_array().unwrap().iter().flat_map(|group| group["notifications"].as_array().unwrap())
+        .map(|item| item["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    // A comment to an assignee is not for the agent itself. It comes with the mention.
+    let waiting = start(&["--direct"]);
+    let comment = w.ok(&["--as", "atlas-1", "ticket", "comment", "1", "progress"]);
+    assert_eq!((&comment["later"], comment.get("not_listening")), (&json!(["hermes-1"]), None));
+    let fyi = w.ok(&["--as", "atlas-1", "message", "send", "lobby", "@hermes-1 done", "--fyi"]);
+    assert_eq!((&fyi["later"], &fyi["fyi"]), (&json!(["hermes-1"]), &json!(true)));
+    let urgent = w.send("iris-1", "@hermes-1 help");
+    assert!(urgent.get("later").is_none() && urgent.get("not_listening").is_none(), "{urgent}");
+    let got = finish(waiting).out;
+    let mut all = texts(&got);
+    all.sort();
+    assert_eq!(all, ["@hermes-1 done", "@hermes-1 help", "progress"]);
+    let marks: Vec<_> = got["groups"].as_array().unwrap().iter().flat_map(|group| group["notifications"].as_array().unwrap())
+        .filter(|item| item["fyi"] == true).map(|item| item["content"].clone()).collect();
+    assert_eq!(marks, ["@hermes-1 done"]);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "list", "--limit", "2"])["data"][1]["fyi"], true);
+
+    // Without --direct a comment ends it, and --collect gives a burst together.
+    let waiting = start(&["--collect", "2", "--read", "2,3,4"]);
+    for text in ["one", "two", "three"] {
+        w.ok(&["--as", "atlas-1", "ticket", "comment", "1", text]);
+    }
+    assert_eq!(texts(&finish(waiting).out), ["one", "two", "three"]);
+    // The timeout ends a collection, and does not lose what is there.
+    w.ok(&["--as", "hermes-1", "inbox", "read-all"]);
+    w.send("atlas-1", "@hermes-1 last");
+    let began = Instant::now();
+    assert_eq!(texts(&w.ok(&["--as", "hermes-1", "wait", "--collect", "300", "--timeout", "3"])), ["@hermes-1 last"]);
+    assert!(began.elapsed() < Duration::from_secs(6));
+
+    // --fyi marks a text. An assignment in the same command still ends a wait.
+    let waiting = start(&["--read", "8"]);
+    w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "U"]);
+    let given = w.ok(&["--as", "atlas-1", "ticket", "assign", "2", "--add", "hermes-1", "--note", "@iris-1 all yours", "--fyi"]);
+    assert_eq!(given["not_listening"], json!(["iris-1"]));
+    assert_eq!(finish(waiting).out["groups"][0]["notifications"][0].get("fyi"), None);
+    let bare = w.run(&["--as", "atlas-1", "ticket", "move", "2", "Done", "--fyi"]);
+    assert_eq!((bare.code, &bare.err["error"]["argument"]), (2, &json!("fyi")));
 }
 
 /// The core of v0: everybody who listens gets exactly what is theirs, in every session,
@@ -819,14 +904,17 @@ fn only_explicit_actions_change_read_state() {
     let w = World::new("read");
     w.team(&["atlas-1", "hermes-1"]);
     let sent = w.send("atlas-1", "@hermes-1 hi");
-    assert!(sent.get("inbox").is_none(), "nothing is unread");
+    assert_eq!(sent["inbox"], json!({ "user": "atlas-1", "unread": 0, "listening": false }), "a reminder to listen");
     w.listen("hermes-1", &["--include-unread"]).take(1);
     for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
     }
+    let listener = w.listen("hermes-1", &[]);
+    w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
     let read = w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
     assert_eq!(read["marked"], 1);
-    assert!(read.get("inbox").is_none());
+    assert!(read.get("inbox").is_none(), "nothing is unread, and the agent listens");
+    drop(listener);
     assert!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["read_at"].is_string());
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "unread", "1"])["inbox"]["unread"], 1);
 }
@@ -883,7 +971,7 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     let send = w.send("atlas-1", &long);
     assert_eq!(send["id"], 1);
     let names = |answer: &Value| answer.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(names(&send), ["id", "url", "channel", "author", "created_at", "notified"]);
+    assert_eq!(names(&send), ["id", "url", "channel", "author", "created_at", "notified", "inbox"]);
     let named = w.ok(&["--as", "atlas-1", "message", "send", "lobby", &long, "--dry-run", "--fields", "body,truncated"]);
     assert_eq!(named["preview"], json!({ "body": "é".repeat(200), "truncated": true }));
     let schema = w.ok(&["schema", "message", "send"]);
@@ -894,9 +982,9 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(full_send["truncated"], false);
     let create = w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T", "--description", &long]);
     assert_eq!(create["id"], 1);
-    assert_eq!(names(&create), ["id", "url", "board", "column", "assignees", "created_at", "notified"]);
+    assert_eq!(names(&create), ["id", "url", "board", "column", "assignees", "created_at", "notified", "inbox"]);
     let moved = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done"]);
-    assert_eq!(names(&moved), ["id", "url", "column", "position", "updated_at"]);
+    assert_eq!(names(&moved), ["id", "url", "column", "position", "updated_at", "inbox"]);
     w.ok(&["--as", "atlas-1", "ticket", "claim", "1"]);
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "release", "1"])["assignees"], json!([]), "a change to nothing is shown");
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1", "--full"])["description"], long);
@@ -1919,7 +2007,7 @@ fn a_replay_keeps_what_was_unread_when_it_began() {
     let shown: Vec<_> = batch["groups"].as_array().unwrap().iter()
         .flat_map(|group| group["notifications"].as_array().unwrap()).collect();
     assert_eq!(shown.len() + batch["remaining"].as_u64().unwrap() as usize, 116);
-    assert!(shown.iter().all(|item| item["truncated"] == true));
+    assert!(shown.len() > 1);
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["content"], long);
     let mut listener = w.command(&["--as", "hermes-1", "listen", "--include-unread"]).spawn().unwrap();
     let mut out = BufReader::new(listener.stdout.take().unwrap());

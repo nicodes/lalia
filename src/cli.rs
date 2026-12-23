@@ -684,7 +684,7 @@ impl Call<'_> {
             "auth register" => self.register(&args)?,
             "auth migrate" => self.migrate(&args)?,
             "auth rotate" => self.rotate()?,
-            "wait" => self.wait(&args)?,
+            "wait" => return self.wait(&args),
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
         let mut done = done;
@@ -850,7 +850,7 @@ impl Call<'_> {
 
     // Delivery
 
-    fn wait(&self, args: &Args) -> Res<Value> {
+    fn wait(&self, args: &Args) -> Res<()> {
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
         let mut feed = Feed::open(self, args, deadline)?;
         let marked = args.0.get("read").map(|ids| {
@@ -862,24 +862,43 @@ impl Call<'_> {
                 feed.after = after;
                 json!({ "after": after })
             }
-            None => json!({ "unread": true }),
+            None => json!({ "unread": true, "fresh": true, "direct": args.flag("direct"), "collect": args.opt_int("collect").unwrap_or(0) }),
         };
+        query["whole"] = true.into();
         query["once"] = true.into();
         // Older daemons treat `all` as unbounded. Use the paged request.
         query["limit"] = 50.into();
         let mut hold = 0;
         loop {
             query["hold"] = hold.into();
-            let mut found = feed.ask(query.clone(), hold).map_err(|e| match &marked {
-                Some(marked) => e.with("marked", marked.clone()),
-                None => e,
-            })?;
+            if let Some(left) = deadline.filter(|_| query["fresh"] == true).map(|d| d.saturating_duration_since(Instant::now())) {
+                query["within"] = left.as_secs().into();
+            }
+            let mut found = match feed.ask(query.clone(), hold) {
+                Ok(found) => found,
+                // A daemon that is older than this command: every unread item ends the wait.
+                Err(e) if e.extra.contains_key("accepts") && query["whole"] == true => {
+                    for name in ["whole", "fresh", "direct", "collect", "within"] {
+                        query.as_object_mut().expect("the query is an object").remove(name);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(match &marked {
+                    Some(marked) => e.with("marked", marked.clone()),
+                    None => e,
+                }),
+            };
             let remaining = found["remaining"].as_i64().unwrap_or_default();
             let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
             if !data.is_empty() {
                 let items = std::mem::take(data);
-                return Ok(self.wait_batch(items, remaining, args.opt_int("after").is_some(),
-                    marked, found["inbox"].take()));
+                let (ids, mut answer) = self.wait_batch(items, remaining, args.opt_int("after").is_some(), marked, &mut found);
+                self.print(&mut answer)?;
+                if query["fresh"] == true {
+                    // Only now does the agent have them. If this fails, they come again.
+                    let _ = feed.client.call_running("inbox.delivered", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout);
+                }
+                return Ok(());
             }
             hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
                 Some(left) if left.is_zero() => return Err(match marked {
@@ -897,14 +916,18 @@ impl Call<'_> {
         }
     }
 
-    fn wait_batch(&self, mut items: Vec<Value>, mut remaining: i64, replay: bool, marked: Option<Value>, inbox: Value) -> Value {
+    fn wait_batch(&self, mut items: Vec<Value>, mut remaining: i64, replay: bool, marked: Option<Value>, found: &mut Value) -> (Vec<Value>, Value) {
+        let inbox = found["inbox"].take();
         for item in &mut items {
-            shorten_notice(item, crate::store::STREAM_PREVIEW);
             self.expansion(item, "notification");
         }
+        let mut whole = true;
         loop {
+            let mut shown = items.clone();
+            shown.sort_by_key(|item| item["id"].as_i64());
+            let ids = shown.iter().map(|item| item["id"].clone()).collect();
             let next_after = if replay { items.last().and_then(|item| item["id"].as_i64()) } else { None };
-            let mut answer = json!({ "groups": group_notifications(items.clone()), "remaining": remaining,
+            let mut answer = json!({ "groups": group_notifications(shown), "remaining": remaining,
                 "next_after": next_after });
             if !inbox.is_null() {
                 answer["inbox"] = inbox.clone();
@@ -912,10 +935,18 @@ impl Call<'_> {
             if let Some(marked) = &marked {
                 answer["marked"] = marked.clone();
             }
-            if self.render_json(&answer).len() < WAIT_BYTES {
-                return answer;
+            if found["unhandled"].as_array().is_some_and(|ids| !ids.is_empty()) {
+                answer["unhandled"] = found["unhandled"].clone();
             }
-            if items.len() > 1 {
+            if self.render_json(&answer).len() < WAIT_BYTES {
+                return (ids, answer);
+            }
+            if std::mem::take(&mut whole) {
+                for item in &mut items {
+                    shorten_notice(item, crate::store::STREAM_PREVIEW);
+                    self.expansion(item, "notification");
+                }
+            } else if items.len() > 1 {
                 items.pop();
                 remaining += 1;
             } else {
@@ -923,7 +954,7 @@ impl Call<'_> {
                 // budget even when there is just one 2,000-character notice.
                 let characters = items[0]["content"].as_str().unwrap_or_default().chars().count();
                 if characters == 0 {
-                    return answer;
+                    return (ids, answer);
                 }
                 shorten_notice(&mut items[0], characters / 2);
                 self.expansion(&mut items[0], "notification");
@@ -1034,7 +1065,7 @@ impl Feed {
         query["byte_limit"] = json!(WAIT_BYTES);
         let mut pause = Duration::from_millis(100);
         loop {
-            let patience = Duration::from_secs(hold) + self.client.timeout;
+            let patience = Duration::from_secs(hold + query["collect"].as_u64().unwrap_or(0)) + self.client.timeout;
             match self.client.call_running("inbox.next", Some(&self.identity.token), &query, patience) {
                 Ok(batch) => {
                     self.connected = true;

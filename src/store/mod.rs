@@ -42,7 +42,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -106,14 +106,45 @@ pub struct Actor {
     pub session: i64,
 }
 
+/// Which notifications end an open `wait`, or go to an open `listen`.
+#[derive(Clone, Default, PartialEq)]
+pub struct Listener {
+    /// The notification types that it accepts; none means all.
+    pub types: Option<String>,
+    /// It gives an item for information only together with another item.
+    pub defers: bool,
+    /// So it does with each item that is not for this agent itself.
+    pub direct: bool,
+}
+
+/// When a listener gives an item to its agent.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Never,
+    Later,
+    Now,
+}
+
+impl Listener {
+    fn reach(&self, reasons: &[String], fyi: bool) -> Reach {
+        if self.types.as_ref().is_some_and(|types| !reasons.iter().any(|reason| types.contains(reason.as_str()))) {
+            Reach::Never
+        } else if self.defers && (fyi || self.direct && !reasons.iter().any(|reason| inbox::DIRECT.contains(&reason.as_str()))) {
+            Reach::Later
+        } else {
+            Reach::Now
+        }
+    }
+}
+
 /// What a session is doing now. Lost on restart, except for what the database says.
 #[derive(Default)]
 struct Live {
     user: i64,
     /// Held long polls and event streams.
     connections: usize,
-    /// The notification types that each open `wait` or `listen` accepts; none means all.
-    listeners: Vec<Option<String>>,
+    /// Each open `wait` or `listen`.
+    listeners: Vec<Listener>,
     /// When the newest listener connected.
     listened_at: Option<DateTime<Utc>>,
     web: bool,
@@ -156,6 +187,8 @@ pub(crate) struct Ctx<'a> {
     /// Set by redaction, which must also clear the write-ahead log.
     scrub: bool,
     uploads: Vec<crate::attachments::Upload>,
+    /// What this command sends is for information: it does not end a `wait`.
+    fyi: bool,
     /// What the daemon counted before the transaction, for a report of tokens.
     counted: Option<Res<tokens::Count>>,
 }
@@ -232,6 +265,7 @@ fn handler(op: &str) -> Option<Handler> {
         "inbox.unread" => inbox::unread,
         "inbox.read-all" => inbox::read_all,
         "inbox.acknowledge" => inbox::acknowledge,
+        "inbox.delivered" => inbox::delivered,
         "inbox.next" => inbox::next,
         "search" => search::all,
         "message.search" => search::in_messages,
@@ -341,6 +375,9 @@ impl Store {
         if version < 25 {
             tx.execute_batch(include_str!("migrations/0025_tokens.sql"))?;
         }
+        if version < 26 {
+            tx.execute_batch(include_str!("migrations/0026_deliveries.sql"))?;
+        }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
         }
@@ -416,6 +453,11 @@ impl Store {
         if !uploads.is_empty() && (!command.accepts_files() || command.param("note").is_some() && request.args.opt("note").is_none()) {
             return Err(invalid("Attach files only when posting a message, ticket, or comment. A command with `--note` needs a note to attach files."));
         }
+        if request.args.flag("fyi") && command.param("note").is_some() && request.args.opt("note").is_none() {
+            return Err(invalid("`--fyi` needs a `--note`: it marks the note as information.").with("argument", "fyi"));
+        }
+        // A retry with the same key must find the same request, so the option stays in the arguments.
+        let fyi = request.args.flag("fyi");
         if command.short_answer().is_some() {
             request.args.0.remove("full");
         }
@@ -440,7 +482,7 @@ impl Store {
         if !polling {
             self.note_command(&tx, &me, time)?;
         }
-        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path, uploads, counted };
+        let mut ctx = Ctx { tx: &tx, store: self, me, now: stamp(time), time, events: Vec::new(), scrub: false, command: command.path, uploads, fyi, counted };
 
         if request.dry_run {
             let mut preview = ctx.execute(&request.args, run)?;
@@ -488,7 +530,7 @@ impl Store {
         self.authenticate_as(token, true)
     }
 
-    /// Nothing if everything is read. Otherwise also the newest items that somebody sent to this
+    /// Nothing if everything is read and the agent listens. Otherwise also the newest items that somebody sent to this
     /// agent itself, unless the command shows the inbox anyway.
     ///
     /// Only a command that reads gets their text. Lalia compares the output of other commands with
@@ -498,11 +540,13 @@ impl Store {
             return Ok(Value::Null);
         }
         let unread: i64 = db.query_row("SELECT count(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL", [me.id], |r| r.get(0))?;
-        if unread == 0 {
+        let listening = self.is_listening(me.id);
+        // An agent that forgot to listen must see it, also if nothing is unread.
+        if unread == 0 && listening {
             return Ok(Value::Null);
         }
-        let mut notice = json!({ "user": me.name, "unread": unread, "listening": self.is_listening(me.id) });
-        if !matches!(command, "inbox next" | "inbox list" | "inbox search" | "inbox view") {
+        let mut notice = json!({ "user": me.name, "unread": unread, "listening": listening });
+        if unread > 0 && !matches!(command, "inbox next" | "inbox list" | "inbox search" | "inbox view") {
             let newest = inbox::newest(db, me.id, reads)?;
             if !newest.is_empty() {
                 notice["newest"] = newest.into();
@@ -552,32 +596,32 @@ impl Store {
     /// Count a live connection. `web` marks the session as the web app's: its requests go on
     /// by themselves, so only the connection says whether anybody is there.
     pub fn connect(&self, me: &Actor, web: bool) {
-        self.connect_for(me, web, None);
+        self.connect_for(me, web, Listener::default());
     }
 
-    /// Like `connect`, for a listener that accepts only some notification types.
-    pub fn connect_for(&self, me: &Actor, web: bool, types: Option<String>) {
+    /// Like `connect`, for a listener that does not take each notification at once.
+    pub fn connect_for(&self, me: &Actor, web: bool, listener: Listener) {
         let mut live = self.live();
         let entry = live.sessions.entry(me.session).or_default();
         entry.user = me.id;
         entry.web |= web;
         entry.connections += 1;
         if !web {
-            entry.listeners.push(types);
+            entry.listeners.push(listener);
             entry.listened_at = Some(Utc::now());
         }
         self.announce(&mut live);
     }
 
     pub fn disconnect(&self, me: &Actor, web: bool) {
-        self.disconnect_for(me, web, None);
+        self.disconnect_for(me, web, Listener::default());
     }
 
-    pub fn disconnect_for(&self, me: &Actor, web: bool, types: Option<String>) {
+    pub fn disconnect_for(&self, me: &Actor, web: bool, listener: Listener) {
         let mut live = self.live();
         if let Some(entry) = live.sessions.get_mut(&me.session) {
             entry.connections = entry.connections.saturating_sub(1);
-            if !web && let Some(index) = entry.listeners.iter().position(|open| *open == types) {
+            if !web && let Some(index) = entry.listeners.iter().position(|open| *open == listener) {
                 entry.listeners.swap_remove(index);
             }
         }
@@ -600,10 +644,10 @@ impl Store {
         self.live().sessions.values().any(|l| l.user == user && l.connections > 0)
     }
 
-    /// Whether an open `wait` or `listen` of this agent accepts a notification with these reasons.
-    fn accepts(&self, user: i64, reasons: &[String]) -> bool {
+    /// When an open `wait` or `listen` of this agent gives it a notification with these reasons.
+    fn reach(&self, user: i64, reasons: &[String], fyi: bool) -> Reach {
         self.live().sessions.values().filter(|l| l.user == user).flat_map(|l| &l.listeners)
-            .any(|types| types.as_ref().is_none_or(|types| reasons.iter().any(|reason| types.contains(reason.as_str()))))
+            .map(|listener| listener.reach(reasons, fyi)).max().unwrap_or(Reach::Never)
     }
 
     fn session_listening(&self, session: i64) -> bool {
@@ -620,7 +664,7 @@ impl Store {
     /// Worked out for every answer, so a replayed one is right too.
     fn add_online(&self, tx: &Connection, me: &Actor, result: &mut Value) -> Res<()> {
         let Some(names) = result["notified"].as_array() else { return Ok(()) };
-        let (mut online, mut not_listening) = (Vec::new(), Vec::new());
+        let (mut online, mut not_listening, mut later) = (Vec::new(), Vec::new(), Vec::new());
         for name in names {
             let id: Option<i64> = tx.query_row(
                 "SELECT id FROM users WHERE name = ?1 AND suspended_at IS NULL AND EXISTS
@@ -630,17 +674,23 @@ impl Store {
             if is_online {
                 online.push(name.clone());
             }
-            let reasons: Option<String> = tx.query_row(
-                "SELECT reasons FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_id IN (?3, ?4) ORDER BY id DESC LIMIT 1",
-                params![id, me.id, result["id"].as_i64(), result["comment_id"].as_i64()], |r| r.get(0)).optional()?;
-            let reasons: Vec<String> = reasons.and_then(|reasons| serde_json::from_str(&reasons).ok()).unwrap_or_default();
-            if !is_online || !id.is_some_and(|id| self.accepts(id, &reasons)) {
-                not_listening.push(name.clone());
+            let sent: Option<(String, bool)> = tx.query_row(
+                "SELECT reasons, json_extract(source, '$.fyi') IS NOT NULL FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_id IN (?3, ?4) ORDER BY id DESC LIMIT 1",
+                params![id, me.id, result["id"].as_i64(), result["comment_id"].as_i64()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (reasons, fyi) = sent.unwrap_or_default();
+            let reasons: Vec<String> = serde_json::from_str(&reasons).unwrap_or_default();
+            match id.filter(|_| is_online).map_or(Reach::Never, |id| self.reach(id, &reasons, fyi)) {
+                Reach::Never => not_listening.push(name.clone()),
+                Reach::Later => later.push(name.clone()),
+                Reach::Now => {}
             }
         }
         result["notified_online"] = online.into();
         if !not_listening.is_empty() {
             result["not_listening"] = not_listening.into();
+        }
+        if !later.is_empty() {
+            result["later"] = later.into();
         }
         if result["here"]["notified"].as_u64().unwrap_or_default() > 0 {
             let (kind, id) = if let Some(id) = result["comment_id"].as_i64() {
@@ -1106,6 +1156,10 @@ impl Ctx<'_> {
                 subscriptions::clear(self, ticket, user)?;
                 notice_source["change_ids"] = changes;
             }
+            // A new assignment or review request always needs its agent.
+            if self.fyi && !reasons.iter().any(|reason| matches!(*reason, "assignment" | "review")) {
+                notice_source["fyi"] = true.into();
+            }
             let content = catch_up.as_deref().unwrap_or(content);
             self.tx.execute(
                 "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1131,6 +1185,9 @@ impl Ctx<'_> {
                 here["hint"] = hint.into();
             }
             map.insert("here".into(), here);
+        }
+        if self.fyi {
+            map.insert("fyi".into(), true.into());
         }
         if failures.alias {
             map.insert("mention_hint".into(), json!("Use @here to reach the agents in this channel or ticket."));

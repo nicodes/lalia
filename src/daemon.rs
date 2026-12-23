@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use crate::agent_sessions::Sessions;
 use crate::error::{Error, Res, internal, invalid, not_found};
 use crate::files::{self, Home};
-use crate::store::{Actor, Event, Registration, Store, hash, secret};
+use crate::store::{Actor, Event, Listener, Registration, Store, hash, secret};
 
 const DEFAULT_PORT: u16 = 7420;
 /// Keeps somebody connected across the moment between two long polls, or a page reload.
@@ -422,24 +422,24 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
 }
 
 /// Counts an open connection as listening until shortly after it closes.
-struct Listening(App, Actor, Duration, bool, Option<String>);
+struct Listening(App, Actor, Duration, bool, Listener);
 
 impl Listening {
-    fn start(app: &App, me: Actor, web: bool, types: Option<String>) -> Self {
-        app.store.connect_for(&me, web, types.clone());
-        Self(app.clone(), me, GRACE, web, types)
+    fn start(app: &App, me: Actor, web: bool, kind: Listener) -> Self {
+        app.store.connect_for(&me, web, kind.clone());
+        Self(app.clone(), me, GRACE, web, kind)
     }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let (app, me, grace, web, types) = (self.0.clone(), self.1.clone(), self.2, self.3, self.4.take());
+        let (app, me, grace, web, kind) = (self.0.clone(), self.1.clone(), self.2, self.3, self.4.clone());
         if grace.is_zero() {
-            return app.store.disconnect_for(&me, web, types);
+            return app.store.disconnect_for(&me, web, kind);
         }
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            app.store.disconnect_for(&me, web, types);
+            app.store.disconnect_for(&me, web, kind);
             let _ = tokio::task::spawn_blocking(move || app.store.save_last_seen(&me)).await;
         });
     }
@@ -449,6 +449,8 @@ impl Drop for Listening {
 /// after the look wakes us, so nothing falls in between.
 async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
     let deadline = Instant::now() + Duration::from_secs(input["hold"].as_u64().unwrap_or(0).min(25));
+    // The caller gives up then, so an answer must come a moment earlier.
+    let within = input["within"].as_u64().map(|seconds| Instant::now() + Duration::from_secs(seconds.min(1_000_000).saturating_sub(1)));
     let mut events = app.store.events.subscribe();
     let mut closing = app.closing.subscribe();
     let look = || {
@@ -459,10 +461,35 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
         })
     };
     let mut listening: Option<Listening> = None;
+    let kind = Listener { types: (!input["type"].is_null()).then(|| input["type"].to_string()), defers: input["fresh"] == true, direct: input["direct"] == true };
+    // Until then, more items may arrive.
+    let mut collected = None;
     loop {
         let (me, mut batch) = look().await?;
         let has_cursor = input["after"].is_i64() || input["unread"] == true;
         let found = !batch["data"].as_array().is_none_or(Vec::is_empty);
+        if found && let Some(seconds) = input["collect"].as_i64().filter(|seconds| *seconds > 0 && collected.is_none()) {
+            let now = chrono::Utc::now();
+            let first = batch["data"].as_array().into_iter().flatten().take(batch["wakes"].as_u64().map_or(usize::MAX, |wakes| wakes as usize))
+                .filter_map(|item| chrono::DateTime::parse_from_rfc3339(item["created_at"].as_str()?).ok()).min();
+            let left = first.map_or(0, |first| (first.to_utc() + chrono::TimeDelta::seconds(seconds) - now).num_milliseconds()).clamp(0, seconds * 1000);
+            let mut until = Instant::now() + Duration::from_millis(left as u64);
+            if let Some(within) = within {
+                until = until.min(within);
+            }
+            collected = Some(());
+            if until > Instant::now() {
+                listening.get_or_insert_with(|| Listening::start(&app, me, false, kind.clone()));
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => continue,
+                    _ = closing.wait_for(|c| *c) => return Err(Error::new("CONNECTION_FAILED", "The daemon is stopping.")),
+                }
+            }
+        }
+        if !found {
+            // Somebody read the items meanwhile. The next one starts a new collection.
+            collected = None;
+        }
         if found && input["once"] == true && let Some(mut live) = listening.take() {
             // `wait` ends here, so say whether anything is still listening without it.
             live.2 = Duration::ZERO;
@@ -476,7 +503,7 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             return Ok(batch);
         }
         let id = me.id;
-        listening.get_or_insert_with(|| Listening::start(&app, me, false, (!input["type"].is_null()).then(|| input["type"].to_string())));
+        listening.get_or_insert_with(|| Listening::start(&app, me, false, kind.clone()));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -500,7 +527,7 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
     let (store, t) = (app.store.clone(), token.clone());
     let me = blocking(move || store.authenticate(t.as_deref())).await?;
     let id = me.id;
-    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true, None), true);
+    let state = (receiver, app.closing.subscribe(), Listening::start(&app, me, true, Listener::default()), true);
     let stream = futures_util::stream::unfold(state, move |(mut receiver, mut closing, live, first)| {
         let token = token.clone();
         async move {
