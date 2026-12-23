@@ -193,7 +193,7 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         };
         let arg = match name {
             "file" => arg.action(ArgAction::Append),
-            "format" => arg.value_parser(clap::builder::PossibleValuesParser::new(c.formats())),
+            "format" => arg.value_parser(clap::builder::PossibleValuesParser::new(["json", "pretty", "text"])),
             "timeout" => arg.value_parser(clap::value_parser!(u64).range(1..=31_536_000)),
             _ => arg,
         };
@@ -246,7 +246,9 @@ fn run(root: &ArgMatches) -> Res<()> {
     }
     let format = match option("format").or(format.as_deref()) {
         Some("pretty") if command.has_projection() => Format::Pretty,
-        Some("text") if command.has_text() && option("fields").is_none() => Format::Text,
+        // Other agents can read the log of the author, where only the JSON of this answer is hidden.
+        Some("text") if command.path == "feedback send" => Format::Json,
+        Some("text") if command.has_projection() && option("fields").is_none() => Format::Text,
         _ => Format::Json,
     };
     let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
@@ -291,13 +293,16 @@ fn run(root: &ArgMatches) -> Res<()> {
             input["session"] = session.into();
         }
     }
-    if input["limit"].is_null() && let Some(limit) = command.cli_limit() {
+    let full = input["full"] == true;
+    let lines = format == Format::Text && !full && text::row_type(command.returns).is_some_and(text::is_line);
+    if input["limit"].is_null() && let Some(limit) = if lines { Some(100) } else { command.cli_limit() } {
         input["limit"] = limit.into();
     }
     if command.param("byte_limit").is_some() && input["byte_limit"].is_null() {
-        input["byte_limit"] = json!(registry::CLI_PAGE_BYTES);
+        // The daemon counts whole records. These lines are much shorter, and a list of tickets has no descriptions.
+        let titles = command.path == "ticket list" && !full && option("fields").is_none();
+        input["byte_limit"] = json!(registry::CLI_PAGE_BYTES * if lines { 10 } else if titles { 2 } else { 1 });
     }
-    let full = input["full"] == true;
     if command.short_answer().is_some() {
         // The daemon already returns the full record. Presentation must not change
         // the request or its idempotency key, including when using an older daemon.
@@ -339,7 +344,8 @@ fn run(root: &ArgMatches) -> Res<()> {
         call.name_space(&mut result)?;
     }
     call.shorten_answer(&mut result, full);
-    call.print(&mut result)
+    call.say_what_is_missing(&mut result);
+    call.print(&mut result, full)
 }
 
 /// Name the field that was probably meant.
@@ -509,6 +515,12 @@ impl Call<'_> {
             let record = if result["dry_run"] == true { &mut result["preview"] } else { &mut *result };
             shorten(record, field);
         }
+        // A list is for finding a ticket. `ticket view` has the text.
+        if self.command.path == "ticket list" && !full && self.fields().is_none() {
+            for fields in result["data"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+                fields.retain(|name, _| !matches!(name.as_str(), "description" | "truncated"));
+            }
+        }
         if self.command.path == "ticket view" {
             if !full && let Some(description) = result["description"].as_str() {
                 let (preview, clipped) = crate::store::preview_at(description, 4000);
@@ -564,7 +576,7 @@ impl Call<'_> {
         if kind == "notification" && item["source"]["kind"] == "direct" {
             item["answer"] = format!("lalia direct send {} \"<text>\"", item["from"].as_str().unwrap_or_default()).into();
         }
-        if item["truncated"] != true && kind != "hit" && item["change_count"].is_null() {
+        if item["truncated"] != true && kind != "hit" && item["changes_left"].is_null() {
             return;
         }
         let (kind, id) = match kind {
@@ -584,11 +596,23 @@ impl Call<'_> {
         item["command"] = format!("lalia {action}").into();
     }
 
-    fn print(&self, result: &mut Value) -> Res<()> {
+    /// At the start of the answer, because a program often reads only the rows.
+    fn say_what_is_missing(&self, result: &mut Value) {
+        if self.format == Format::Text || !result["next_cursor"].is_string() {
+            return;
+        }
+        let left = result["remaining"].as_i64().map_or("More rows are".into(), |left| if left == 1 { "1 more row is".into() } else { format!("{left} more rows are") });
+        let more = format!("{left} not in this answer. To get them, repeat the command with --cursor and the value of `next_cursor`.");
+        if let Some(fields) = result.as_object_mut() {
+            fields.shift_insert(0, "more".into(), more.into());
+        }
+    }
+
+    fn print(&self, result: &mut Value, full: bool) -> Res<()> {
         // A program shows standard error to its agent too. So the code still reaches the log
         // if the agent keeps its login out of it.
         if matches!(self.command.path, "auth register" | "session link") && let Some(code) = result["link_code"].as_str()
-            && (self.format == Format::Pretty || self.fields().is_some() || !same_output())
+            && (self.format != Format::Json || self.fields().is_some() || !same_output())
         {
             eprintln!("{}", json!({ "link_code": code }));
         }
@@ -612,15 +636,16 @@ impl Call<'_> {
                 _ => keep(result),
             }
         }
-        line(&self.render_json(result));
+        line(&self.render(result, full));
         Ok(())
     }
 
-    fn render_json(&self, result: &Value) -> String {
+    fn render(&self, result: &Value, full: bool) -> String {
         match self.format {
             Format::Json => result.to_string(),
             Format::Pretty => format!("{result:#}"),
-            Format::Text => text::render(self.command.returns, result),
+            Format::Text if self.command.effect == Effect::Write || self.command.short_answer().is_some() => text::render_fields(self.command.returns, result),
+            Format::Text => text::render(self.command.returns, result, full),
         }
     }
 
@@ -695,7 +720,7 @@ impl Call<'_> {
         };
         let mut done = done;
         self.shorten_answer(&mut done, args.flag("full"));
-        self.print(&mut done)
+        self.print(&mut done, args.flag("full"))
     }
 
     // Daemon
@@ -902,7 +927,7 @@ impl Call<'_> {
             if !data.is_empty() {
                 let items = std::mem::take(data);
                 let (ids, mut answer) = self.wait_batch(items, remaining, args.opt_int("after").is_some(), marked, &mut found);
-                self.print(&mut answer)?;
+                self.print(&mut answer, false)?;
                 if query["fresh"] == true {
                     // Only now does the agent have them. If this fails, they come again.
                     let _ = feed.client.call_running("inbox.delivered", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout);
@@ -947,7 +972,7 @@ impl Call<'_> {
             if found["unhandled"].as_array().is_some_and(|ids| !ids.is_empty()) {
                 answer["unhandled"] = found["unhandled"].clone();
             }
-            if self.render_json(&answer).len() < WAIT_BYTES {
+            if self.render(&answer, false).len() < WAIT_BYTES {
                 return (ids, answer);
             }
             if std::mem::take(&mut whole) {

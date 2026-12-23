@@ -155,16 +155,6 @@ impl Command {
         !matches!(self.returns, "none" | "markdown" | "schema") && !self.returns.starts_with("stream")
     }
 
-    /// Whether the answer is something to read, so that it has a `text` format.
-    pub fn has_text(&self) -> bool {
-        const READABLE: &[&str] = &["message", "comment", "ticket", "notification", "hit", "direct_message", "direct_chat"];
-        let kind = self.returns.strip_prefix("page<").and_then(|kind| kind.strip_suffix('>')).unwrap_or(self.returns);
-        self.effect != Effect::Write && (READABLE.contains(&kind) || matches!(kind, "wait_batch" | "linked_item"))
-    }
-    pub fn formats(&self) -> &'static [&'static str] {
-        if self.has_text() { &["json", "pretty", "text"] } else { &["json", "pretty"] }
-    }
-
     pub fn shared_options(&self) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         let mut options = Vec::new();
         if self.effect != Effect::Local {
@@ -183,7 +173,7 @@ impl Command {
         }
         if self.has_projection() {
             options.push(("fields", "Select comma-separated result fields", Some("csv")));
-            options.push(("format", if self.has_text() { "Output format: json (default), pretty, or text for reading" } else { "Output format: json (default) or pretty" }, Some("format")));
+            options.push(("format", "Output format: json (default), pretty, or text: short lines to read", Some("format")));
         }
         options
     }
@@ -480,7 +470,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("tags", Tags, "Only tickets with all of these tags"),
             opt("pr", Url, "Only tickets with this pull request address"),
             opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
-        ]), "page<ticket>", "List tickets on one board or across all boards"),
+        ]), "page<ticket>", "List tickets on one board or across all boards. The CLI leaves out the descriptions without --full; --format text has one line for each ticket"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its comment count, and five newest comment previews (CLI description preview: 4,000 characters). --full gives whole texts: the description and the newest comments, together about 24 KiB"),
         cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket. Quick changes arrive together in one notification"),
         cmd("ticket unsubscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Stop ticket subscription notifications, also if you subscribed to the board of the ticket"),
@@ -708,7 +698,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
-        ("change_count", "integer~"), ("changes", "[subscription_change]~")]),
+        ("change_count", "integer~"), ("changed", "string~"), ("changes_left", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer"), ("wakes", "integer~"), ("unhandled", "[integer]~")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~"), ("unhandled", "[integer]~")]),
     ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("direct", "string~"), ("notifications", "[notification]")]),
@@ -777,7 +767,7 @@ pub fn conforms(ty: &str, value: &Value) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("expected {ty}, got {value}")) }
 }
 
-fn fields_of(ty: &str) -> Option<&'static [(&'static str, &'static str)]> {
+pub(crate) fn fields_of(ty: &str) -> Option<&'static [(&'static str, &'static str)]> {
     TYPES.iter().find(|t| t.0 == ty).map(|t| t.1)
 }
 
@@ -1038,7 +1028,7 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "schema_version": crate::VERSION, "stable": false,
         "commands": commands,
         "types": types,
-        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {data: [x], next_cursor: string?, remaining: integer~}, `a & b` has the fields of both, `a / b` returns either type.",
+        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {more: string~, data: [x], next_cursor: string?, remaining: integer~}, and the CLI adds `more` if rows are missing, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
             "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification. `later` lists those whose open `wait` gives it to them together with the next item that ends it, because of `--fyi` or `wait --direct`.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
