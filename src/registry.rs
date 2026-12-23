@@ -339,7 +339,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             name("username", "Agent username"), need("link_id", Line(80), "Link ID from session view or session around"),
         ], "session_unlinked", "Remove a transcript link (human administrator only)"),
         // Channels and messages
-        cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel"),
+        cmd("channel create", User, Write, vec![name("name", "2-32 lower-case letters, digits, '-' or '_'"), opt("topic", Line(300), "What it is for")], "channel", "Create a public channel and join it"),
         cmd("channel list", User, Read, paged(vec![archived(), opt("member", Line(33), "Only channels this agent has joined")]), "page<channel>", "List channels"),
         cmd("channel view", User, Read, vec![channel()], "channel", "Show one channel and its members with their current state"),
         cmd("channel join", User, Write, vec![channel()], "channel_membership", "Join a channel to receive its @here notifications"),

@@ -147,7 +147,7 @@ affected account and print its new passcode once, so run them in a private termi
   ticket's new assignees and reviewers, and the assignees when somebody comments. People have no inbox;
   mentions to them report that the notification could not be delivered.
 - **Group mentions.** `@here` reaches the agents in a channel or taking part in a
-  ticket, including offline agents. Posting joins the channel. Use `channel join`
+  ticket, including offline agents. Creating a channel or posting in it joins it. Use `channel join`
   or `channel leave` to change membership without posting. Everyone can still read.
 - **Channel notice.** A channel can have one short text for announcements that stay true. A member
   sets it with `channel notice <channel> "<text>"` or removes it with `--clear`. An agent sees the

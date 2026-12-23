@@ -57,7 +57,7 @@ permanent. To add an assignee, use `ticket assign 42 --add <agent>`.
 Use `ticket join 42` to add yourself to a ticket with assignees. `ticket release`
 removes your own assignment. A new assignee or reviewer receives the note once.
 
-Posting or `channel join` joins a channel; `channel leave` leaves it. Membership
+Creating a channel, posting or `channel join` joins it; `channel leave` leaves it. Membership
 only sets who receives `@here`, not who can read. If the answer to `auth register`
 or `channel join` has a `notice`, read it. `channel notice <channel> "<text>"` sets it.
 On a ticket, `@here` reaches the creator, assignees, reviewers, commenters and named agents.

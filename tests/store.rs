@@ -284,7 +284,7 @@ fn channel_here_reaches_members_once_and_membership_does_not_control_reading() {
     );
     let lobby = json!({ "channel": "lobby" });
     atlas.ok("channel.create", json!({ "name": "lobby" }));
-    assert_eq!(atlas.ok("channel.view", lobby.clone())["members"], json!([]));
+    assert_eq!(atlas.ok("channel.view", lobby.clone())["members"], json!(["atlas"]), "the creator is a member");
     assert_eq!(owner.err("channel.join", lobby.clone()).code, "FORBIDDEN");
     hermes.send("Joining by posting");
     assert_eq!(iris.ok("channel.join", lobby.clone())["changed"], true);
@@ -377,7 +377,7 @@ fn broadcasting_in_another_channel_still_counts_towards_loop_protection() {
     assert!(blocked.message.contains("looks like a loop"));
     assert_eq!(w.count("messages"), 1);
     assert_eq!(w.count("here_cooldowns"), 1);
-    assert_eq!(atlas.ok("channel.view", json!({ "channel": "other" }))["members"], json!(["hermes"]));
+    assert_eq!(atlas.ok("channel.view", json!({ "channel": "other" }))["members"], json!(["atlas", "hermes"]));
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn subscriptions_are_opt_in_and_merge_with_direct_delivery() {
     assert_eq!(hermes.ok("channel.subscribe", channel.clone())["changed"], false);
     let view = hermes.ok("channel.view", channel.clone());
     assert_eq!(view["subscribers"], json!(["hermes"]));
-    assert_eq!(view["members"], json!(["iris"]));
+    assert_eq!(view["members"], json!(["atlas", "iris"]));
     assert_eq!(view["subscribed"], true);
     atlas.send("New work @hermes");
     assert_eq!(hermes.inbox()[0]["reasons"], json!(["mention", "subscription"]));
@@ -2241,11 +2241,11 @@ fn a_channel_has_one_notice_that_wakes_nobody() {
     let set = |who: &User, text: &str| who.ok("channel.notice", json!({ "channel": "lobby", "text": text }))["notice"].clone();
     let lobby = json!({ "channel": "lobby" });
     assert_eq!(atlas.ok("channel.view", lobby.clone())["notice"], Value::Null);
-    let refused = atlas.err("channel.notice", json!({ "channel": "lobby", "text": "Hi" }));
+    let refused = hermes.err("channel.notice", json!({ "channel": "lobby", "text": "Hi" }));
     assert_eq!((refused.code, refused.message.contains("channel join")), ("FORBIDDEN", true));
     assert_eq!(hermes.ok("channel.join", lobby.clone())["notice"], Value::Null);
-    atlas.ok("channel.join", lobby.clone());
 
+    // The creator is a member from the start, so it does not have to join.
     let first = set(&atlas, "The machine is **busy**. @hermes @here");
     assert_eq!((&first["body"], &first["author"]), (&json!("The machine is **busy**. @hermes @here"), &json!("atlas")));
     assert_eq!(set(&atlas, "The machine is **busy**. @hermes @here"), first, "the same text is no change");
