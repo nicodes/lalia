@@ -295,6 +295,7 @@ impl Store {
         }
         if version < 19 {
             tx.execute_batch(include_str!("migrations/0019_ticket_prs.sql"))?;
+            ticket_prs::normalize(&tx)?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

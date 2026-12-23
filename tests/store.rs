@@ -880,6 +880,11 @@ fn pull_request_lists_are_independent_of_branch_data_and_report_changes() {
     }
     assert_eq!(atlas.err("ticket.pr", json!({ "id": 1, "add": two, "remove": two })).code, "INVALID_INPUT");
     assert_eq!(atlas.err("ticket.pr", scope.clone()).code, "INVALID_INPUT");
+    let too_many: Vec<_> = (0..51).map(|n| format!("https://example.org/many/{n}")).collect();
+    assert!(atlas.err("ticket.pr", json!({ "id": 1, "add": too_many })).message.contains("at most 50"));
+    let same = "HTTPS://Example.ORG/pull/3";
+    assert_eq!(atlas.ok("ticket.pr", json!({ "id": 1, "add": same }))["prs"], changed["prs"], "only the scheme and the host ignore case");
+    assert_eq!(atlas.ok("ticket.list", json!({ "pr": same }))["data"].as_array().unwrap().len(), 1);
     let many: Vec<_> = (0..50).map(|n| format!("https://example.org/many/{n}")).collect();
     assert!(atlas.err("ticket.pr", json!({ "id": 1, "add": many })).message.contains("at most 50"));
     assert_eq!(atlas.ok("ticket.view", scope.clone())["prs"], changed["prs"], "a refused change adds nothing");
@@ -913,7 +918,7 @@ fn upgrade_moves_single_pull_requests_and_keeps_local_branches() {
     w.sql("DROP TABLE ticket_work; DROP TABLE ticket_prs;");
     w.sql(include_str!("../src/store/migrations/0007_ticket_work.sql"));
     w.sql("INSERT INTO ticket_work VALUES (1, '/fixture', '/fixture/.git', 1, 2, 'feature', 'https://example.org/pull/1');
-           INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://example.org/pull/2');
+           INSERT INTO ticket_work (ticket_id, pr) VALUES (2, 'https://Example.org/pull/2');
            PRAGMA user_version = 17;");
     let token = atlas.1.clone();
     let w = w.reopen();
