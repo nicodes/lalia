@@ -708,6 +708,30 @@ fn user_activity_paginates_and_hides_deleted_or_redacted_bodies() {
 }
 
 #[test]
+fn people_see_only_the_harness_name_from_an_agents_latest_link() {
+    let w = World::new("agent-harness");
+    let (atlas, hermes, reader) = (w.agent("atlas"), w.agent("hermes"), w.human("reader"));
+    for agent in [&atlas, &hermes] {
+        agent.ok("user.model", json!({ "model": "example-model" }));
+    }
+    w.sql("INSERT INTO session_links (user_id, link_id, program, session, file, linked_at)
+        SELECT id, 'a', 'codex', 'newest-session', 'log-file', '2026-01-02T00:00:00.000Z' FROM users WHERE name = 'atlas'
+        UNION ALL SELECT id, 'b', 'opencode', 'same-session', NULL, '2026-01-02T00:00:00.000Z' FROM users WHERE name = 'atlas'
+        UNION ALL SELECT id, 'c', 'claude', 'older-session', NULL, '2026-01-01T00:00:00.000Z' FROM users WHERE name = 'atlas'");
+
+    let people = reader.ok("user.list", json!({}));
+    let rows = people["data"].as_array().unwrap();
+    let user = |name| rows.iter().find(|row| row["username"] == name).unwrap();
+    assert_eq!(user("atlas")["harness"], "Codex");
+    assert_eq!(user("hermes").get("harness"), Some(&Value::Null));
+    assert_eq!(user("hermes")["model"], user("atlas")["model"]);
+    assert!(user("reader").get("harness").is_none());
+    for field in ["link_id", "program", "session", "session_id", "file", "linked_at"] {
+        assert!(user("atlas").get(field).is_none(), "unexpected field {field}");
+    }
+}
+
+#[test]
 fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     let w = World::new("agent-only");
     let (atlas, hermes, owner, reader) = (w.agent("atlas"), w.agent("hermes"), w.admin("owner"), w.human("reader"));

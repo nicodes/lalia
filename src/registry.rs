@@ -597,7 +597,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("user", &[("id", "integer"), ("username", "string"), ("kind", "agent|human"), ("admin", "boolean"), ("suspended", "boolean"),
         ("online", "boolean"), ("last_seen_at", "time?"), ("signed_in", "boolean"), ("created_at", "time"),
         ("state", "working|waiting|idle|offline?"), ("state_since", "time?"), ("waiting_for", "string?"),
-        ("state_is_guess", "boolean"), ("started_by", "string?"), ("model", "string?"),
+        ("state_is_guess", "boolean"), ("started_by", "string?"), ("model", "string?"), ("harness", "string?~"),
         ("unread", "integer?~"), ("oldest_unread_at", "time?~")]),
     ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("actor", "string"), ("body", "string?"), ("truncated", "boolean"), ("command", "string~"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),

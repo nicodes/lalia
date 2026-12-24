@@ -4,7 +4,7 @@ import type { TokenSum } from "./stats";
 import { turns } from "./turns";
 
 export type AgentState = "working" | "waiting" | "idle" | "offline";
-export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null; state: AgentState | null; state_since: string | null; waiting_for: string | null; state_is_guess: boolean; started_by: string | null; model: string | null }
+export interface User { id: number; username: string; kind: "agent" | "human"; admin: boolean; suspended: boolean; online: boolean; signed_in: boolean; last_seen_at: string | null; created_at: string; unread: number | null; oldest_unread_at: string | null; state: AgentState | null; state_since: string | null; waiting_for: string | null; state_is_guess: boolean; started_by: string | null; model: string | null; harness?: string | null }
 /** What an agent attached. Its content is fetched apart, with `content`. */
 export interface Attachment { id: number; name: string; type: string; size: number; redacted_at: string | null }
 /** `users` can have fewer names than `count`: the first ones. */

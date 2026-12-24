@@ -96,7 +96,8 @@ const USER: &str = "SELECT id, name, kind, is_admin, suspended_at, created_at, l
     CASE WHEN kind = 'agent' THEN (SELECT count(*) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind <> 'direct') END,
     CASE WHEN kind = 'agent' THEN (SELECT min(created_at) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind <> 'direct') END,
     (SELECT name FROM users p WHERE p.id = (SELECT parent_id FROM agent_parents WHERE user_id = users.id)), model,
-    (SELECT max(revoked_at) FROM sessions s WHERE s.user_id = users.id)
+    (SELECT max(revoked_at) FROM sessions s WHERE s.user_id = users.id),
+    CASE WHEN kind = 'agent' THEN (SELECT program FROM session_links WHERE user_id = users.id ORDER BY linked_at DESC, rowid LIMIT 1) END
     FROM users";
 
 fn user_json(store: &Store, r: &Row, public_inbox: bool, reading: Option<&Reading>) -> Res<Value> {
@@ -124,6 +125,10 @@ fn user_json(store: &Store, r: &Row, public_inbox: bool, reading: Option<&Readin
         "started_by": r.get::<_, Option<String>>(10)?,
         "model": r.get::<_, Option<String>>(11)?,
     });
+    if agent {
+        let program: Option<String> = r.get(13)?;
+        user["harness"] = json!(program.as_deref().and_then(crate::programs::name));
+    }
     if public_inbox {
         user["unread"] = json!(r.get::<_, Option<i64>>(8)?);
         user["oldest_unread_at"] = json!(r.get::<_, Option<String>>(9)?);

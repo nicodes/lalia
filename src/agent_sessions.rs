@@ -173,6 +173,7 @@ impl Sessions {
                 return Err(changed());
             }
             pending.remove(&user);
+            store.emit(json!({ "type": "people" }));
             return Ok(json!({ "unlinked": true }));
         }
         // A cursor is a place in one log, and the current link can change between two pages.
@@ -373,7 +374,7 @@ fn save(store: &Store, user: i64, login: Option<i64>, program: &str, session: &S
     let db = store.db();
     // The account ran here, also if it gets no link.
     db.execute("INSERT OR IGNORE INTO session_authors (user_id, program, session, file) VALUES (?1, ?2, ?3, ?4)", params![user, program, session.id, session.file])?;
-    Ok(db.execute(
+    let saved = db.execute(
         "INSERT INTO session_links (user_id, link_id, program, session, file, linked_at)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
           WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1 AND suspended_at IS NULL)
@@ -381,7 +382,12 @@ fn save(store: &Store, user: i64, login: Option<i64>, program: &str, session: &S
                 THEN NOT EXISTS (SELECT 1 FROM session_links WHERE program = ?3 AND session = ?4 AND user_id != ?1)
                 ELSE EXISTS (SELECT 1 FROM sessions WHERE id = ?7 AND user_id = ?1 AND revoked_at IS NULL) END",
         params![user, secret(), program, session.id, session.file, stamp(at), login],
-    )? != 0)
+    )? != 0;
+    drop(db);
+    if saved {
+        store.emit(json!({ "type": "people" }));
+    }
+    Ok(saved)
 }
 
 fn unavailable(reason: String) -> Error {
