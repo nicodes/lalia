@@ -1,3 +1,4 @@
+import { A } from "@solidjs/router";
 import { createMemo, For, Show } from "solid-js";
 import { all, type Board, type Ticket } from "./api";
 import { ShowClosed, TicketCard, useShowClosed } from "./board";
@@ -24,6 +25,7 @@ export function AllBoardsPage() {
       <header class="bar">
         <h1>All boards tickets</h1>
         <p>Active and archived boards</p>
+        <A class="bar-link" href="/analytics">All boards analytics</A>
       </header>
       <div class="filter-bar">
         <ShowClosed checked={showClosed()} onChange={setShowClosed} />

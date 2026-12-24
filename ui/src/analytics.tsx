@@ -80,7 +80,9 @@ function Analytics(props: { allBoards?: boolean }) {
       <header class="bar analytics-bar">
         <h1><Show when={!props.allBoards} fallback="All boards"><A href={`/b/${boardId()}`}>{board.value()?.name}</A></Show></h1>
         <p>Analytics</p>
-        <Show when={!props.allBoards}><A class="bar-link" href={analyticsHref("/analytics", location.search)}>All boards analytics</A></Show>
+        <Show when={props.allBoards} fallback={<A class="bar-link" href={analyticsHref("/analytics", location.search)}>All boards analytics</A>}>
+          <A class="bar-link" href="/boards">All boards tickets</A>
+        </Show>
       </header>
       <div class="scroll analytics">
         <Show when={props.allBoards}><p class="fine archive-scope">Includes active and archived boards.</p></Show>

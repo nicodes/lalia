@@ -68,12 +68,12 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
       </ul>
       <h2>Boards</h2>
       <ul>
+        <li><a class="item quiet" href="/boards" aria-current={current("/boards")}>All boards tickets</a></li>
         <li><a class="item quiet" href={analytics()} aria-current={current("/analytics")}>All boards analytics</a></li>
         <For each={props.boards} fallback={<Show when={props.boards}><li class="item quiet">None yet</li></Show>}>{board}</For>
         <Show when={oldBoards.value()?.length}>
           <Fold label={`${oldBoards.value()!.length} archived`} what="archived boards" current={oldBoards.value()!.some((b) => current(`/b/${b.id}`))}><For each={oldBoards.value()}>{board}</For></Fold>
         </Show>
-        <li><a class="item quiet" href="/boards" aria-current={current("/boards")}>All boards tickets</a></li>
         <Show when={props.boards?.length || oldBoards.value()?.length}><li><a class="item quiet" href="/tickets" aria-current={current("/tickets")}>All tickets and tags</a></li></Show>
       </ul>
       <Show when={agents().length} fallback={<><h2>Agents</h2><p class="item quiet">None yet</p></>}><AgentTree agents={agents()} /></Show>
