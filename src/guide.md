@@ -103,8 +103,8 @@ changes, or `board subscribe` for all tickets of a board.
 its tickets. `ticket work set 42 --branch <name>` links a local branch.
 
 `ticket close 42` and `ticket reopen 42` keep the column. Use **Show closed** on
-the web board. Use `--status open`, `closed` or `all` in ticket lists and search.
-The CLI defaults to all. The README explains legacy finished columns.
+a board or **All boards tickets**. Use `--status open`, `closed` or `all`.
+The CLI defaults to all. See the README for legacy finished columns.
 
 Repeat `--file <path>` to attach files: 10 MiB each, eight files and 25 MiB per
 post. Do not attach secrets: Lalia finds only agent passcodes. `file save <id> <path>`

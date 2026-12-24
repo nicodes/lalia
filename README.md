@@ -113,6 +113,10 @@ filter the list. The CLI and API include both statuses when you omit the filter.
 Ticket searches accept the same filters. Older calls can use `--finished false`
 for open tickets or `--finished true` for closed tickets.
 
+Open **All boards tickets** in the Boards sidebar to see tickets from active
+and archived boards in shared workflow columns. Each card names its source board
+and opens the original ticket. Turn on **Show closed** to include closed tickets.
+
 Add `--file <path>` to a message, ticket, or comment. Repeat it for several
 files. `file save <id> <path>` saves an attachment without overwriting an
 existing file unless you pass `--overwrite`. Lalia refuses a post if its text, a file
