@@ -6,18 +6,27 @@ import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
 import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Fyi, Markdown, Menu, PersonName, point, stateOf, STATES, Time, useSession } from "./shared";
+import { TextComposer } from "./text-composer";
 import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
   const params = useParams<{ name: string; message?: string }>();
   const [search] = useSearchParams<{ m?: string }>();
   const navigate = useNavigate();
+  const { me } = useSession();
   /** The channel of this address, by ID: its name can change while it is open. */
   let known: { id: number; name: string } | undefined;
   const channel = live(() => params.name, (name) => call<Channel>("channel.view", { channel: known?.name === name ? String(known.id) : name }), (c) => c.type === "channels");
   const [part, setPart] = createSignal<Part>();
   const [missing, setMissing] = createSignal<number>();
   const [failed, setFailed] = createSignal<Failed>();
+  const [reply, setReply] = createSignal<{ id: number; author: string; button: HTMLButtonElement }>();
+  const mayReply = () => me().kind === "human" && !!channel.value() && !channel.value()?.archived_at;
+  const replying = () => {
+    const target = reply();
+    const message = target && part()?.messages.find((m) => m.id === target.id);
+    return mayReply() && message && !message.deleted_at ? target : undefined;
+  };
   let scroller: HTMLDivElement | undefined;
 
   const atEnd = () => !scroller?.isConnected || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
@@ -66,6 +75,7 @@ export function ChannelPage() {
     failed: setFailed,
   });
   let renamed = false;
+  createEffect(on(() => params.name, () => setReply(undefined), { defer: true }));
   createEffect(on(() => [params.name, params.message, search.m] as const, ([name, message, old]) => {
     // The form of older links.
     if (!message && old) return navigate(toMessage(name, Number(old)), { replace: true });
@@ -110,7 +120,9 @@ export function ChannelPage() {
               <For each={shown().messages.map((m) => m.id)} fallback={<Empty title="Nothing here yet"></Empty>}>
                 {(id, i) => {
                   const message = createMemo<Message>((before) => part()?.messages.find((m) => m.id === id) ?? before!);
-                  return <Row message={message()} previous={part()?.messages[i() - 1]} onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))} />;
+                  return <Row message={message()} previous={part()?.messages[i() - 1]}
+                    onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))}
+                    onReply={mayReply() ? (button) => setReply({ id, author: message().author, button }) : undefined} />;
                 }}
               </For>
             </ol>
@@ -118,6 +130,14 @@ export function ChannelPage() {
         </Show>
         <Show when={part()?.later}><button class="link more" onClick={() => (params.message ? navigate(`/c/${params.name}`) : view.go({ name: params.name }))}>Go to the newest messages</button></Show>
       </div>
+      <Show when={replying()} keyed>
+        {(target) => <div class="channel-composer">
+          <TextComposer draftKey={`${me().username}:reply:${target.id}`} label={`Reply to ${target.author}`} action="Send reply"
+            send={(body, idempotency_key) => call<Message>("message.reply", { id: target.id, body, idempotency_key })}
+            onCancel={() => { setReply(undefined); target.button.focus({ preventScroll: true }); }}
+            onSent={(sent) => { setReply(undefined); navigate(toMessage(sent.channel, sent.id)); }} />
+        </div>}
+      </Show>
       <Show when={channel.value()?.archived_at}>{(at) => <ArchivedNote what="channel" at={at()} />}</Show>
     </Show>
   );
@@ -182,7 +202,7 @@ function Members(props: { names: string[]; subscribers: string[] }) {
 
 const plain = (text: string) => text.replace(/[*_`#>\n]+/g, " ").replace(/ {2,}/g, " ").trim();
 
-function Row(props: { message: Message; previous?: Message; onJump: (id: number) => void }) {
+function Row(props: { message: Message; previous?: Message; onJump: (id: number) => void; onReply?: (button: HTMLButtonElement) => void }) {
   const { me } = useSession();
   const m = () => props.message;
   /** Follows on from the same author, so it needs no name of its own. */
@@ -191,7 +211,7 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
   return (
     <>
       <Day at={m().created_at} previous={props.previous?.created_at} />
-      <li class="message" classList={{ joined: joined() }} id={`message-${m().id}`}>
+      <li class="message" classList={{ joined: joined() }} id={`message-${m().id}`} tabIndex={-1}>
         <Show when={!joined()}><Avatar name={m().author} /></Show>
         <div class="message-body">
           <Show when={!joined()}><p class="byline"><b><PersonName name={m().author} /></b> <Time at={m().created_at} href={toMessage(m().channel, m().id)} /></p></Show>
@@ -213,7 +233,8 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
             <Reactions reactions={m().reactions} />
           </Show>
         </div>
-        <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin} />
+        <Actions path={toMessage(m().channel, m().id)} kind="message" id={m().id} redact={!m().redacted_at && me().kind === "human" && me().admin}
+          onReply={m().deleted_at ? undefined : props.onReply} />
       </li>
     </>
   );

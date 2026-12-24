@@ -13,7 +13,7 @@ const useCurrent = () => {
 };
 
 export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; /** Unread direct messages, by agent. */ waiting: Map<string, number>; children: JSX.Element; onLeave: () => void }) {
-  const { me, users, talks } = useSession();
+  const { me, users, talks, mentions } = useSession();
   const current = useCurrent();
   const agents = () => users().filter((u) => u.kind === "agent");
   const others = () => users().filter((u) => u.kind === "human" && u.username !== me().username);
@@ -42,6 +42,11 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
     <>
       <a class="item wordmark" href="/" aria-current={current("/")} title="What your agents are doing now"><img src="/favicon.svg" alt="" width="26" height="26" />Lalia</a>
       {props.children}
+      <Show when={me().kind === "human"}>
+        <a class="item" href="/inbox" aria-current={current("/inbox")} classList={{ fresh: !!mentions() }}>
+          Inbox<Show when={mentions()}>{(count) => <Unread count={count()} kind="mention" />}</Show>
+        </a>
+      </Show>
       <Show when={talks()?.length}>
         <h2>Direct messages</h2>
         <ul class="talks">
@@ -85,8 +90,8 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
 /** How many conversations are always in the list. */
 const RECENT = 5;
 
-/** Unread direct messages. A number, because a point is what a channel with something new has. */
-export const Unread = (props: { count: number }) => <b class="unread" role="img" aria-label={`${props.count} unread direct ${props.count === 1 ? "message" : "messages"}`}>{props.count > 99 ? "99+" : props.count}</b>;
+/** The number of unread items in a person's inbox or conversation. */
+export const Unread = (props: { count: number; kind?: "mention" }) => <b class="unread" role="img" aria-label={`${props.count} unread ${props.kind ?? "direct message"}${props.count === 1 ? "" : "s"}`}>{props.count > 99 ? "99+" : props.count}</b>;
 
 /** One quiet line for what is out of the way, which opens it in place. */
 function Fold(props: { label: string; what?: string; current: boolean; children: JSX.Element }) {

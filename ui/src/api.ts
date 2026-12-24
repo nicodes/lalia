@@ -26,6 +26,11 @@ export interface Feedback { id: number; username: string; author: string; body: 
 export interface Direct { id: number; person: string; agent: string; author: string; from_person: boolean; body: string; created_at: string; redacted_at: string | null }
 /** A conversation of the person who is signed in. `last.body` is only the start of a long text, and `last.truncated` says so. */
 export interface Chat { /** The agent. */ with: string; unread: number; last: Direct & { truncated: boolean } }
+export type MentionSource =
+  | { kind: "message"; id: number; channel: string }
+  | { kind: "ticket"; id: number; board: string }
+  | { kind: "comment"; id: number; ticket_id: number; board: string; correction?: boolean };
+export interface Mention { id: number; from: string; source: MentionSource; source_state: "available" | "edited" | "deleted" | "redacted"; content: string; truncated: boolean; created_at: string; read_at: string | null }
 export interface Comment { /** It corrects the text of its ticket. */ correction?: boolean; /** It was sent with `--fyi`. */ fyi?: boolean; id: number; ticket_id: number; author: string; body: string; created_at: string; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
 export interface TicketEvent { id: number; type: string; actor: string; data: Record<string, unknown>; created_at: string }
 /** Something somebody said or did in Lalia. Types other than `message` are those of `TicketEvent`. */
@@ -120,6 +125,9 @@ export async function all<T>(op: string, args: object = {}): Promise<T[]> {
 
 /** Every conversation of the person who is signed in, the newest first. */
 export const chats = () => all<Chat>("direct.chats");
+
+export const countMentions = () => call<{ unread: number }>("inbox.count");
+export const readMention = (id: number) => call<{ marked: number }>("inbox.read", { ids: [id] });
 
 /** One page of a conversation, the newest text first. */
 export const directs = (agent: string, cursor: string | null = null, limit = 50) => call<Page<Direct>>("direct.list", { username: agent, cursor, limit });

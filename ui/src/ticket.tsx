@@ -7,6 +7,7 @@ import { toComment } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { live } from "./live";
+import { TextComposer } from "./text-composer";
 import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
 import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, PersonName, point, REDACT_WARNING, Time, useSession } from "./shared";
@@ -42,7 +43,7 @@ export function TicketPage() {
   const corrections = () => (comments.value() ?? []).filter((c) => c.correction).reverse();
   const others = () => (comments.value() ?? []).filter((c) => !c.correction);
   const Entry = (c: Comment) => (
-    <li class="message" id={`comment-${c.id}`}>
+    <li class="message" id={`comment-${c.id}`} tabIndex={-1}>
       <Avatar name={c.author} />
       <div class="message-body"><p class="byline"><b><PersonName name={c.author} /></b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Show when={c.fyi}><Fyi /></Show><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
       <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
@@ -92,6 +93,14 @@ export function TicketPage() {
             <section class="comments" aria-label="Comments">
               <h2>Comments <span>{others().length || ""}</span></h2>
               <ol class="messages"><For each={others()} fallback={<p class="gone">No comments yet.</p>}>{Entry}</For></ol>
+              <Show when={me().kind === "human" && !fixed() && comments.value() && id()} keyed>
+                {(ticketId) => <TextComposer draftKey={`${me().username}:comment:${ticketId}`} label="Write a comment" action="Post comment"
+                  send={(body, idempotency_key) => call<Comment>("ticket.comment", { id: ticketId, body, idempotency_key })}
+                  onSent={(sent) => {
+                    comments.set((current) => current?.some((c) => c.id === sent.id) ? current : [...current ?? [], sent].toSorted((a, b) => a.id - b.id));
+                    navigate(toComment(ticketId, sent.id));
+                  }} />}
+              </Show>
             </section>
           </div>
 
