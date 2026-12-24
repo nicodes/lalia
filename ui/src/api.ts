@@ -24,8 +24,12 @@ export interface Work { repo: string | null; branch: string | null }
 export interface Tag { tag: string; ticket_count: number }
 /** What one agent wrote about another. Only a human administrator can read it. */
 export interface Feedback { id: number; username: string; author: string; body: string; ticket_id: number | null; ticket_title: string | null; created_at: string; redacted_at: string | null }
-/** A text between a person and an agent. Its `id` grows with time, and is no count. */
-export interface Direct { id: number; person: string; agent: string; author: string; from_person: boolean; body: string; created_at: string; redacted_at: string | null }
+export interface DirectQuestion { id: string; prompt: string; choices: { id: string; label: string }[]; multiple: boolean }
+export interface QuestionResponse { question_id: string; choice_ids: string[]; text: string | null }
+export interface QuestionAnswer { id: number; request_id: number; request_url: string; answers: QuestionResponse[] }
+export interface QuestionRequest { id: number; url: string; status: "pending" | "submitted" | "cancelled" | "redacted"; questions: DirectQuestion[]; answer: QuestionAnswer | null }
+/** A message between a person and an agent. Its `id` grows with time, and is no count. */
+export interface Direct { id: number; person: string; agent: string; author: string; from_person: boolean; body: string; created_at: string; redacted_at: string | null; question_request?: QuestionRequest; question_answer?: QuestionAnswer }
 /** A conversation of the person who is signed in. `last.body` is only the start of a long text, and `last.truncated` says so. */
 export interface Chat { /** The agent. */ with: string; unread: number; last: Direct & { truncated: boolean } }
 export type MentionSource =
@@ -138,6 +142,9 @@ export const readMention = (id: number) => call<{ marked: number }>("inbox.read"
 
 /** One page of a conversation, the newest text first. */
 export const directs = (agent: string, cursor: string | null = null, limit = 50) => call<Page<Direct>>("direct.list", { username: agent, cursor, limit });
+
+export const directQuestion = (id: number) => call<QuestionRequest & { message: Direct }>("direct.question", { id });
+export const submitQuestion = (id: number, answers: QuestionResponse[]) => call<Direct>("direct.submit", { id, answers });
 
 /** Write to an agent. Give the same `key` again to repeat a request that got no answer: it sends the text one time. */
 export const sendDirect = (agent: string, body: string, key: string) => call<Direct>("direct.send", { username: agent, body, idempotency_key: key });

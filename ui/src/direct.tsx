@@ -1,10 +1,12 @@
 /** Direct messages: one conversation between the person who is signed in and an agent, with the only text field for people. */
-import { A, useParams } from "@solidjs/router";
-import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type Signal } from "solid-js";
-import { ApiError, chats, directs, readDirects, sendDirect, type Direct, type User } from "./api";
+import { A, useLocation, useParams } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type Signal } from "solid-js";
+import { ApiError, chats, directQuestion, directs, readDirects, sendDirect, type Direct, type User } from "./api";
+import { QuestionCard } from "./direct-question";
 import { attempt as begin, confirmed, type Draft, found, load, save } from "./drafts";
+import { directId } from "./links";
 import { live } from "./live";
-import { Actions, Avatar, Day, Dot, Empty, Failure, follows, Markdown, say, sayState, stateOf, Time, useSession } from "./shared";
+import { Actions, Avatar, Day, Dot, Empty, Failure, follows, Markdown, point, say, sayState, stateOf, Time, useSession } from "./shared";
 
 export function DirectPage() {
   const params = useParams<{ name: string }>();
@@ -29,6 +31,8 @@ interface Part { messages: Direct[]; earlier: boolean }
 function Conversation(props: { agent: User }) {
   const { me, talks, covered } = useSession();
   const name = props.agent.username;
+  const location = useLocation();
+  const target = createMemo(() => directId(location.hash));
   let scroller!: HTMLDivElement;
 
   // The oldest message on screen: whatever is asked for again reaches back to it.
@@ -38,6 +42,7 @@ function Conversation(props: { agent: User }) {
   const [readTo, setReadTo] = createSignal(Infinity);
   /** Above this one stands "New". It stays there after reading, until the person answers. */
   const [newFrom, setNewFrom] = createSignal<number>();
+  const changed = (c: { type: string; with?: string }) => c.type === "direct" && c.with === name;
   const list = live(() => name, async (): Promise<Part> => {
     const [from, more] = [first, back];
     const talk = from === undefined ? (await chats()).find((c) => c.with === name) : undefined;
@@ -62,9 +67,19 @@ function Conversation(props: { agent: User }) {
     if (more) back = false;
     first = kept.at(-1)?.id;
     return { messages: kept.reverse(), earlier: !!cursor || kept.length < messages.length };
-  }, (c) => c.type === "direct" && c.with === name);
+  }, changed);
   const messages = () => list.value()?.messages ?? [];
   const unread = () => messages().filter((m) => !m.from_person && m.id > readTo());
+  const outside = createMemo(() => {
+    const id = target();
+    if (id && (list.value() || list.error()) && !messages().some((m) => m.id === id)) return id;
+  });
+  const linked = live(outside, async (id): Promise<Direct> => {
+    const { message, ...question } = await directQuestion(id);
+    if (message.agent !== name) throw new ApiError("NOT_FOUND", "This question is unavailable in this conversation.");
+    return { ...message, question_request: question };
+  }, changed);
+  const linkedMessage = () => linked.value()?.id === outside() ? linked.value() : undefined;
 
   // Another tab read them.
   createEffect(() => {
@@ -74,7 +89,7 @@ function Conversation(props: { agent: User }) {
 
   // Where the reader is
 
-  let following = true;
+  let following = !target();
   /** Unread messages under the edge of the screen. */
   const [below, setBelow] = createSignal(0);
   const row = (id: number) => document.getElementById(`direct-${id}`);
@@ -89,6 +104,7 @@ function Conversation(props: { agent: User }) {
   let asked = 0;
   /** Mark what the person can see as read. A pointer over the page says that somebody is there, also if a different window has the focus. */
   const look = (there = looking()) => {
+    if (outside()) return void setBelow(0);
     const edge = scroller.getBoundingClientRect().bottom - 24;
     const [seen, hidden] = [true, false].map((above) => unread().filter((m) => (row(m.id)?.getBoundingClientRect().top ?? Infinity) < edge === above)) as [Direct[], Direct[]];
     setBelow(hidden.length);
@@ -115,12 +131,27 @@ function Conversation(props: { agent: User }) {
   });
   createEffect(on(covered, () => look(), { defer: true }));
 
+  const visibleLink = createMemo(() => {
+    const id = target();
+    if (id && (outside() ? linkedMessage() : messages().some((m) => m.id === id))) return id;
+  });
+  createEffect(on(target, (id, previous) => {
+    following = !id;
+    if (!id && previous) queueMicrotask(() => { follow(); scroller.focus({ preventScroll: true }); look(); });
+  }));
+  createEffect(on(visibleLink, (id) => {
+    if (id) queueMicrotask(() => { if (id === target()) point(`direct-${id}`, "start"); });
+  }));
+
   const [told, setTold] = createSignal("");
   createEffect(on(() => list.value() && (messages().at(-1)?.id ?? 0), (last, before) => {
     if (last === undefined) return;
     const newest = messages().at(-1);
     if (before !== undefined && last > before && newest) {
-      if (newest.from_person) { setNewFrom(undefined); following = true; }
+      if (newest.from_person) {
+        setNewFrom(undefined);
+        if (!outside() && !newest.question_answer) following = true;
+      }
       else {
         if (!looking() && unread().length && (newFrom() ?? 0) <= readTo()) setNewFrom(unread()[0]?.id);
         setTold(`${name} wrote: ${newest.body.slice(0, 200)}`);
@@ -142,10 +173,20 @@ function Conversation(props: { agent: User }) {
   };
 
   const add = (sent: Direct) => {
+    if (sent.question_answer) following = false;
     if (!list.value()) return void list.refresh();
-    list.set((now) => now && { ...now, messages: now.messages.some((m) => m.id === sent.id) ? now.messages : [...now.messages, sent] });
+    if (first !== undefined && sent.id < first) return;
+    list.set((now) => now && {
+      ...now,
+      messages: now.messages.some((m) => m.id === sent.id) ? now.messages : [...now.messages, sent].sort((a, b) => a.id - b.id),
+    });
     first ??= sent.id;
   };
+
+  const showRow = (message: () => Direct, previous?: () => Direct | undefined) => (
+    <Row message={message()} previous={previous?.()} fresh={newFrom() === message().id} mayRedact={me().admin}
+      suspended={props.agent.suspended} onSent={add} />
+  );
 
   return (
     <>
@@ -156,25 +197,34 @@ function Conversation(props: { agent: User }) {
         <A class="bar-link" href={`/a/${name}`}>Agent page</A>
       </header>
       <div class="talk">
-        <div class="scroll" ref={scroller} tabIndex={0} role="region" aria-label={`Conversation with ${name}`} onScroll={() => { following = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; look(); }}>
-          <Show when={list.value()} fallback={<Show when={list.error()}>{(e) => <Failure error={e()} what="conversation" retry={list.refresh} />}</Show>}>
-            <Show when={list.value()!.earlier}><button class="link more" onClick={earlier}>Show earlier messages</button></Show>
-            <ol class="messages">
-              <For each={messages()} fallback={<Empty title={`No messages with ${name} yet`} />}>
-                {(m, i) => <Row message={m} previous={messages()[i() - 1]} fresh={newFrom() === m.id} mayRedact={me().admin} />}
-              </For>
-            </ol>
+        <div class="scroll" ref={scroller} tabIndex={0} role="region" aria-label={`Conversation with ${name}`} onScroll={() => { following = !outside() && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; look(); }}>
+          <Show when={outside()} fallback={
+            <Show when={list.value()} fallback={<Show when={list.error()}>{(e) => <Failure error={e()} what="conversation" retry={list.refresh} />}</Show>}>
+              <Show when={list.value()!.earlier}><button class="link more" onClick={earlier}>Show earlier messages</button></Show>
+              <ol class="messages">
+                <For each={messages()} fallback={<Empty title={`No messages with ${name} yet`} />}>
+                  {(m, i) => showRow(() => m, () => messages()[i() - 1])}
+                </For>
+              </ol>
+            </Show>
+          }>
+            <A class="direct-question-link" href={`/d/${name}`}>Go to newest messages</A>
+            <Show when={linkedMessage()} fallback={
+              <Show when={linked.error()} fallback={<p class="fine" role="status">Opening question…</p>}>{(error) =>
+                <Failure error={error()} what="question" retry={linked.refresh} />
+              }</Show>
+            }>{(message) => <ol class="messages">{showRow(message)}</ol>}</Show>
           </Show>
         </div>
         <Show when={below()}><button class="unseen" onClick={() => { const next = unread().at(-below()); if (next) row(next.id)?.scrollIntoView(); }}>{below()} new below</button></Show>
       </div>
       <p class="hidden" role="status">{told()}</p>
-      <Composer agent={props.agent} id={`${me().username}.${name}`} messages={list.value()?.messages} onSent={add} />
+      <Composer agent={props.agent} id={`${me().username}.${name}`} messages={list.value()?.messages} onSent={add} linked={!!target()} />
     </>
   );
 }
 
-function Row(props: { message: Direct; previous?: Direct; fresh: boolean; mayRedact: boolean }) {
+function Row(props: { message: Direct; previous?: Direct; fresh: boolean; mayRedact: boolean; suspended: boolean; onSent: (message: Direct) => void }) {
   const m = () => props.message;
   /** Follows on from the same author, so it needs no name of its own. */
   const joined = () => !props.fresh && props.previous?.author === m().author && follows(m().created_at, props.previous!.created_at);
@@ -182,13 +232,21 @@ function Row(props: { message: Direct; previous?: Direct; fresh: boolean; mayRed
     <>
       <Day at={m().created_at} previous={props.previous?.created_at} />
       <Show when={props.fresh}><li class="day fresh-from"><span>New</span></li></Show>
-      <li class="message" classList={{ joined: joined() }} id={`direct-${m().id}`}>
+      <li class="message" classList={{ joined: joined() }} id={`direct-${m().id}`} tabIndex={-1}>
         <Show when={!joined()}><Avatar name={m().author} /></Show>
         <div class="message-body">
           <Show when={!joined()}><p class="byline"><b>{m().author}</b> <Time at={m().created_at} /></p></Show>
-          <Show when={!m().redacted_at} fallback={<p class="gone">An administrator redacted this message.</p>}><Markdown text={m().body} /></Show>
+          <Show when={!m().redacted_at} fallback={<p class="gone">An administrator redacted this message.</p>}>
+            <Show when={m().question_request} fallback={
+              <Show when={m().question_answer} fallback={<Markdown text={m().body} />}>{(answer) =>
+                <p>Answer submitted. <A class="direct-question-link" href={answer().request_url}>Original question</A></p>
+              }</Show>
+            }>{(request) =>
+              <QuestionCard person={m().person} request={request()} suspended={props.suspended} onSent={props.onSent} />
+            }</Show>
+          </Show>
         </div>
-        <Show when={props.mayRedact && !m().redacted_at}><Actions kind="direct" id={m().id} redact /></Show>
+        <Show when={props.mayRedact && !m().redacted_at}><Actions kind="direct" id={m().id} path={m().question_request?.url} redact /></Show>
       </li>
     </>
   );
@@ -207,7 +265,7 @@ const box = (id: string) => {
 const PATIENCE = 15_000;
 const LOST = "Lalia did not answer, so this may not be sent. Your text is still here. If you send it again, it arrives only once.";
 
-function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent: (sent: Direct) => void }) {
+function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent: (sent: Direct) => void; linked: boolean }) {
   const mine = box(props.id);
   const name = props.agent.username;
   const [draft, setDraft] = mine.draft;
@@ -222,7 +280,7 @@ function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent:
   if (!busy()) setDraft(load(localStorage, props.id));
   mine.open = true;
   onCleanup(() => { mine.open = false; });
-  onMount(() => { if (keys && !props.agent.suspended) field.focus({ preventScroll: true }); });
+  onMount(() => { if (keys && !props.agent.suspended && !props.linked) field.focus({ preventScroll: true }); });
 
   const grow = () => { field.style.height = "auto"; field.style.height = `${field.scrollHeight + field.offsetHeight - field.clientHeight}px`; };
   createEffect(on(() => draft().text, (text) => { if (field.value !== text) field.value = text; grow(); }));
