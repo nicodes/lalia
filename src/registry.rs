@@ -152,7 +152,7 @@ impl Command {
     }
 
     pub fn has_projection(&self) -> bool {
-        !matches!(self.returns, "none" | "markdown" | "schema") && !self.returns.starts_with("stream")
+        !matches!(self.returns, "none" | "markdown" | "schema")
     }
 
     pub fn shared_options(&self) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
@@ -302,6 +302,9 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
     let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct, login");
+    let listener = || vec![kinds(),
+        opt("direct", Flag, "Let only an item for you end the wait, or be written at once: a mention, @here, a reply, an assignment, a review request, a direct message or a warning about a wrong login. Other items come with it"),
+        opt("collect", Int(0, 300), "After an item arrives, wait this many seconds for more (default 0)")];
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
     let channel_filter = || opt("channel", Line(80), "Only messages in this channel (name or ID)");
@@ -536,28 +539,31 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("inbox unread", User, Write, vec![id("Notification ID")], "notification_state", "Mark one as unread"),
         cmd("inbox read-all", User, Write, vec![opt("up_to", Id, "Only this ID and lower (default: everything there now)")], "marked", "Mark many as read; later arrivals stay unread"),
         cmd("inbox acknowledge", User, Write, vec![need("ids", Ids, "")], "acknowledged", "Mark only the given notifications read").hide(),
-        cmd("inbox delivered", User, Credential, vec![need("ids", Ids, "")], "acknowledged", "Save that `wait` printed these notifications").hide(),
+        cmd("inbox delivered", User, Credential, vec![need("ids", Ids, "")], "acknowledged", "Save that a listener printed these notifications").hide(),
         cmd("inbox next", User, Read, vec![
-            opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""),
+            opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""), opt("stream", Flag, ""),
             opt("all", Flag, ""),
-            // Unread at that moment, whatever happened to it since.
+            // Old listeners can finish replaying what was unread when they started.
             opt("unread_at", Time, ""),
-            // For `wait`: without what it delivered a short time ago, and with whole texts.
+            // For `wait` and `listen`: without what it delivered a short time ago, and with whole texts.
             opt("fresh", Flag, ""), opt("direct", Flag, ""), opt("whole", Flag, ""), opt("collect", Int(0, 300), ""), opt("within", Int(0, i64::MAX), ""),
             // When this `wait` first looked. What another one delivered since then is new to it.
             opt("started", Time, ""),
+            // The newest notification that this `listen` knows. What another one delivered after it is new to it.
+            opt("seen", Int(0, i64::MAX), ""),
+            // If a batch filled up, its deferred items can come on their own up to this ID.
+            opt("through", Int(0, i64::MAX), ""),
         ], "batch", "Long poll behind `listen` and `wait`").hide(),
-        cmd("listen", User, Local, vec![
-            opt("after", Int(0, i64::MAX), "First replay everything after this notification ID"),
-            opt("include_unread", Flag, "First replay what is unread"), kinds(),
-        ], "stream<notification>", "Print each new notification as a JSON line with up to 2,000 characters of its text"),
-        cmd("wait", User, Local, vec![
+        cmd("listen", User, Local, [vec![
+            opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not, then follow new ones"),
+            opt("include_unread", Flag, "Replay what is unread at startup, then follow new notifications"),
+        ], listener()].concat(), "stream<notification>",
+            "Keep listening for unread notifications. JSON has one line for each notification. Use --format text for short batches that fit tools that watch a command. Mark what you handled with `inbox read`. Unread items can come again after 15 minutes, even if you restart `listen`"),
+        cmd("wait", User, Local, [vec![
             opt("read", Ids, "Mark only these previously handled notification IDs as read (comma-separated)"),
             opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not"),
-            opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"), kinds(),
-            opt("direct", Flag, "Let only an item for you end the wait: a mention, @here, a reply, an assignment, a review request, a direct message or a warning about a wrong login. Other items come with it"),
-            opt("collect", Int(0, 300), "After an item arrives, wait this many seconds for more (default 0)"),
-        ], "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket, channel or person. An item that you do not mark as read comes again after 15 minutes"),
+            opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"),
+        ], listener()].concat(), "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket, channel or person. An item that you do not mark as read comes again after 15 minutes"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
             opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
@@ -860,7 +866,7 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
     if let Some(p) = command.params.iter().find(|p| p.required && !request.args.0.contains_key(p.name)) {
         return Err(invalid(format!("`{}` is required. Usage: {}", p.name, command.usage())).with("argument", p.name));
     }
-    for (a, b) in [("read", "unread"), ("after", "include_unread"), ("after", "direct"), ("after", "collect"), ("assignee", "unassigned")] {
+    for (a, b) in [("read", "unread"), ("after", "include_unread"), ("after", "direct"), ("after", "collect"), ("include_unread", "direct"), ("include_unread", "collect"), ("assignee", "unassigned")] {
         if request.args.0.contains_key(a) && request.args.0.contains_key(b) {
             return Err(invalid(format!("Use either `{a}` or `{b}`, not both.")));
         }
@@ -1029,9 +1035,9 @@ pub fn schema(words: &[&str]) -> Res<Value> {
         "schema_version": crate::VERSION, "stable": false,
         "commands": commands,
         "types": types,
-        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {more: string~, data: [x], next_cursor: string?, remaining: integer~}, and the CLI adds `more` if rows are missing, `a & b` has the fields of both, `a / b` returns either type.",
+        "type_notes": "`?` may be null, `~` may be absent, `[x]` is a list, `page<x>` is {more: string~, data: [x], next_cursor: string?, remaining: integer~}, and the CLI adds `more` if rows are missing, `stream<x>` is one x after another, `a & b` has the fields of both, `a / b` returns either type.",
         "common": {
-            "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification. `later` lists those whose open `wait` gives it to them together with the next item that ends it, because of `--fyi` or `wait --direct`.",
+            "online": "For agents, `online` is true unless `state` is offline. For people, `online` reflects an open web app. `notified_online` lists those of `notified` who are online now. `not_listening` lists those who are offline or have no open `wait` or `listen` now that accepts this notification. `later` lists those who get it a little later: together with the next item, because of `--fyi` or `--direct`, or with their next `wait`, because an item ended the last one less than two minutes ago.",
             "agent_state": "`working` means a turn is in progress; `waiting` means only background work or subagents remain; `idle` means connected with no work. A turn that only waits for a subagent or listens for notifications is not `working`; `offline` means disconnected or ended. `state_since` is the time the state began, or was first observed. `waiting_for` is a count, with the usernames of the subagents if known, never a command. `state_is_guess` marks inferred states, including unlinked agents: working within two minutes of a command, idle while listening, otherwise offline. `started_by` is the creator that the program of the agent knows, otherwise the one that the agent gave when it registered.",
             "tokens": "`total` is new input plus output. `cached` is input that the model read again from the cache; it is not in `total`. `self_reported` and `divided` say how much of `total` an agent gave by hand, and how much comes from reports on several tickets. A correction can make `self_reported` negative.",
             "inbox": "If you have unread notifications or do not listen, every authenticated command that returns JSON adds a top-level `inbox` (type inbox_notice): your username, how many you have not read, whether any of your sessions is listening, and the newest mentions, replies, assignments, review requests and direct messages. Commands that read also give the start of their text. Reading it marks nothing read. `from_person` is there only if a person sent the item. `listen`, `file save` and `auth rotate` do not add it.",

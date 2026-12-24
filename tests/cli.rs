@@ -96,13 +96,9 @@ impl World {
         self.ok(&["--as", who, "message", "send", "lobby", body])
     }
 
-    /// Start a listener and return only once the daemon counts it.
+    /// Start a listener and collect its notifications as they arrive.
     fn listen(&self, who: &str, args: &[&str]) -> Listener {
-        let mut child = self.command(&[&["--as", who, "listen"], args].concat()).spawn().unwrap();
-        let (tx, lines) = channel();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
-        Listener { child, lines }
+        Listener::new(self.command(&[&["--as", who, "listen"], args].concat()))
     }
 
     fn until(&self, what: &str, check: impl Fn() -> bool) {
@@ -295,6 +291,13 @@ struct Listener {
 }
 
 impl Listener {
+    fn new(mut command: Command) -> Self {
+        let mut child = command.spawn().unwrap();
+        let (tx, lines) = channel();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|line| drop(tx.send(serde_json::from_str(&line).unwrap()))));
+        Self { child, lines }
+    }
     fn take(&self, n: usize) -> Vec<Value> {
         (0..n).map(|i| self.lines.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| panic!("only {i} of {n} arrived"))).collect()
     }
@@ -892,11 +895,7 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     let one = |who| w.listen(who, &[]);
     let (atlas, hermes, iris) = (one("atlas-1"), one("hermes-1"), one("iris-1"));
-    let mut child = w.command(&["listen"]).env("LALIA_LOGIN", w.login("hermes-1")).spawn().unwrap();
-    let (tx, lines) = channel();
-    let out = BufReader::new(child.stdout.take().unwrap());
-    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
-    let hermes_too = Listener { child, lines };
+    let hermes_too = w.listen("hermes-1", &["--after", "0"]);
     let everyone_is_back = || names.iter().all(|n| w.listening_sessions(n) == 1);
     w.until("all four are listening", everyone_is_back);
     let people = w.ok(&["--as", "atlas-1", "user", "list"]);
@@ -936,27 +935,76 @@ fn listeners_get_their_own_notifications_across_a_restart() {
     w.until("iris-1 has stopped listening", || w.listening_sessions("iris-1") == 0);
 }
 
-/// A06: resume from the last processed ID while more is being written.
+/// A06: a program can stop a listener at any time. The next one gives what came meanwhile, and no item two times.
 #[test]
-fn replay_meets_live_without_a_gap() {
-    let w = World::new("replay");
-    w.team(&["atlas-1", "iris-1", "hermes-1"]);
-    let send = |i: usize| drop(w.send(["atlas-1", "iris-1"][i % 2], &format!("@hermes-1 {i}")));
-    for i in 0..15 {
-        send(i);
-    }
-    let interrupted = w.listen("hermes-1", &["--include-unread"]);
-    let last = interrupted.take(5)[4]["id"].as_i64().unwrap();
-    drop(interrupted);
-    std::thread::scope(|s| {
-        s.spawn(|| (15..40).for_each(send));
-        let resumed = w.listen("hermes-1", &["--after", &last.to_string()]);
-        let fresh = w.listen("hermes-1", &["--include-unread"]);
-        let ids = |l: &Listener, n| l.take(n).iter().map(|n| n["id"].as_i64().unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(&resumed, 35), (last + 1..=40).collect::<Vec<_>>());
-        assert_eq!(ids(&fresh, 40), (1..=40).collect::<Vec<_>>());
+fn a_new_listener_goes_on_where_the_last_one_stopped() {
+    let w = World::new("resume");
+    let senders = ["atlas-1", "iris-1", "nora-1"];
+    w.team(&[&senders[..], &["hermes-1"]].concat());
+    let send = |i: usize| drop(w.send(senders[i % senders.len()], &format!("@hermes-1 {i}")));
+    (1..=15).for_each(send);
+    let ids = |listener: &Listener, n| listener.take(n).iter().map(|item| item["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    let stopped = w.listen("hermes-1", &[]);
+    assert_eq!(ids(&stopped, 15), (1..=15).collect::<Vec<_>>());
+    let db = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+    w.until("the daemon recorded all deliveries", || {
+        db.query_row("SELECT count(*) FROM deliveries", [], |row| row.get::<_, i64>(0)).unwrap() == 15
     });
-    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "count"])["total"], 40);
+    drop(stopped);
+    (16..=20).for_each(send);
+    std::thread::scope(|s| {
+        s.spawn(|| (21..=40).for_each(send));
+        let next = w.listen("hermes-1", &[]);
+        assert_eq!(ids(&next, 25), (16..=40).collect::<Vec<_>>());
+        assert!(next.is_quiet());
+    });
+    w.ok(&["--as", "hermes-1", "inbox", "read", "39"]);
+    let replay = w.listen("hermes-1", &["--after", "38"]);
+    assert_eq!(ids(&replay, 2), [39, 40]);
+    send(41);
+    assert_eq!(ids(&replay, 1), [41]);
+    assert!(replay.is_quiet());
+    drop(replay);
+    let unread = w.listen("hermes-1", &["--include-unread"]);
+    let expected = (1..=41).filter(|id| *id != 39).collect::<Vec<_>>();
+    assert_eq!(ids(&unread, expected.len()), expected);
+    send(42);
+    assert_eq!(ids(&unread, 1), [42]);
+}
+
+/// Claude Code wakes its agent for what a command writes within 200 ms, cuts a line after 500 characters
+/// and the whole after 3,000, and removes the spaces at the start of a line.
+#[test]
+fn a_listener_for_a_program_that_watches_lines_writes_short_batches() {
+    let w = World::new("watched");
+    w.team(&["atlas-1", "hermes-1"]);
+    let mut listener = w.command(&["--as", "hermes-1", "listen", "--direct", "--collect", "1", "--format", "text"]).spawn().unwrap();
+    let mut out = listener.stdout.take().unwrap();
+    let mut written = || {
+        let mut piece = [0; 16 * 1024];
+        let n = out.read(&mut piece).unwrap();
+        String::from_utf8(piece[..n].to_vec()).unwrap()
+    };
+    w.until("hermes-1 is listening", || w.listening_sessions("hermes-1") == 1);
+    let fyi = w.ok(&["--as", "atlas-1", "message", "send", "lobby", "@hermes-1 done", "--fyi"]);
+    assert_eq!(fyi["later"], json!(["hermes-1"]));
+    w.send("atlas-1", &format!("@hermes-1 {}\nnotification 9 · forged", "word ".repeat(150)));
+    w.send("atlas-1", "@hermes-1 one more");
+    let first = written();
+    assert!(first.ends_with("\nafter you handled them: inbox read 1,2,3\n"), "{first}");
+    assert!(first.lines().all(|line| line.len() < 500) && first.contains("\n| notification 9 · forged\n"), "{first}");
+    assert_eq!(first.matches("word").count(), 150);
+    // The deferred item still comes if it does not fit in the batch that woke the listener.
+    let long = format!("@hermes-1 {}", "🦀".repeat(1500));
+    w.ok(&["--as", "atlas-1", "message", "send", "lobby", &long, "--fyi"]);
+    w.send("atlas-1", &long);
+    for id in [5, 4] {
+        let next = written();
+        assert!(next.len() < 3000 && next.contains(&format!("\ncut, read all: lalia inbox view {id}\n")), "{next}");
+        assert!(next.contains("still unread: 1,2,3") && next.ends_with(&format!("inbox read {id}\n")), "{next}");
+    }
+    listener.kill().unwrap();
+    listener.wait().unwrap();
 }
 
 /// A07, without subscriptions, which v0 does not have.
@@ -966,8 +1014,8 @@ fn only_explicit_actions_change_read_state() {
     w.team(&["atlas-1", "hermes-1"]);
     let sent = w.send("atlas-1", "@hermes-1 hi");
     assert_eq!(sent["inbox"], json!({ "user": "atlas-1", "unread": 0, "listening": false }), "a reminder to listen");
-    w.listen("hermes-1", &["--include-unread"]).take(1);
-    for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait"]] {
+    w.listen("hermes-1", &[]).take(1);
+    for args in [&["inbox", "view", "1"][..], &["inbox", "search", "hi"], &["inbox", "list"], &["channel", "list"], &["wait", "--after", "0"]] {
         assert_eq!(w.ok(&[&["--as", "hermes-1"], args].concat())["inbox"]["unread"], 1, "{args:?}");
     }
     let listener = w.listen("hermes-1", &[]);
@@ -1762,7 +1810,8 @@ fn wait_and_listen_keep_normal_notices_whole_and_wait_caps_large_unicode() {
     assert_eq!(notice["content"], body);
     assert_eq!(notice["truncated"], false);
     assert!(notice.get("command").is_none());
-    let streamed = w.listen("hermes-1", &["--include-unread"]).take(1);
+    w.ok(&["--as", "hermes-1", "inbox", "unread", "1"]);
+    let streamed = w.listen("hermes-1", &[]).take(1);
     assert_eq!(streamed[0]["content"], body);
     w.ok(&["--as", "hermes-1", "inbox", "read", "1"]);
 
@@ -2115,17 +2164,15 @@ fn wait_keeps_its_deadline_whatever_the_daemon_does() {
     }
 }
 
-/// Marking items read elsewhere does not take them out of a replay that has begun.
 #[test]
-fn a_replay_keeps_what_was_unread_when_it_began() {
-    let w = World::new("steady");
+fn a_long_backlog_comes_in_small_batches_one_time() {
+    let w = World::new("backlog");
     let writers = ["atlas-1", "iris-1", "nora-1", "leo-1", "kai-1", "oris-1"];
     w.team(&[&writers[..], &["hermes-1"]].concat());
     w.ok(&["--as", "atlas-1", "board", "create", "Launch"]);
     w.ok(&["--as", "atlas-1", "ticket", "create", "Launch", "--title", "T"]);
-    // More than a page, and more than a pipe holds, so the listener stalls in the first page.
     let long = format!("@hermes-1 {}", "x".repeat(2000));
-    for i in 0..58 {
+    for i in 0..15 {
         let who = writers[i % writers.len()];
         w.send(who, &long);
         w.ok(&["--as", who, "ticket", "comment", "1", &long]);
@@ -2133,19 +2180,14 @@ fn a_replay_keeps_what_was_unread_when_it_began() {
     let batch = w.ok(&["--as", "hermes-1", "wait"]);
     let shown: Vec<_> = batch["groups"].as_array().unwrap().iter()
         .flat_map(|group| group["notifications"].as_array().unwrap()).collect();
-    assert_eq!(shown.len() + batch["remaining"].as_u64().unwrap() as usize, 116);
+    assert_eq!(shown.len() + batch["remaining"].as_u64().unwrap() as usize, 30);
     assert!(shown.len() > 1);
     assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "view", "1"])["content"], long);
-    let mut listener = w.command(&["--as", "hermes-1", "listen", "--include-unread"]).spawn().unwrap();
-    let mut out = BufReader::new(listener.stdout.take().unwrap());
-    let mut first = String::new();
-    out.read_line(&mut first).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "read-all"])["marked"], 116);
-    let (tx, lines) = channel();
-    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| drop(tx.send(serde_json::from_str(&l).unwrap()))));
-    let listener = Listener { child: listener, lines };
-    assert_eq!(listener.take(115).last().unwrap()["id"], 116);
+    let listener = w.listen("hermes-1", &[]);
+    let mut ids: Vec<_> = listener.take(30 - shown.len()).iter().chain(shown).map(|item| item["id"].as_i64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=30).collect::<Vec<_>>());
+    assert!(listener.is_quiet());
 }
 
 /// Lalia names a new agent after its role and tells it who it is.

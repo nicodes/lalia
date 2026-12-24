@@ -20,7 +20,7 @@ pub(super) fn render(kind: &str, answer: &Value, whole: bool) -> String {
     let mut out = String::new();
     match row_type(kind) {
         Some(kind) => page(&mut out, kind, answer, whole),
-        None if kind == "wait_batch" => batch(&mut out, answer),
+        None if kind == "wait_batch" => batch(&mut out, answer, "wait --read"),
         None if kind == "linked_item" => {
             let kind = answer["kind"].as_str().unwrap_or_default();
             for (place, title) in [("before", "Before it:"), ("item", "The linked item:"), ("after", "After it:")] {
@@ -39,6 +39,12 @@ pub(super) fn render(kind: &str, answer: &Value, whole: bool) -> String {
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+pub(super) fn listen_batch(answer: &Value) -> String {
+    let mut out = String::new();
+    batch(&mut out, answer, "inbox read");
+    watched(&out)
 }
 
 /// The answer to a command that changes something: each field that it has.
@@ -98,7 +104,33 @@ fn inbox(out: &mut String, inbox: &Value) {
     }
 }
 
-fn batch(out: &mut String, answer: &Value) {
+/// For a program that watches the lines of a command. It can cut a line after 500 characters and
+/// remove the spaces at its start, so the text of others gets another mark.
+fn watched(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let Some(mut rest) = line.strip_prefix(INDENT) else {
+            if line.encode_utf16().count() >= 500 {
+                let _ = writeln!(out, "{}", short(line, 240));
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+            continue;
+        };
+        // Such a program counts some characters twice.
+        while let Some((end, _)) = rest.char_indices().nth(240) {
+            let end = rest[..end].rfind(' ').map_or(end, |space| space + 1);
+            let _ = writeln!(out, "| {}", rest[..end].trim_end());
+            rest = &rest[end..];
+        }
+        let _ = writeln!(out, "| {rest}");
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn batch(out: &mut String, answer: &Value, mark: &str) {
+    let watched = mark == "inbox read";
     let mut ids = Vec::new();
     for notice in list(&answer["groups"]).iter().flat_map(|group| list(&group["notifications"])) {
         ids.push(notice["id"].to_string());
@@ -108,13 +140,19 @@ fn batch(out: &mut String, answer: &Value) {
         let _ = writeln!(out, "{left} more to deliver");
     }
     let unhandled = list(&answer["unhandled"]);
-    if !unhandled.is_empty() {
-        let _ = writeln!(out, "you have these already, and they are still unread: {}", unhandled.iter().map(Value::to_string).collect::<Vec<_>>().join(","));
+    for ids in unhandled.chunks(if watched { 20 } else { usize::MAX }) {
+        let _ = writeln!(out, "you have these already, and they are still unread: {}", ids.iter().map(Value::to_string).collect::<Vec<_>>().join(","));
     }
     if let Some(after) = answer["next_after"].as_i64() {
-        let _ = writeln!(out, "to go on: wait --after {after}");
+        if watched {
+            let _ = writeln!(out, "to replay from here: listen --after {after}");
+        } else {
+            let _ = writeln!(out, "to go on: wait --after {after}");
+        }
     } else {
-        let _ = writeln!(out, "after you handled them: wait --read {}", ids.join(","));
+        for ids in ids.chunks(if watched { 20 } else { usize::MAX }) {
+            let _ = writeln!(out, "after you handled them: {mark} {}", ids.join(","));
+        }
     }
 }
 
@@ -556,10 +594,19 @@ mod tests {
         // `open` shows one of three types, and each of them has its own command.
         for command in registry::COMMANDS.iter().filter(|command| command.has_projection() && command.path != "open") {
             for text in ["FORGED\nFORGED 1 \u{2028}FORGED\rFORGED\u{1b}[2K", "a\" · FORGED"] {
-                let answer = forged(command.returns, text, 0);
-                for shown in [render(command.returns, &answer, false), render(command.returns, &answer, true), render_fields(command.returns, &answer)] {
+                let (outputs, quote) = if command.path == "listen" {
+                    // The schema describes a JSON record. Text renders a batch instead.
+                    let answer = forged("wait_batch", text, 0);
+                    let shown = listen_batch(&answer);
+                    assert!(shown.lines().any(|line| line.starts_with("| ")), "{shown}");
+                    (vec![shown], "| ")
+                } else {
+                    let answer = forged(command.returns, text, 0);
+                    (vec![render(command.returns, &answer, false), render(command.returns, &answer, true), render_fields(command.returns, &answer)], INDENT)
+                };
+                for shown in outputs {
                     assert!(!shown.is_empty() && !shown.contains(['\r', '\u{1b}', '\u{2028}']), "{}: {shown}", command.path);
-                    for line in shown.lines().filter(|line| !line.starts_with(INDENT)) {
+                    for line in shown.lines().filter(|line| !line.starts_with(quote)) {
                         if line.starts_with("FORGED") || line.contains("a\" · FORGED") {
                             wrong.push(format!("{}: {line}", command.path));
                         }

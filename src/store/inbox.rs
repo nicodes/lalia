@@ -2,7 +2,7 @@ use super::*;
 
 /// The reasons that mean this agent itself, also with `@here`.
 pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct", "login"];
-/// How long an item that `wait` gave to its agent does not end the next one. After that, the
+/// How long an item that `wait` or `listen` gave to its agent does not come again. After that, the
 /// agent probably lost it, for example in a crash.
 const REPEAT_AFTER: TimeDelta = TimeDelta::minutes(15);
 
@@ -207,7 +207,7 @@ pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked }))
 }
 
-/// Save that `wait` gave these items to their agent. They stay unread.
+/// Save that `wait` or `listen` gave these items to their agent. They stay unread.
 pub fn delivered(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let marked = ctx.tx.execute(
         "INSERT INTO deliveries SELECT id, ?1 FROM notifications WHERE user_id = ?2 AND id IN (SELECT value FROM json_each(?3))
@@ -272,7 +272,7 @@ pub fn next(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 fn for_listener(ctx: &Ctx, args: &Args, row: &Row) -> Res<Value> {
     let mut item = json_of(ctx, row, false, STREAM_PREVIEW)?;
     // A channel can be renamed between delivery and a grouped wait.
-    if (args.flag("all") || args.flag("once")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
+    if (args.flag("all") || args.flag("once") || args.flag("stream")) && let Some(channel) = row.get::<_, Option<String>>(8)? {
         item["current_channel"] = channel.into();
     }
     Ok(item)
@@ -297,15 +297,16 @@ fn fill(ctx: &Ctx, args: &Args, items: Option<&mut Vec<Value>>) -> Res<()> {
     Ok(())
 }
 
-/// What a `wait` gives to its agent: nothing until there is an item that ends it, then all that is
+/// What a `wait` or `listen` gives to its agent: nothing until there is an item that ends it, then all that is
 /// unread and was not delivered a short time ago. The items that end it come first, as many as
 /// `wakes` says, so the rest is left out first if there is no space.
 fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
     let since = stamp(ctx.time - REPEAT_AFTER);
-    // Another `wait` of this account can deliver an item before this one looks. That does not count here.
+    // Another listener of this account can deliver an item before this one looks. That does not count here.
     let started = args.opt("started").unwrap_or("9999").to_owned();
-    let period = || [since.clone(), started.clone()].map(|time| Box::new(time) as Box<dyn ToSql>);
-    let recent = "EXISTS (SELECT 1 FROM deliveries d, (SELECT ? AS since, ? AS started) WHERE d.notification_id = n.id AND d.delivered_at > since AND d.delivered_at < started)";
+    let seen = args.opt_int("seen").unwrap_or(i64::MAX);
+    let period = || -> [Box<dyn ToSql>; 3] { [Box::new(since.clone()), Box::new(started.clone()), Box::new(seen)] };
+    let recent = "EXISTS (SELECT 1 FROM deliveries d, (SELECT ? AS since, ? AS started, ? AS seen) WHERE d.notification_id = n.id AND d.delivered_at > since AND d.delivered_at < started AND n.id <= seen)";
     let direct = DIRECT.iter().map(|reason| format!("n.reasons LIKE '%\"{reason}\"%'")).collect::<Vec<_>>().join(" OR ");
     let wakes = format!("(json_extract(n.source, '$.fyi') IS NULL{})", if args.flag("direct") { format!(" AND ({direct})") } else { String::new() });
     let mut data = Vec::new();
@@ -317,6 +318,10 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
         filter.raw(format!("NOT {recent}"));
         filter.values.extend(period());
         filter.raw(condition);
+        if !ends && waking == 0 {
+            let Some(through) = args.opt_int("through") else { break };
+            filter.and("n.id <= ?", through);
+        }
         let mut page = args.clone();
         // Nothing overtakes an item that ends the wait and had no space.
         let space = remaining == 0 && left > 0 && (data.len() as i64) < limit;
@@ -324,9 +329,6 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
         page.0.insert("byte_limit".into(), left.max(1).into());
         let mut found = ctx.page(&page, &select(false), "n.id", filter, false, |_, row| for_listener(ctx, args, row))?;
         let items = found["data"].as_array_mut().map(std::mem::take).unwrap_or_default();
-        if ends && items.is_empty() {
-            break;
-        }
         remaining += found["remaining"].as_i64().unwrap_or_default();
         let bytes = items.iter().map(|item| item.to_string().len() as i64 + 1).sum::<i64>();
         // A page has at least one item, also without space for it.
