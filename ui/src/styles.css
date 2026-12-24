@@ -68,6 +68,8 @@ label > * { font-size: 0.95rem; font-weight: 400; }
 .switch { display: inline-flex; padding: 2px; border-radius: var(--radius); background: var(--wash); }
 .switch button { border: 0; background: none; color: var(--soft); padding: 0.28rem 0.75rem; }
 .switch button:is([aria-pressed="true"], [aria-selected="true"]) { background: light-dark(#ffffff, #3a4357); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / 0.18); }
+.check-filter { display: inline-flex; align-items: center; gap: 0.45rem; min-height: 2.3rem; color: var(--ink); cursor: pointer; white-space: nowrap; }
+.check-filter input { margin: 0; width: 1rem; height: 1rem; accent-color: var(--link); }
 
 /* Frame */
 .shell { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100dvh; }
@@ -330,8 +332,6 @@ dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem
 /* Six of them fit beside the list on a usual screen. */
 .column { flex: 1 1 236px; min-width: 150px; max-width: 360px; display: flex; flex-direction: column; min-height: 0; border-radius: 10px; }
 .column { position: relative; }
-.column.finished > header { border-color: var(--line); }
-.mark-finished { display: flex; color: var(--soft); }
 /* An empty column needs no more than its name, which leaves the room to the others. */
 .column.bare { flex: 0 0 7.6rem; min-width: 0; }
 .column > header { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.2rem 0.45rem 0.4rem; border-bottom: 2px solid var(--ink); }
@@ -347,6 +347,8 @@ dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem
 .card > a:focus-visible { outline: none; }
 .card > a:focus-visible::before { outline: 2px solid var(--link); outline-offset: 1px; }
 .card > a .number { color: var(--soft); font-weight: 400; }
+.ticket-status, .rows .ticket-status { display: inline-block; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 0.8rem; color: var(--soft); font-size: 0.78rem; font-weight: 600; line-height: 1.4rem; vertical-align: baseline; }
+.ticket-status.closed, .rows .ticket-status.closed { background: var(--tag); color: var(--ink); }
 .crews { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.7rem; margin-top: 0.5rem; }
 /* The agents of a ticket: filled for those who do it, outlined for those who review it */
 .crew { position: relative; display: inline-flex; align-items: center; flex: none; color: var(--soft); font-size: 0.82rem; }
@@ -420,6 +422,8 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 .back { color: var(--link); font-weight: 550; }
 .ticket { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 2.4rem; align-content: start; padding-top: 1.4rem; }
 .ticket-main > h1 { font-size: 1.6rem; margin-bottom: 0.8rem; }
+.ticket-state { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem 0.75rem; margin-bottom: 0.85rem; }
+.ticket-state button { min-height: 2.3rem; font-size: 0.9rem; }
 .comments { margin-top: 2rem; }
 .comments > h2 { padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
 .comments .messages { padding-top: 0.5rem; }
@@ -481,7 +485,7 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 
 /* Lists */
 .create { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 1.2rem; }
-.create input { flex: 1 1 11rem; max-width: 24rem; }
+.create input:not([type="checkbox"]) { flex: 1 1 11rem; max-width: 24rem; }
 .rows li + li { border-top: 1px solid var(--line); }
 .rows:not(.tickets) li > a { display: grid; grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr) auto; gap: 1rem; align-items: baseline; margin-inline: -0.6rem; padding: 0.7rem 0.6rem; border-radius: var(--radius); }
 .rows:not(.tickets) li > a:hover { background: var(--wash); }

@@ -1,7 +1,7 @@
 /** One person: what is assigned to them, what they did here and, for an agent, its session as it happens. */
 import { A, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
-import { all, ApiError, call, type Entry, type SessionLink, type Ticket, type User } from "./api";
+import { all, ApiError, call, type Entry, type SessionLink, type Ticket, type TicketStatus, type User } from "./api";
 import { Doings } from "./doings";
 import { FeedbackList } from "./feedback";
 import { size } from "./files";
@@ -20,8 +20,8 @@ function Person(props: { name: string }) {
   const user = () => users().find((u) => u.username === props.name);
   const isAgent = () => user()?.kind === "agent";
   const started = createMemo(() => users().filter((u) => u.started_by === props.name).toSorted((a, b) => STATES.indexOf(stateOf(a)) - STATES.indexOf(stateOf(b))).map((u) => u.username));
-  const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assignee: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
-  const reviews = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { reviewer: name }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const assigned = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { assignee: name, status: "all" }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const reviews = live(() => (isAgent() ? props.name : undefined), (name) => all<Ticket>("ticket.list", { reviewer: name, status: "all" }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   const mayWatch = () => (me().kind === "agent" || me().admin) && isAgent();
   const mayUnlink = () => me().admin && me().kind === "human" && !!linkId();
   const session = live(() => (mayWatch() ? props.name : undefined), (username) => call<{ link: SessionLink | null; state?: "ok" | "missing"; note?: string | null }>("session.view", { username }), (c) => c.type === "people");
@@ -115,14 +115,14 @@ function Person(props: { name: string }) {
 
 const cap = (text: string) => text[0]!.toUpperCase() + text.slice(1);
 
-/** Open tickets, with the finished ones out of the way. */
+/** Open tickets, with the closed ones folded. */
 function Tickets(props: { all?: Ticket[] }) {
-  const those = (finished: boolean) => (props.all ?? []).filter((t) => t.finished === finished);
+  const those = (status: TicketStatus) => (props.all ?? []).filter((t) => t.status === status);
   const list = (these: Ticket[]) => <For each={these}>{(t) => <A href={`/t/${t.id}`}><span class="number">#{t.id}</span> {t.title} <small>{t.column}</small></A>}</For>;
   return (
     <>
-      <Show when={those(false).length} fallback={<Show when={props.all}>{props.all!.length ? "No open tickets" : "No tickets"}</Show>}>{list(those(false))}</Show>
-      <Show when={those(true).length}><details class="quiet-fold"><summary>{those(true).length} finished</summary>{list(those(true))}</details></Show>
+      <Show when={those("open").length} fallback={<Show when={props.all}>{props.all!.length ? "No open tickets" : "No tickets"}</Show>}>{list(those("open"))}</Show>
+      <Show when={those("closed").length}><details class="quiet-fold"><summary>{those("closed").length} closed</summary>{list(those("closed"))}</details></Show>
     </>
   );
 }

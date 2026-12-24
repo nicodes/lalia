@@ -1,25 +1,28 @@
-import { A, useNavigate, useParams } from "@solidjs/router";
+import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, For, Show } from "solid-js";
 import { all, call, type Board, type Ticket } from "./api";
 import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { Crews } from "./crew";
-import { ArchivedNote, Failure, Menu } from "./shared";
+import { ArchivedNote, Failure, Menu, TicketStatusLabel } from "./shared";
 import { shorts } from "./address";
 
 const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${shorts(prs).join(", ")}`;
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
-const Check = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5" /></svg>;
 const said = (comments: number) => `${comments} ${comments === 1 ? "comment" : "comments"}`;
 
 export function BoardPage() {
   const params = useParams<{ id: string }>();
+  const [query, setQuery] = useSearchParams<{ closed?: string }>();
   const navigate = useNavigate();
-  const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => (c.type === "board" || c.type === "ticket") && String(c.board_id) === params.id);
-  const tickets = live(() => params.id, (id) => all<Ticket>("ticket.list", { board: id }), (c) => (c.type === "board" || c.type === "ticket") && String(c.board_id) === params.id);
+  const showClosed = () => query.closed === "1";
+  const status = () => showClosed() ? "all" : "open";
+  const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
+  const tickets = live(() => ({ board: params.id, status: status() }), (args) => all<Ticket>("ticket.list", args), (c) => (c.type === "board" || c.type === "ticket") && String(c.board_id) === params.id);
+  const columns = createMemo(() => board.value()?.columns.filter((column) => !column.finished) ?? []);
 
   const inColumn = createMemo(() => {
-    const map = new Map<number, Ticket[]>((board.value()?.columns ?? []).map((c) => [c.id, []]));
+    const map = new Map<number, Ticket[]>(columns().map((c) => [c.id, []]));
     for (const t of tickets.value() ?? []) map.get(t.column_id)?.push(t);
     for (const list of map.values()) list.sort((a, b) => a.position - b.position);
     return map;
@@ -38,30 +41,31 @@ export function BoardPage() {
         <Menu label="More"><button onClick={() => navigate(`/tickets?board=${params.id}&archived=1`)}>Archived tickets</button></Menu>
       </header>
       <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} />}</Show>
-      <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
-        <div class="filter-bar">
-          <TagField label="Filter by tag" board={params.id} chosen={filter.chosen()} onChange={filter.choose} />
+      <div class="filter-bar">
+        <label class="check-filter"><input type="checkbox" checked={showClosed()} onChange={(e) => setQuery({ closed: e.currentTarget.checked ? "1" : undefined })} />Show closed</label>
+        <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
+          <TagField label="Filter by tag" board={params.id} status={status()} chosen={filter.chosen()} onChange={filter.choose} />
           <Show when={filter.chosen().length}>
-            <span role="status">{found()} of {tickets.value()?.length ?? 0} tickets</span>
-            <A href={`/tickets?tags=${encodeURIComponent(filter.chosen().join(","))}`}>Look on all boards</A>
+            <Show when={tickets.value()}><span role="status">{found()} of {tickets.value()!.length} tickets</span></Show>
+            <A href={`/tickets?tags=${encodeURIComponent(filter.chosen().join(","))}${showClosed() ? "&status=all" : ""}`}>Look on all boards</A>
           </Show>
-        </div>
-      </Show>
+        </Show>
+      </div>
+      <Show when={tickets.error()}>{(error) => <Failure error={error()} what="tickets" retry={tickets.refresh} />}</Show>
       <div class="board">
-        <For each={board.value()?.columns}>
+        <For each={columns()}>
           {(column) => {
             const cards = createMemo(() => (inColumn().get(column.id) ?? []).filter(matches));
             return (
-              <section class="column" classList={{ bare: !inColumn().get(column.id)?.length, finished: column.finished }} aria-label={column.name}>
+              <section class="column" classList={{ bare: !inColumn().get(column.id)?.length }} aria-label={column.name}>
                 <header>
                   <h2 title={column.description || undefined}>{column.name} <span>{cards().length}</span></h2>
-                  <Show when={column.finished}><span class="mark-finished" role="img" aria-label="Tickets here are finished" title="Tickets here are finished"><Check /></span></Show>
                 </header>
                 <ul>
                   <For each={cards()}>
                     {(ticket) => (
                       <li class="card">
-                        <A href={`/t/${ticket.id}`}><span class="number">#{ticket.id}</span> {ticket.title}</A>
+                        <A href={`/t/${ticket.id}`}><span class="number">#{ticket.id}</span> {ticket.title}<Show when={ticket.status === "closed"}> <TicketStatusLabel status="closed" /></Show></A>
                         <Show when={ticket.tags.length}>
                           <p class="tags"><For each={ticket.tags}>{(tag) => <button class="tag" aria-pressed={filter.chosen().includes(tag)} title={filter.chosen().includes(tag) ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter.toggle(tag)}>{tag}</button>}</For></p>
                         </Show>

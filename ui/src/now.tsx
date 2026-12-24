@@ -14,7 +14,7 @@ const slow = (u: User) => !!u.oldest_unread_at && now() - Date.parse(u.oldest_un
 export function NowPage() {
   const { users } = useSession();
   const agents = () => users().filter((u) => u.kind === "agent" && !u.suspended);
-  const tickets = live(() => 1, () => all<Ticket>("ticket.list", { finished: false }), (c) => ["ticket", "board", "redacted"].includes(c.type));
+  const tickets = live(() => 1, () => all<Ticket>("ticket.list", { status: "open" }), (c) => ["ticket", "board", "redacted"].includes(c.type));
   /** The open tickets of each agent, the last changed first. */
   const byAgent = (names: (t: Ticket) => string[]) => createMemo(() => {
     const map = new Map<string, Ticket[]>();

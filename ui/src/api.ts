@@ -16,7 +16,9 @@ export interface Quote { id: number; author: string; body: string; truncated: bo
 export interface Message { /** It was sent with `--fyi`. */ fyi?: boolean; id: number; channel: string; channel_id: number; author: string; body: string; reply_to: Quote | null; created_at: string; edited_at: string | null; deleted_at: string | null; redacted_at: string | null; files: Attachment[]; reactions: Reaction[] }
 export interface Column { id: number; board_id: number; name: string; description: string; position: number; ticket_count: number; archived_count: number; finished: boolean }
 export interface Board { id: number; name: string; description: string; columns: Column[]; created_by: string; archived_at: string | null }
-export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignees: string[]; reviewers: string[]; finished: boolean; created_by: string; /** Addresses of its pull requests. */ prs: string[]; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null; files: Attachment[]; reactions: Reaction[]; /** Who hears about each change. Only in the view of one. */ subscribers?: string[]; /** What its agents reported. Only in the view of one. */ tokens?: { sum: TokenSum; agents: { username: string; tokens: TokenSum }[] } | null }
+export type TicketStatus = "open" | "closed";
+export type TicketStatusFilter = TicketStatus | "all";
+export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignees: string[]; reviewers: string[]; status: TicketStatus; closed_at: string | null; created_by: string; /** Addresses of its pull requests. */ prs: string[]; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null; files: Attachment[]; reactions: Reaction[]; /** Who hears about each change. Only in the view of one. */ subscribers?: string[]; /** What its agents reported. Only in the view of one. */ tokens?: { sum: TokenSum; agents: { username: string; tokens: TokenSum }[] } | null }
 /** Where a ticket is worked on. */
 export interface Work { repo: string | null; branch: string | null }
 export interface Tag { tag: string; ticket_count: number }
@@ -38,7 +40,7 @@ export interface Activity { id: string; actor: string; at: string; type: string;
 export interface SessionLink { id: string; program: string; session: string; subagent: string | null; linked_at: string }
 /** One piece of an agent's session, whatever program runs it. */
 export interface Entry { id: string; at: string | null; kind: "prompt" | "command" | "notice" | "text" | "thinking" | "call" | "result"; text: string; truncated: boolean; size: number; next_offset: number | null; tool: string | null; tool_id: string | null; error: boolean }
-export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string; archived: boolean }
+export interface Hit { kind: "message" | "ticket" | "comment"; id: number; author: string; preview: string; channel: string | null; ticket_id: number | null; created_at: string; archived: boolean; status: TicketStatus | null }
 export interface Page<T> { data: T[]; next_cursor: string | null }
 
 export class ApiError extends Error {
