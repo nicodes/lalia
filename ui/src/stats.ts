@@ -1,4 +1,4 @@
-/** The numbers of a board, as `board.stats` gives them, and how to write them. */
+/** Analytics from `board.stats` and `board.stats-all`, and how to write the numbers. */
 export interface Count { count: number; tickets: number; key: string }
 export interface Duration { tickets: number; samples: number; median_seconds: number | null; p90_seconds: number | null; max_seconds: number | null; key: string }
 export interface Summary { created: Count; finished: Count | null; open: Count; rework_tickets: Count; creation_to_finished: Duration | null; work_start_to_finished: Duration | null }
@@ -10,19 +10,31 @@ export interface TokenStats {
 }
 /** What no report covers. `tokens` is null if Lalia cannot read the session, and `note` says why the number is too low. */
 export interface Unreported { username: string; model: string | null; state: "ok" | "unavailable"; tokens: Pick<TokenSum, "total" | "input" | "output" | "cached"> | null; note?: string | null }
-export interface Bucket { since: string; until: string; tokens?: number; created: Count; finished: Count | null; open: Count; columns: { column_key: string; occupancy: Count }[] }
-export interface StatsColumn { key: string; id: number | null; name: string; position: number | null; finished: boolean | null; aliases: string[]; time_in_column: Duration; waiting: Duration }
+export interface Bucket { since: string; until: string; tokens?: number; created: Count; finished: Count | null; open: Count; rework_tickets?: Count; columns: { column_key: string; occupancy: Count }[] }
+export interface StatsColumn { key: string; id: number | null; board_id?: number; name: string; position: number | null; finished: boolean | null; aliases: string[]; time_in_column: Duration; waiting: Duration }
+export interface BoardStatsRow { id: number; name: string; archived_at: string | null; ticket_count: number; summary: Summary; tokens: TokenSum }
 export interface OpenTicket { id: number; column_key: string; created_at: string; entered_at: string; age_seconds: number; seconds_without_move: number }
 export interface PeopleMetrics { finished: Count | null; open: Count; rework_tickets: Count; comments: Count; assignment_to_review: Duration | null; assignment_to_finished: Duration | null; review_request_to_response: Duration }
 export interface Group { name: string; metrics: PeopleMetrics }
 export type Interval = "hour" | "day" | "week" | "month";
 export interface Stats {
-  board_id: number; board: string; since: string; until: string; has_finished_columns: boolean; min_trend_tickets: number; work_start: "first_assignment" | "column_entry";
+  board_id: number | null; board: string; since: string; until: string; has_finished_columns: boolean; min_trend_tickets: number; work_start: "first_assignment" | "column_entry";
   work_column_id: number | null; review_column_id: number | null; ticket_count: number; unmapped_columns: string[]; summary: Summary;
   bucket: Interval | "year"; timezone: string; series: Bucket[]; columns: StatsColumn[]; bottleneck_column_key: string | null; oldest_open: OpenTicket[]; longest_without_move: OpenTicket[];
   agents: { username: string; model: string | null; role: string | null; metrics: PeopleMetrics }[]; models: Group[]; roles: Group[];
   tokens?: TokenStats;
   tags: { name: string; summary: Summary; columns: { column_key: string; time_in_column: Duration }[] }[];
+  archive_scope?: "active_and_archived";
+  boards?: BoardStatsRow[];
+}
+
+/** Keep the filters shared by both analytics scopes. Column choices belong to one board. */
+export function analyticsHref(path: string, search: string): string {
+  const filters = new URLSearchParams(search);
+  for (const key of [...filters.keys()]) {
+    if (!["days", "each", "agents", "models", "tags"].includes(key)) filters.delete(key);
+  }
+  return filters.size ? `${path}?${filters}` : path;
 }
 
 const [MINUTE, HOUR, DAY] = [60, 3600, 86400];

@@ -4,6 +4,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untra
 import { all, type Board, type Channel, type Chat, type User } from "./api";
 import { live } from "./live";
 import { agentDetails, AgentDot, sayState, stateOf, useSession } from "./shared";
+import { analyticsHref } from "./stats";
 import { arrange, builtInFirst } from "./tree";
 
 /** Marks the link to the open page, for the eye and for a screen reader. */
@@ -15,6 +16,8 @@ const useCurrent = () => {
 export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set<number>; /** Unread direct messages, by agent. */ waiting: Map<string, number>; children: JSX.Element; onLeave: () => void }) {
   const { me, users, talks, mentions } = useSession();
   const current = useCurrent();
+  const location = useLocation();
+  const analytics = () => analyticsHref("/analytics", location.pathname.replace(/\/$/, "").endsWith("/analytics") ? location.search : "");
   const agents = () => users().filter((u) => u.kind === "agent");
   const others = () => users().filter((u) => u.kind === "human" && u.username !== me().username);
   const oldChannels = live(() => 1, () => all<Channel>("channel.list", { archived: true }), (c) => c.type === "channels");
@@ -65,6 +68,7 @@ export function Side(props: { channels?: Channel[]; boards?: Board[]; fresh: Set
       </ul>
       <h2>Boards</h2>
       <ul>
+        <li><a class="item quiet" href={analytics()} aria-current={current("/analytics")}>All boards analytics</a></li>
         <For each={props.boards} fallback={<Show when={props.boards}><li class="item quiet">None yet</li></Show>}>{board}</For>
         <Show when={oldBoards.value()?.length}>
           <Fold label={`${oldBoards.value()!.length} archived`} what="archived boards" current={oldBoards.value()!.some((b) => current(`/b/${b.id}`))}><For each={oldBoards.value()}>{board}</For></Fold>
