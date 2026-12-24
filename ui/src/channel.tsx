@@ -21,11 +21,11 @@ export function ChannelPage() {
   const [missing, setMissing] = createSignal<number>();
   const [failed, setFailed] = createSignal<Failed>();
   const [reply, setReply] = createSignal<{ id: number; author: string; button: HTMLButtonElement }>();
-  const mayReply = () => me().kind === "human" && !!channel.value() && !channel.value()?.archived_at;
+  const writable = () => me().kind === "human" && !channel.value()?.archived_at ? channel.value()?.id : undefined;
   const replying = () => {
     const target = reply();
     const message = target && part()?.messages.find((m) => m.id === target.id);
-    return mayReply() && message && !message.deleted_at ? target : undefined;
+    return writable() && message && !message.deleted_at ? target : undefined;
   };
   let scroller: HTMLDivElement | undefined;
 
@@ -122,7 +122,7 @@ export function ChannelPage() {
                   const message = createMemo<Message>((before) => part()?.messages.find((m) => m.id === id) ?? before!);
                   return <Row message={message()} previous={part()?.messages[i() - 1]}
                     onJump={(target) => (params.message === String(target) ? view.go({ name: params.name, message: target }) : navigate(toMessage(params.name, target)))}
-                    onReply={mayReply() ? (button) => setReply({ id, author: message().author, button }) : undefined} />;
+                    onReply={writable() ? (button) => setReply({ id, author: message().author, button }) : undefined} />;
                 }}
               </For>
             </ol>
@@ -130,7 +130,13 @@ export function ChannelPage() {
         </Show>
         <Show when={part()?.later}><button class="link more" onClick={() => (params.message ? navigate(`/c/${params.name}`) : view.go({ name: params.name }))}>Go to the newest messages</button></Show>
       </div>
-      <Show when={replying()} keyed>
+      <Show when={replying()} keyed fallback={
+        <Show when={writable()} keyed>{(channelId) => <div class="channel-composer">
+          <TextComposer draftKey={`${me().username}:channel:${channelId}`} label="Write a message" action="Post message"
+            send={(body, idempotency_key) => call<Message>("message.send", { channel: String(channelId), body, idempotency_key })}
+            onSent={(sent) => navigate(toMessage(sent.channel, sent.id))} />
+        </div>}</Show>
+      }>
         {(target) => <div class="channel-composer">
           <TextComposer draftKey={`${me().username}:reply:${target.id}`} label={`Reply to ${target.author}`} action="Send reply"
             send={(body, idempotency_key) => call<Message>("message.reply", { id: target.id, body, idempotency_key })}

@@ -94,7 +94,8 @@ impl Command {
     }
     /// A person uses these commands through the web app.
     pub fn needs_web_app(&self) -> bool {
-        matches!(self.path, "direct send" | "direct submit" | "inbox list" | "inbox count" | "inbox read" | "message reply" | "ticket comment")
+        matches!(self.path, "direct send" | "direct submit" | "inbox list" | "inbox count" | "inbox read" |
+            "message send" | "message reply" | "ticket create" | "ticket comment")
     }
     pub fn accepts_idempotency_key(&self) -> bool {
         self.effect == Effect::Write && !matches!(self.path, "direct submit" | "direct cancel")

@@ -386,6 +386,12 @@ pub(super) fn find_column(ctx: &Ctx, board: i64, reference: &str) -> Res<i64> {
 }
 
 pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    if ctx.me.human && let Some(argument) = args.0.keys()
+        .find(|name| !matches!(name.as_str(), "board" | "title" | "description"))
+    {
+        return Err(Error::new("FORBIDDEN", format!("Only agents can set `{argument}` when creating a ticket."))
+            .with("argument", argument.as_str()));
+    }
     let board = ctx.container("boards", args.str("board"))?;
     archives::require_active(ctx, "boards", board, "This board")?;
     ctx.throttle("tickets")?;
