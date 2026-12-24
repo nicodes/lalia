@@ -2588,7 +2588,9 @@ fn ticket_list_can_include_archived_boards_for_a_person() {
 
     let cli = atlas(&["ticket", "list", "--include-archived-boards", "--status", "open"]);
     assert_eq!(ids(&cli), [1, 2]);
-    let link = cli["data"][1]["url"].as_str().unwrap();
+    let id = cli["data"][1]["id"].to_string();
+    let ticket = atlas(&["ticket", "view", &id]);
+    let link = ticket["url"].as_str().unwrap();
     assert_eq!(atlas(&["open", link])["item"]["id"], listed["id"]);
 }
 
