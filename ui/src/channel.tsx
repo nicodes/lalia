@@ -5,7 +5,7 @@ import { toMessage } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
-import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Fyi, Markdown, Menu, point, stateOf, STATES, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Fyi, Markdown, Menu, PersonName, point, stateOf, STATES, Time, useSession } from "./shared";
 import { type Failed, type Part, View } from "./view";
 
 export function ChannelPage() {
@@ -194,12 +194,15 @@ function Row(props: { message: Message; previous?: Message; onJump: (id: number)
       <li class="message" classList={{ joined: joined() }} id={`message-${m().id}`}>
         <Show when={!joined()}><Avatar name={m().author} /></Show>
         <div class="message-body">
-          <Show when={!joined()}><p class="byline"><b>{m().author}</b> <Time at={m().created_at} href={toMessage(m().channel, m().id)} /></p></Show>
+          <Show when={!joined()}><p class="byline"><b><PersonName name={m().author} /></b> <Time at={m().created_at} href={toMessage(m().channel, m().id)} /></p></Show>
           <Show when={m().reply_to}>
             {(q) => (
-              <button class="quote" onClick={() => props.onJump(q().id)} title="Go to this message">
-                <b>{q().author}</b> {q().state === "deleted" ? "This message was deleted" : plain(q().body)}
-              </button>
+              <div class="quote">
+                <b><PersonName name={q().author} /></b>
+                <button class="quote-jump" onClick={() => props.onJump(q().id)} title="Go to this message">
+                  {q().state === "deleted" ? "This message was deleted" : plain(q().body) || "Go to this message"}
+                </button>
+              </div>
             )}
           </Show>
           <Show when={!m().deleted_at || m().redacted_at} fallback={<p class="gone">This message was deleted.</p>}>

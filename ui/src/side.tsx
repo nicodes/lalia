@@ -3,7 +3,7 @@ import { useLocation } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { all, type Board, type Channel, type Chat, type User } from "./api";
 import { live } from "./live";
-import { AgentDot, sayState, stateOf, useSession } from "./shared";
+import { agentDetails, AgentDot, sayState, stateOf, useSession } from "./shared";
 import { arrange, builtInFirst } from "./tree";
 
 /** Marks the link to the open page, for the eye and for a screen reader. */
@@ -180,11 +180,7 @@ function AgentTree(props: { agents: User[] }) {
             // The row leaves the map just before it leaves the page.
             const depth = createMemo<number>((last) => rows().get(name)?.depth ?? last, 0);
             const user = createMemo<User>((last) => byName().get(name) ?? last!);
-            const details = createMemo(() => {
-              const { harness, model } = user();
-              if (!harness) return model ? [model] : [];
-              return model && model !== "unknown" ? [harness, `(${model})`] : [harness];
-            });
+            const details = createMemo(() => agentDetails(user()));
             return (
               <li data-key={name} aria-level={depth() + 1} style={{ "--depth": Math.min(depth(), 6) }}>
                 <a class="item" classList={{ away: stateOf(user()) === "offline" }} href={`/a/${name}`} aria-current={current(`/a/${name}`)}

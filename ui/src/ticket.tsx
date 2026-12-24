@@ -9,7 +9,8 @@ import { Reactions } from "./reactions";
 import { live } from "./live";
 import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
-import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, PersonName, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { who } from "./who";
 
 export function TicketPage() {
   const params = useParams<{ id: string; comment?: string }>();
@@ -43,7 +44,7 @@ export function TicketPage() {
   const Entry = (c: Comment) => (
     <li class="message" id={`comment-${c.id}`}>
       <Avatar name={c.author} />
-      <div class="message-body"><p class="byline"><b>{c.author}</b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Show when={c.fyi}><Fyi /></Show><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
+      <div class="message-body"><p class="byline"><b><PersonName name={c.author} /></b> <Time at={c.created_at} href={toComment(id(), c.id)} /></p><Markdown text={c.body} /><Show when={c.fyi}><Fyi /></Show><Files files={c.files} /><Reactions reactions={c.reactions} /></div>
       <Actions path={toComment(id(), c.id)} kind="comment" id={c.id} redact={mayRedact() && !c.redacted_at} />
     </li>
   );
@@ -114,17 +115,19 @@ export function TicketPage() {
               </Show>
               <Show when={t().subscribers?.length}>
                 <dt>Subscribed</dt>
-                <dd class="subscribed"><Few all={t().subscribers!.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }))}>{(name) => <A href={`/a/${name}`}>{name}</A>}</Few></dd>
+                <dd class="subscribed"><Few all={t().subscribers!.toSorted((a, b) => a.localeCompare(b, undefined, { numeric: true }))}>{(name) => <PersonName name={name} />}</Few></dd>
               </Show>
               <PullRequests all={t().prs} />
               <Show when={!t().redacted_at}><Branch ticket={t().id} /></Show>
               <Show when={t().tokens}>{(tokens) => <TicketTokens {...tokens()} />}</Show>
               <dt>Created by</dt>
-              <dd><A class="person" href={`/a/${t().created_by}`}><Avatar name={t().created_by} />{t().created_by}</A></dd>
+              <dd><PersonName name={t().created_by} avatar /></dd>
             </dl>
             <h2>History</h2>
             <ol class="history">
-              <For each={history.value()}>{(e) => <li><b>{e.actor}</b> {describe(e)}, <Time at={e.created_at} /></li>}</For>
+              <For each={history.value()}>{(e) => (
+                <li><b><PersonName name={e.actor} /></b> <For each={describeParts(e)}>{(part) => typeof part === "string" ? part : <PersonName name={part.name} />}</For>, <Time at={e.created_at} /></li>
+              )}</For>
             </ol>
           </aside>
         </div>
@@ -133,43 +136,60 @@ export function TicketPage() {
   );
 }
 
-const names = (all: string[]) => (all.length > 1 ? `${all.slice(0, -1).join(", ")} and ${all.at(-1)}` : all[0] ?? "");
+type HistoryPart = string | { name: string };
+type HistoryEvent = Pick<TicketEvent, "type" | "data" | "actor">;
+
+const named = (names: string[]): HistoryPart[] => names.flatMap((name, i) =>
+  i === 0 ? [{ name }] : [i === names.length - 1 ? " and " : ", ", { name }]);
+
 /** Who came and who went. One that changes only itself needs no name. */
 const changed = (d: Record<string, string[]>, actor: string, add: string, remove: string, added = "", removed = "") => {
   const [came, went] = [d.added ?? [], d.removed ?? []];
   const itself = (list: string[]) => list.length === 1 && list[0] === actor;
-  return [
-    came.length && (itself(came) ? (added ? "will review it" : "took it") : `${add} ${names(came)}${added}`),
-    went.length && (itself(went) ? (removed ? "no longer reviews it" : "released it") : `${remove} ${names(went)}${removed}`),
-  ].filter(Boolean).join(" and ") || "changed nothing";
+  const parts: HistoryPart[] = [];
+  if (came.length) parts.push(...(itself(came) ? [added ? "will review it" : "took it"] : [`${add} `, ...named(came), added]));
+  if (came.length && went.length) parts.push(" and ");
+  if (went.length) parts.push(...(itself(went) ? [removed ? "no longer reviews it" : "released it"] : [`${remove} `, ...named(went), removed]));
+  return parts.length ? parts : ["changed nothing"];
 };
 
-export function describe(e: Pick<TicketEvent, "type" | "data"> & { actor: string }): string {
+export function describe(e: HistoryEvent): string {
+  return describeParts(e).map((part) => typeof part === "string" ? part : part.name).join("");
+}
+
+/** Keep names separate from the surrounding text so history can link each one. */
+function describeParts(e: HistoryEvent): HistoryPart[] {
   const d = e.data as Record<string, string & string[]>;
   switch (e.type) {
-    case "created": { const who = d.assignees ?? (d.assignee ? [d.assignee] : []); return ["created it", who.length && ` for ${names(who)}`, d.reviewers?.length && ` and asked ${names(d.reviewers)} to review it`].filter(Boolean).join(""); }
-    case "updated": return `edited the ${d.fields!.join(" and ")}`;
-    case "moved": return d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`;
-    case "claimed": return "claimed it";
-    case "released": return d.automatic ? "is no longer the assignee, since people cannot have tickets" : "released it";
-    case "assigned": return `assigned it to ${d.to}`;
-    case "force_released": return `took it from ${d.from}${d.reason ? `: ${d.reason}` : ""}`;
+    case "created": {
+      const assignees = d.assignees ?? (d.assignee ? [d.assignee] : []);
+      const parts: HistoryPart[] = ["created it"];
+      if (assignees.length) parts.push(" for ", ...named(assignees));
+      if (d.reviewers?.length) parts.push(" and asked ", ...named(d.reviewers), " to review it");
+      return parts;
+    }
+    case "updated": return [`edited the ${d.fields!.join(" and ")}`];
+    case "moved": return [d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`];
+    case "claimed": return ["claimed it"];
+    case "released": return [d.automatic ? "is no longer the assignee, since people cannot have tickets" : "released it"];
+    case "assigned": return ["assigned it to ", { name: d.to }];
+    case "force_released": return ["took it from ", { name: d.from }, d.reason ? `: ${d.reason}` : ""];
     case "tagged": {
       const said = [d.added?.length && `added ${d.added.join(", ")}`, d.removed?.length && `removed ${d.removed.join(", ")}`].filter(Boolean);
-      return said.join(" and ") || "changed the tags";
+      return [said.join(" and ") || "changed the tags"];
     }
-    case "work_set": return `linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`;
-    case "work_cleared": return "removed the branch";
-    case "prs_changed": return [d.added?.length && `added ${names(d.added.map(short))}`, d.removed?.length && `removed ${names(d.removed.map(short))}`].filter(Boolean).join(" and ") || "changed the pull requests";
+    case "work_set": return [`linked ${[d.branch && `branch ${d.branch}`, d.pr && "a PR"].filter(Boolean).join(" and ")}`];
+    case "work_cleared": return ["removed the branch"];
+    case "prs_changed": return [[d.added?.length && `added ${who(d.added.map(short))}`, d.removed?.length && `removed ${who(d.removed.map(short))}`].filter(Boolean).join(" and ") || "changed the pull requests"];
     case "assignees_changed":
       // Its actor is the one who was removed.
-      if (d.automatic) return "is no longer an assignee, since people cannot have tickets";
-      return changed(d, e.actor, "assigned", "took it from") + (d.reason ? `: ${d.reason}` : "");
+      if (d.automatic) return ["is no longer an assignee, since people cannot have tickets"];
+      return [...changed(d, e.actor, "assigned", "took it from"), d.reason ? `: ${d.reason}` : ""];
     case "reviewers_changed": return changed(d, e.actor, "asked", "removed", " to review it", " as a reviewer");
-    case "archived": return "archived it";
-    case "restored": return "restored it";
-    case "commented": return "commented";
-    case "redacted": return `redacted the ${d.kind}`;
-    default: return e.type;
+    case "archived": return ["archived it"];
+    case "restored": return ["restored it"];
+    case "commented": return ["commented"];
+    case "redacted": return [`redacted the ${d.kind}`];
+    default: return [e.type];
   }
 }

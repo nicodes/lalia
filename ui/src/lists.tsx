@@ -71,12 +71,12 @@ export function TicketsPage() {
             <ul class="rows tickets">
               <For each={page().data} fallback={<Empty title={params.archived ? "No archived tickets here" : "No tickets match"} />}>
                 {(t) => (
-                  <li><A href={`/t/${t.id}`}>
-                    <b><span class="number">#{t.id}</span> {t.title}</b>
+                  <li class="ticket-row">
+                    <A class="ticket-link" href={`/t/${t.id}`}><b><span class="number">#{t.id}</span> {t.title}</b></A>
                     <span class="tags"><For each={t.tags}>{(tag) => <span class="tag">{tag}</span>}</For></span>
                     <small>{t.board}, {t.column}</small>
-                    <Crews ticket={t} named />
-                  </A></li>
+                    <Crews ticket={t} />
+                  </li>
                 )}
               </For>
               <Show when={page().next_cursor}><li><button class="link more" onClick={() => setPages((p) => p + 1)}>Show more</button></li></Show>
