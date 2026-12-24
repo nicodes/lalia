@@ -33,6 +33,7 @@ impl Period {
     }
 }
 
+#[derive(Default)]
 struct Filter<'a> {
     agents: Vec<&'a str>,
     models: Vec<&'a str>,
@@ -176,6 +177,36 @@ pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         tokens::add(ctx, board_id, &options, &people, &spent, &mut result)?;
     }
     Ok(result)
+}
+
+pub(super) fn ticket_column_times(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    let ticket = history::load_ticket(ctx, args.id())?;
+    let status = history::StatusHistory::load(ctx)?;
+    let columns = history::Columns::load(ctx, ticket.board_id, std::slice::from_ref(&ticket), &status, false)?;
+    let as_of = time(&ctx.now)?;
+    let options = Options {
+        period: Period { since: ticket.created.min(as_of), until: as_of + TimeDelta::milliseconds(1) },
+        filter: Filter::default(), work: None, review: None, detailed: true,
+        interval: None, timezone: Tz::UTC, portfolio: false,
+    };
+    let mut totals = vec![0; columns.list.len()];
+    let mut active = None;
+    if let Some(facts) = history::replay(ticket, &options, &columns, &history::People::default(), &status) {
+        for interval in facts.intervals.iter().filter(|interval| interval.open) {
+            // Replay includes events at as_of. The duration ends at the exact response time.
+            totals[interval.column] += (interval.end.min(as_of) - interval.start).num_milliseconds().max(0);
+        }
+        active = facts.waiting.filter(|waiting| waiting.open).map(|waiting| waiting.column);
+    }
+    let mut order: Vec<_> = columns.list.iter().enumerate().collect();
+    let current = order.partition_point(|(_, column)| column.position.is_some());
+    order[current..].sort_unstable_by(|(_, a), (_, b)| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
+    let rows: Vec<_> = order.into_iter().filter_map(|(index, column)| {
+        let active = active == Some(index);
+        (active || totals[index] > 0).then(|| json!({ "key": column.key, "column_id": column.id.or(column.historical_id),
+            "name": column.name, "seconds": seconds(totals[index]), "active": active }))
+    }).collect();
+    Ok(json!({ "ticket_id": args.id(), "as_of": ctx.now, "columns": rows }))
 }
 
 #[cfg(test)]

@@ -121,6 +121,7 @@ session logs. Only human administrators can read feedback.
 
 Use `board stats Launch` for one board and `board stats-all` for active and
 archived boards.
+Use `ticket column-times 42` for a ticket's time in each column.
 
 ## Find and expand
 

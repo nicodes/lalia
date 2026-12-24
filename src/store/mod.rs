@@ -243,6 +243,7 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.create" => boards::create_ticket,
         "ticket.list" => boards::list_tickets,
         "ticket.view" => boards::view_ticket,
+        "ticket.column-times" => analytics::ticket_column_times,
         "ticket.move" => boards::move_ticket,
         "ticket.close" => boards::close_ticket,
         "ticket.reopen" => boards::reopen_ticket,
