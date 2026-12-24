@@ -1,8 +1,9 @@
 //! The local OpenCode v2 service owns native session and shell state.
 
 mod log;
+mod workers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ use super::{Counted, Creator, Here, Log, Program, Seen, Session, Watch, known_id
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
 
+pub(crate) use workers::Workers;
+
 const SESSION_ENV: &str = "OPENCODE_SESSION_ID";
 
 pub(crate) fn registration_hint(program: &str) -> Option<&'static str> {
@@ -32,11 +35,12 @@ fn session_id() -> Option<String> {
 
 pub(super) struct OpenCode {
     home: PathBuf,
+    workers: Workers,
 }
 
 impl OpenCode {
-    pub fn new(home: &Path) -> Self {
-        Self { home: home.to_owned() }
+    pub fn new(home: &Path, workers: Workers) -> Self {
+        Self { home: home.to_owned(), workers }
     }
 
     fn messages(&self, session: &Session) -> Option<log::Messages> {
@@ -78,7 +82,7 @@ impl Program for OpenCode {
     }
 
     fn watch(&self) -> Box<dyn Watch> {
-        Box::new(Watcher { home: self.home.clone() })
+        Box::new(Watcher { home: self.home.clone(), workers: self.workers.clone() })
     }
 
     fn count(&self, session: &Session, counted: &mut Counted) -> bool {
@@ -97,6 +101,7 @@ impl Program for OpenCode {
 
 struct Watcher {
     home: PathBuf,
+    workers: Workers,
 }
 
 impl Watch for Watcher {
@@ -110,7 +115,7 @@ impl Watch for Watcher {
             let Some(info) = server.session(&session.id) else { return Seen::default() };
             let creator = info["parentID"].as_str().filter(|id| opencode_id(id)).zip(millis(&info["time"]["created"]))
                 .map(|(id, at)| Creator { session: id.to_owned(), at });
-            let (state, agents) = server.observe(&info, now);
+            let (state, agents) = server.observe(&info, now, &self.workers);
             Seen { state: Some(state), agents, creator, model: info["model"]["id"].as_str().map(str::to_owned) }
         }).collect()
     }
@@ -132,7 +137,12 @@ struct Server {
     shells: HashMap<String, Option<HashMap<String, usize>>>,
     /// What `read_ahead` found: sessions, and the running children of each parent.
     sessions: HashMap<String, Value>,
-    children: Option<HashMap<String, Vec<String>>>,
+    active: Option<Active>,
+}
+
+struct Active {
+    sessions: HashSet<String>,
+    children: HashMap<String, Vec<String>>,
 }
 
 impl Server {
@@ -173,7 +183,7 @@ impl Server {
             registered_at,
             shells: HashMap::new(),
             sessions: HashMap::new(),
-            children: None,
+            active: None,
         };
         (server.get("/api/info")?["pid"].as_u64() == Some(u64::from(pid))).then_some(server)
     }
@@ -235,7 +245,7 @@ impl Server {
             }
         }
         let active = self.get("/api/session/active").unwrap_or_default();
-        self.children = active["data"].as_object().map(|active| {
+        self.active = active["data"].as_object().map(|active| {
             let mut children = HashMap::<_, Vec<_>>::new();
             for session in active.keys().filter_map(|id| self.session(id)) {
                 if let (Some(parent), Some(id)) = (session["parentID"].as_str(), session["id"].as_str())
@@ -244,7 +254,7 @@ impl Server {
                     children.entry(parent.to_owned()).or_default().push(id.to_owned());
                 }
             }
-            children
+            Active { sessions: active.keys().cloned().collect(), children }
         });
     }
 
@@ -269,8 +279,8 @@ impl Server {
     }
 
     fn running_children(&self, id: &str) -> Vec<String> {
-        if let Some(children) = &self.children {
-            return children.get(id).cloned().unwrap_or_default();
+        if let Some(active) = &self.active {
+            return active.children.get(id).cloned().unwrap_or_default();
         }
         let answer = self.get(&format!("/api/session?parentID={id}&archived=false&limit=100")).unwrap_or_default();
         answer["data"].as_array().into_iter().flatten().filter(|child| busy(child))
@@ -291,14 +301,23 @@ impl Server {
         blocked_step(&self.get(&format!("/api/session/{id}/message?type=assistant&order=desc&limit=1"))?["data"][0])
     }
 
-    fn observe(&mut self, session: &Value, now: DateTime<Utc>) -> (Observation, Vec<String>) {
+    fn observe(&mut self, session: &Value, now: DateTime<Utc>, workers: &Workers) -> (Observation, Vec<String>) {
         let time = &session["time"];
         if let Some(at) = millis(&time["archived"]) {
             return (Observation::new(State::Offline, at), vec![]);
         }
         if busy(session) && let Some(at) = millis(&time["busy"]) {
+            let id = session["id"].as_str().expect("verified OpenCode session");
+            let shared = self.active.as_ref().map(|active| active.sessions.contains(id));
+            if shared == Some(false) && workers.stopped(id, at) {
+                let (commands, children) = self.background(session);
+                if commands != 0 || !children.is_empty() {
+                    return (Observation::resting(now, commands, children.len()), children);
+                }
+                return (Observation::new(State::Offline, now).guess(), vec![]);
+            }
             // The database can retain a busy timestamp after the server crashes.
-            if at < self.registered_at - TimeDelta::seconds(5) {
+            if shared != Some(true) && at < self.registered_at - TimeDelta::seconds(5) {
                 return (Observation::new(State::Offline, self.registered_at).guess(), vec![]);
             }
             let Some((since, blocked)) = self.blocked_turn(session) else {
@@ -491,7 +510,7 @@ mod tests {
             registered_at: now,
             shells: HashMap::new(),
             sessions: HashMap::new(),
-            children: None,
+            active: None,
         };
         let store = Store::open(Path::new(":memory:")).unwrap();
         let agent = store.register("atlas", false).unwrap();
@@ -500,9 +519,10 @@ mod tests {
             "id": "ses_child", "parentID": "ses_parent",
             "time": { "idle": now.timestamp_millis() }
         });
+        let workers = Workers::default();
         let mut check = |session: &Value, (commands, agents), expected| {
             // Another program can know of work that this one does not.
-            let observed = server.observe(session, now).0.merge(&Observation::resting(now, commands, agents));
+            let observed = server.observe(session, now, &workers).0.merge(&Observation::resting(now, commands, agents));
             store.observe_programs(HashMap::from([(actor.id, observed)]));
             let user = store.call("user.view", Some(&agent.token), json!({ "username": "atlas" })).unwrap();
             assert_eq!(user["state"], expected);
@@ -553,12 +573,13 @@ mod tests {
             registered_at: Utc::now(),
             shells: HashMap::new(),
             sessions: HashMap::new(),
-            children: None,
+            active: None,
         };
         server.read_ahead();
+        let workers = Workers::default();
         let mut state = |id: &str| {
             let info = server.session(id).unwrap();
-            server.observe(&info, Utc::now())
+            server.observe(&info, Utc::now(), &workers)
         };
         let (parent, mut children) = state("ses_parent");
         children.sort();

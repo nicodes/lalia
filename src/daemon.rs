@@ -146,10 +146,9 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 from = until;
             }
         });
-        if let Some(home) = crate::agent_sessions::home() {
+        if let Some(mut monitor) = app.sessions.monitor() {
             let store = app.store.clone();
             tokio::spawn(async move {
-                let mut monitor = crate::agent_sessions::Monitor::new(&crate::programs::all(&home));
                 loop {
                     let store = store.clone();
                     let checked = tokio::task::spawn_blocking(move || {
@@ -583,8 +582,14 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Response> {
 /// For whoever can read LALIA_HOME: the operator of this machine account.
 async fn control(State(app): State<App>, Path(action): Path<String>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Res<Json<Value>> {
     let input = parse(body)?;
+    let credential = token(&headers);
+    let machine = if action == "opencode-worker" {
+        headers.get("x-lalia-control").and_then(|header| header.to_str().ok())
+    } else {
+        credential.as_deref()
+    };
     // Comparing digests leaks nothing useful through timing.
-    if token(&headers).is_none_or(|t| hash(&t) != hash(&app.control)) {
+    if machine.is_none_or(|machine| hash(machine) != hash(&app.control)) {
         return Err(Error::new("FORBIDDEN", "This needs the control token from LALIA_HOME."));
     }
     match action.as_str() {
@@ -594,6 +599,14 @@ async fn control(State(app): State<App>, Path(action): Path<String>, headers: He
         }
         "state" => Ok(Json(json!({ "initialized": app.store.has_admin() }))),
         "migration-admins" => Ok(Json(json!(blocking(move || app.store.admin_names()).await?))),
+        "opencode-worker" => {
+            let session = input["session"].as_str().filter(|id| crate::programs::known_id(id))
+                .ok_or_else(|| invalid("An OpenCode session ID is required."))?.to_owned();
+            let caller = input["caller"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1)
+                .ok_or_else(|| invalid("A caller PID is required."))?;
+            let claimed = blocking(move || app.sessions.claim_opencode_worker(&app.store, credential.as_deref(), &session, caller)).await?;
+            Ok(Json(json!({ "claimed": claimed })))
+        }
         "backup" => {
             let path = input["path"].as_str().ok_or_else(|| invalid("A backup path is required."))?.to_owned();
             Ok(Json(blocking(move || app.store.backup_local(&path)).await?))

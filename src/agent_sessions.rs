@@ -62,6 +62,7 @@ enum Linked {
 
 pub(crate) struct Sessions {
     programs: Vec<Box<dyn Program>>,
+    workers: programs::OpenCodeWorkers,
     pending: Mutex<HashMap<i64, Pending>>,
     looking: Mutex<()>,
     counted: Mutex<HashMap<(String, Session), Counted>>,
@@ -74,7 +75,28 @@ pub(crate) fn home() -> Option<PathBuf> {
 
 impl Sessions {
     pub fn new(home: Option<&Path>) -> Self {
-        Self { programs: home.map(programs::all).unwrap_or_default(), pending: Mutex::default(), looking: Mutex::default(), counted: Mutex::default() }
+        let workers = programs::OpenCodeWorkers::default();
+        let programs = home.map(|home| programs::all_with_workers(home, workers.clone())).unwrap_or_default();
+        Self { programs, workers, pending: Mutex::default(), looking: Mutex::default(), counted: Mutex::default() }
+    }
+
+    pub fn monitor(&self) -> Option<Monitor> {
+        (!self.programs.is_empty()).then(|| Monitor::new(&self.programs))
+    }
+
+    pub fn claim_opencode_worker(&self, store: &Store, token: Option<&str>, session: &str, caller: u32) -> Res<bool> {
+        let actor = store.authenticate(token)?;
+        if actor.human {
+            return Err(Error::new("FORBIDDEN", "Only an agent can claim a session worker."));
+        }
+        let links = list(store, actor.id, None)?;
+        let Some(newest) = links.first() else { return Ok(false) };
+        if !links.iter().take_while(|link| link.linked_at == newest.linked_at)
+            .any(|link| link.program == "opencode" && link.session.id == session)
+        {
+            return Ok(false);
+        }
+        Ok(home().is_some_and(|home| self.workers.claim(&home, session, caller).is_some()))
     }
 
     fn program(&self, key: &str) -> Option<&dyn Program> {

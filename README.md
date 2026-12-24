@@ -353,7 +353,9 @@ a command, then idle while `lalia wait` runs, and otherwise offline.
   command.
 - **OpenCode.** Lalia asks its local v2 service. After 30 minutes of inactivity without a
   listener, an idle session counts as offline, because the service keeps sessions after their
-  clients have exited. The log comes from the service too, so it is not available while the
+  clients have exited. On Linux, a command from a linked native shell can identify the private
+  server for its current turn. Lalia can then detect when that server exits. The log comes from
+  the service too, so it is not available while the
   service does not run. If Claude Code started the agent through a plugin, Lalia then shows the
   log that Claude Code keeps, and says so.
 - **Codex.** Lalia reads the logs below `~/.codex`, or `CODEX_HOME` if the daemon has it. The tests
