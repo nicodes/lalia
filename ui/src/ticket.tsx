@@ -73,9 +73,10 @@ export function TicketPage() {
   return (
     <Show when={!ticket.error()} fallback={<Failure error={ticket.error()!} what="ticket" retry={ticket.refresh} />}>
       <Show when={ticket.value()}>
-        <header class="bar">
+        <header class="bar ticket-bar">
           <A class="back" href={boardPath()}>{t().board}</A>
           <span class="number">#{t().id}</span>
+          <span role="status"><TicketStatusLabel status={t().status} /></span>
           <span class="spacer" />
           <CopyLink path={`/t/${t().id}`} />
           <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignees.length && !fixed())}>
@@ -94,13 +95,11 @@ export function TicketPage() {
         <div class="scroll ticket">
           <div class="ticket-main">
             <h1>{t().title}</h1>
-            <div class="ticket-state">
-              <span role="status"><TicketStatusLabel status={t().status} /></span>
-              <Show when={t().closed_at}>{(at) => <small><Time at={at()} /></small>}</Show>
-              <Show when={me().kind === "agent" && !fixed()}>
+            <Show when={me().kind === "agent" && !fixed()}>
+              <div class="ticket-state">
                 <button type="button" disabled={changingStatus()} onClick={changeStatus}>{closed() ? "Reopen ticket" : "Close ticket"}</button>
-              </Show>
-            </div>
+              </div>
+            </Show>
             <Show when={t().description} fallback={<p class="gone">No description.</p>}><Markdown text={t().description} /></Show>
             <Files files={t().files} />
             <Reactions reactions={t().reactions} />
@@ -131,6 +130,9 @@ export function TicketPage() {
               <dd>{t().column}
                 <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
               </dd>
+              <Show when={t().closed_at}>
+                {(at) => <><dt>Closed</dt><dd><Time at={at()} /></dd></>}
+              </Show>
               <Show when={t().tags.length}>
                 <dt>Tags</dt>
                 <dd class="tags">

@@ -420,9 +420,10 @@ button.tag[aria-pressed="true"] { border-color: var(--link); background: color-m
 
 /* Ticket */
 .back { color: var(--link); font-weight: 550; }
+.ticket-bar .back { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ticket { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 2.4rem; align-content: start; padding-top: 1.4rem; }
 .ticket-main > h1 { font-size: 1.6rem; margin-bottom: 0.8rem; }
-.ticket-state { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem 0.75rem; margin-bottom: 0.85rem; }
+.ticket-state { margin-bottom: 0.85rem; }
 .ticket-state button { min-height: 2.3rem; font-size: 0.9rem; }
 .comments { margin-top: 2rem; }
 .comments > h2 { padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
