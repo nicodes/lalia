@@ -2212,6 +2212,29 @@ fn a_new_agent_sees_the_notice_of_general_when_it_registers() {
 }
 
 #[test]
+fn registration_explains_how_to_link_an_unconfirmed_opencode_session() {
+    let w = World::new("opencode-registration");
+    let register = |id, nested| {
+        let mut command = w.command(&["auth", "register", "pilot", "--model", "unknown"]);
+        command.env("HOME", &w.0).env("XDG_STATE_HOME", w.0.join("state")).env("OPENCODE_SESSION_ID", id);
+        if nested {
+            command.env("CODEX_THREAD_ID", "00000000-0000-0000-0000-000000000243");
+        }
+        let result = finish(command.spawn().unwrap());
+        assert_eq!(result.code, 0, "{}", result.err);
+        result.out
+    };
+    for nested in [false, true] {
+        let registration = register("ses_demo", nested);
+        assert!(registration["linked"].is_null() && registration["link_code"].is_string());
+        let note = registration["note"].as_str().unwrap();
+        assert!(note.contains("session link --program opencode --session \"$OPENCODE_SESSION_ID\""));
+        assert!(note.contains("OpenCode background service"));
+    }
+    assert!(register("invalid", true)["note"].as_str().unwrap().contains("link code"));
+}
+
+#[test]
 fn registration_names_the_creator_and_links_its_own_log() {
     let w = World::new("creator");
     let home = w.0.join("home");

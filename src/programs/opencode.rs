@@ -18,6 +18,18 @@ use super::{Counted, Creator, Here, Log, Program, Seen, Session, Watch, known_id
 use crate::files::{open_at_read, small_json};
 use crate::store::presence::{Observation, State};
 
+const SESSION_ENV: &str = "OPENCODE_SESSION_ID";
+
+pub(crate) fn registration_hint(program: &str) -> Option<&'static str> {
+    (matches!(program, "opencode" | super::UNKNOWN) && session_id().is_some()).then_some(
+        "If this is an OpenCode shell, use your new login to run `session link --program opencode --session \"$OPENCODE_SESSION_ID\"`. The local OpenCode background service must be able to read the session.",
+    )
+}
+
+fn session_id() -> Option<String> {
+    std::env::var(SESSION_ENV).ok().filter(|id| opencode_id(id))
+}
+
 pub(super) struct OpenCode {
     home: PathBuf,
 }
@@ -39,7 +51,7 @@ impl Program for OpenCode {
 
     fn name(&self) -> &'static str { "OpenCode" }
 
-    fn mark(&self) -> &'static str { "OPENCODE_SESSION_ID" }
+    fn mark(&self) -> &'static str { SESSION_ENV }
 
     fn process(&self, ancestors: &[u32]) -> Option<u32> {
         // Another service can run too, so its process counts only if it is above this one.
@@ -47,7 +59,7 @@ impl Program for OpenCode {
     }
 
     fn here(&self) -> Option<Here> {
-        std::env::var("OPENCODE_SESSION_ID").ok().filter(|id| opencode_id(id)).map(Here::Session)
+        session_id().map(Here::Session)
     }
 
     fn confirm(&self, session: &str) -> bool {
