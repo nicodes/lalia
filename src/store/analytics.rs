@@ -99,6 +99,9 @@ fn first_activity(ctx: &Ctx, board: Option<i64>) -> Res<Option<String>> {
 
 fn options<'a>(ctx: &Ctx, args: &'a Args, board: Option<i64>) -> Res<Options<'a>> {
     let drilldown = args.opt("drilldown");
+    if args.flag("unreported") && drilldown.is_some() {
+        return Err(invalid("Use `unreported` without `drilldown`.").with("argument", "unreported"));
+    }
     if drilldown.is_none() && (args.opt_int("after_id").is_some() || args.opt_int("limit").is_some()) {
         return Err(invalid("Use `after_id` and `limit` with `drilldown`."));
     }
@@ -121,7 +124,7 @@ fn options<'a>(ctx: &Ctx, args: &'a Args, board: Option<i64>) -> Res<Options<'a>
         },
         work: board.zip(args.opt("work_column")).map(|(id, name)| boards::find_column(ctx, id, name)).transpose()?,
         review: board.zip(args.opt("review_column")).map(|(id, name)| boards::find_column(ctx, id, name)).transpose()?,
-        detailed: args.flag("full") || drilldown.is_some(),
+        detailed: args.flag("full") || args.flag("unreported") || drilldown.is_some(),
         interval: args.opt("interval"),
         timezone: args.opt("timezone").map_or(Ok(Tz::UTC), |name| {
             Tz::from_str_insensitive(name).map_err(|_| invalid(format!("There is no time zone `{name}`. Use a name such as America/Los_Angeles or UTC.")).with("argument", "timezone"))

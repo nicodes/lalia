@@ -90,11 +90,11 @@ pub(super) fn authenticate_agent(db: &Connection, name: &str, passcode: &str, ti
     Ok(Actor { id, name, admin, human: false, session })
 }
 
-/// Everybody can see how much an agent has not read, so direct messages do not count.
+/// Everybody can see an agent's public unread total.
 const USER: &str = "SELECT id, name, kind, is_admin, suspended_at, created_at, last_seen_at,
     EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.revoked_at IS NULL),
-    CASE WHEN kind = 'agent' THEN (SELECT count(*) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind <> 'direct') END,
-    CASE WHEN kind = 'agent' THEN (SELECT min(created_at) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind <> 'direct') END,
+    CASE WHEN kind = 'agent' THEN (SELECT count(*) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind NOT IN ('direct', 'agent')) END,
+    CASE WHEN kind = 'agent' THEN (SELECT min(created_at) FROM notifications n WHERE n.user_id = users.id AND n.read_at IS NULL AND n.source_kind NOT IN ('direct', 'agent')) END,
     (SELECT name FROM users p WHERE p.id = (SELECT parent_id FROM agent_parents WHERE user_id = users.id)), model,
     (SELECT max(revoked_at) FROM sessions s WHERE s.user_id = users.id),
     CASE WHEN kind = 'agent' THEN (SELECT program FROM session_links WHERE user_id = users.id ORDER BY linked_at DESC, rowid LIMIT 1) END

@@ -1,0 +1,11 @@
+DROP TRIGGER IF EXISTS missed_mention_absence_resolved;
+DROP TRIGGER IF EXISTS missed_mention_read;
+DROP TRIGGER IF EXISTS missed_mention_delivered;
+DROP TRIGGER IF EXISTS missed_mention_message_gone;
+DROP TRIGGER IF EXISTS missed_mention_comment_gone;
+DROP TRIGGER IF EXISTS missed_mention_ticket_inactive;
+DROP TRIGGER IF EXISTS missed_mention_board_archived;
+DROP TRIGGER IF EXISTS missed_mention_channel_archived;
+DROP TRIGGER IF EXISTS missed_mention_agent_suspended;
+DROP TABLE IF EXISTS missed_mention_alerts;
+DROP TABLE IF EXISTS missed_mentions;

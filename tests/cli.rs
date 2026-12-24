@@ -634,6 +634,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().execute_batch(include_str!("sql/before_33.sql")).unwrap();
     store.db().execute_batch(include_str!("sql/before_31.sql")).unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
     store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction; DROP TRIGGER message_fyi_permanent; DROP TRIGGER comment_fyi_permanent; ALTER TABLE messages DROP COLUMN fyi; ALTER TABLE comments DROP COLUMN fyi; PRAGMA user_version = 17;").unwrap();

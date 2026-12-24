@@ -97,7 +97,9 @@ fn inbox(out: &mut String, inbox: &Value) {
             if inbox["listening"] == true { "" } else { ", and you are not listening" });
         for newest in list(&inbox["newest"]) {
             let place = if newest["channel"].is_string() { format!("#{}", word(&newest["channel"])) }
-                else if newest["direct"] == true { "direct message".into() } else { format!("ticket {}", newest["ticket_id"]) };
+                else if newest["direct"] == true { "direct message".into() }
+                else if newest["agent"].is_string() { format!("agent {}", word(&newest["agent"])) }
+                else { format!("ticket {}", newest["ticket_id"]) };
             let text = newest["text"].as_str().map_or(String::new(), |text| format!(": {}", quoted(text)));
             let _ = writeln!(out, "unread {} · {} · {place}{text}", newest["id"], sender(newest, "from"));
         }
@@ -189,6 +191,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
                 Some("comment") => format!("comment {} on ticket {}", source["id"], source["ticket_id"]),
                 Some("ticket") => format!("ticket {}", source["id"]),
                 Some("direct") => format!("message {}", source["id"]),
+                Some("agent") => format!("agent {}", word(&source["agent"])),
                 _ => format!("message {} in #{}", source["id"], word(&source["channel"])),
             };
             let mut parts = vec![format!("notification {}", item["id"]), words(&item["reasons"]), place, sender(item, "from"), time(&item["created_at"])];
@@ -281,7 +284,10 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
                     let _ = writeln!(out, "{name}: {}", inline(&summary[field]));
                 }
             }
-            fields(out, kind, item, &["board_id", "board", "since", "until", "has_finished_columns", "min_trend_tickets", "work_start", "ticket_count", "summary", "inbox"]);
+            fields(out, kind, item, &["board_id", "board", "since", "until", "has_finished_columns", "min_trend_tickets", "work_start", "ticket_count", "summary", "inbox", "unattributed"]);
+            if item["unattributed"].is_object() {
+                unattributed(out, &item["unattributed"]);
+            }
         }
         _ if alone => fields(out, kind, item, &["inbox"]),
         _ => row(out, item),
@@ -294,6 +300,30 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
         if let Some(command) = item["answer"].as_str() {
             let _ = writeln!(out, "to answer: {}", clean(command));
         }
+    }
+}
+
+fn unattributed(out: &mut String, answer: &Value) {
+    let scope = if answer["scope"] == "portfolio_participants" { "portfolio participants" } else { "board participants" };
+    let since = answer["since"].as_str().unwrap_or("all linked history");
+    let until = answer["until"].as_str().unwrap_or_default();
+    let _ = writeln!(out, "Unattributed usage across the accounts of {scope}");
+    let _ = writeln!(out, "Counting window · {since} to {until} (end exclusive)");
+    let agents = list(&answer["agents"]);
+    let unavailable = agents.iter().filter(|agent| agent["state"] == "unavailable").count();
+    let partial = agents.iter().filter(|agent| agent["note"].is_string()).count();
+    if !agents.is_empty() && unavailable == agents.len() {
+        let _ = writeln!(out, "Unattributed tokens · unavailable");
+    } else {
+        let total: i128 = agents.iter().filter_map(|agent| agent["tokens"]["total"].as_i64()).map(i128::from).sum();
+        let prefix = if unavailable != 0 || partial != 0 { "at least " } else { "" };
+        let _ = writeln!(out, "Unattributed tokens · {prefix}{total}");
+    }
+    if unavailable != 0 || partial != 0 {
+        let _ = writeln!(out, "Counts · {unavailable} unavailable, {partial} partial");
+    }
+    for agent in agents {
+        item(out, "agent_unreported", agent, false);
     }
 }
 
@@ -342,7 +372,11 @@ fn fields(out: &mut String, kind: &str, answer: &Value, shown: &[&str]) {
     let declared = |name: &str| kind.split(" & ").flat_map(|kind| kind.split(" / ")).filter_map(registry::fields_of).flatten()
         .find(|field| field.0 == name).map_or("", |field| field.1.trim_end_matches(['?', '~']));
     for (name, value) in answer.as_object().into_iter().flatten().filter(|(name, value)| !shown.contains(&name.as_str()) && !is_empty(value)) {
-        let label = name.replace('_', " ");
+        let label = if kind == "board_stats" && name == "tokens" && answer["unattributed"].is_object() {
+            "reported tokens".into()
+        } else {
+            name.replace('_', " ")
+        };
         let kind = declared(name);
         match value {
             Value::String(text) if is_long(text) => {

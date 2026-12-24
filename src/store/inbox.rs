@@ -1,19 +1,20 @@
 use super::*;
 
 /// The reasons that mean this agent itself, also with `@here`.
-pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct", "login"];
+pub(super) const DIRECT: &[&str] = &["mention", "here", "reply", "assignment", "review", "direct", "login", missed_mentions::REASON];
 /// How long an item that `wait` or `listen` gave to its agent does not come again. After that, the
 /// agent probably lost it, for example in a crash.
 const REPEAT_AFTER: TimeDelta = TimeDelta::minutes(15);
 
 /// `source_state` is worked out from the live item; the content is always the stored copy.
-const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, f.name, n.source, n.content, n.created_at, n.read_at,
+const NOTIFICATION_FIELDS: &str = "SELECT n.id, n.reasons, CASE WHEN n.source_kind = 'agent' THEN 'Lalia' ELSE f.name END,
+    n.source, n.content, n.created_at, n.read_at,
     CASE n.source_kind
       WHEN 'message' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' WHEN deleted_at IS NOT NULL THEN 'deleted'
           WHEN edited_at > n.created_at THEN 'edited' END FROM messages WHERE id = n.source_id)
       WHEN 'ticket' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM tickets WHERE id = n.source_id)
       WHEN 'direct' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM direct_messages WHERE id = n.source_id)
-      ELSE (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
+      WHEN 'comment' THEN (SELECT CASE WHEN redacted_at IS NOT NULL THEN 'redacted' END FROM comments WHERE id = n.source_id)
     END,
     (SELECT c.name FROM messages m JOIN channels c ON c.id = m.channel_id WHERE n.source_kind = 'message' AND m.id = n.source_id), f.kind = 'human'";
 
@@ -160,6 +161,7 @@ fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
         filter.raw("n.read_at IS NOT NULL");
     }
     if let Some(from) = args.opt("author") {
+        filter.raw("n.source_kind <> 'agent'");
         filter.and("n.from_id = ?", ctx.user_id(from)?);
     }
     if let Some(types) = args.list("type") {
@@ -202,9 +204,9 @@ pub fn count(ctx: &mut Ctx, _: &Args) -> Res<Value> {
 }
 
 /// Change the read state of some notifications, and keep every session of this identity in step.
-/// The others see how much is unread, but without the direct messages.
+/// The others see how much is publicly unread.
 fn mark(ctx: &mut Ctx, update: &str, values: &[&dyn ToSql]) -> Res<usize> {
-    let public: Vec<bool> = ctx.tx.prepare_cached(&format!("{update} RETURNING source_kind <> 'direct'"))?
+    let public: Vec<bool> = ctx.tx.prepare_cached(&format!("{update} RETURNING source_kind NOT IN ('direct', 'agent')"))?
         .query_map(values, |r| r.get(0))?.collect::<Result<_, _>>()?;
     if !public.is_empty() {
         let me = ctx.me.id;
@@ -284,9 +286,10 @@ pub fn check_codex(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 /// how the first line begins.
 pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
     let mut query = db.prepare_cached(
-        "SELECT n.id, f.name, n.source, n.content, f.kind = 'human' FROM notifications n JOIN users f ON f.id = n.from_id
+        "SELECT n.id, CASE WHEN n.source_kind = 'agent' THEN 'Lalia' ELSE f.name END, n.source, n.content, f.kind = 'human'
+         FROM notifications n JOIN users f ON f.id = n.from_id
          WHERE n.user_id = ?1 AND n.read_at IS NULL
-           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review', 'direct', 'login'))
+           AND EXISTS (SELECT 1 FROM json_each(n.reasons) WHERE value IN ('mention', 'reply', 'assignment', 'review', 'direct', 'login', 'missed_mention'))
          ORDER BY n.id DESC LIMIT 3")?;
     let mut rows = query.query([user])?;
     let mut newest = Vec::new();
@@ -297,6 +300,7 @@ pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
             Some("message") => item["channel"] = source["channel"].clone(),
             Some("ticket") => item["ticket_id"] = source["id"].clone(),
             Some("direct") => item["direct"] = true.into(),
+            Some("agent") => item["agent"] = source["agent"].clone(),
             _ => item["ticket_id"] = source["ticket_id"].clone(),
         }
         if row.get(4)? {

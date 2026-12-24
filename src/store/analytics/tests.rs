@@ -648,6 +648,7 @@ fn migrated_closures_survive_remap_and_reused_column_names() {
     let [queue, work, _, shipped] = board.columns[..] else { unreachable!() };
     {
         let db = board.store.db();
+        db.execute_batch(include_str!("../../../tests/sql/before_33.sql")).unwrap();
         db.execute_batch(include_str!("../../../tests/sql/before_31.sql")).unwrap();
         db.pragma_update(None, "user_version", 30).unwrap();
         board.ticket(&db, 1, shipped, 1);

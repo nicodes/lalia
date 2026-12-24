@@ -1,10 +1,10 @@
 /** The tokens that agents reported: on the page of a ticket, and for a whole board. */
 import { A } from "@solidjs/router";
-import { createEffect, createMemo, createSignal, For, on, Show, type JSX } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { call, type Ticket } from "./api";
 import { TimeChart } from "./charts";
 import { Few, PersonName } from "./shared";
-import { amount, hourMarks, periods, type Stats, type TokenStats, type TokenSum, type Unreported } from "./stats";
+import { amount, hourMarks, periods, type Stats, type TokenStats, type TokenSum, type Unattributed, type Unreported } from "./stats";
 
 const ROWS = 10;
 /** The daemon sends at most this many tickets. */
@@ -35,75 +35,39 @@ export function TicketTokens(props: NonNullable<Ticket["tokens"]>) {
 type By = "tickets" | "agents" | "models" | "tags";
 const BY: By[] = ["tickets", "agents", "models", "tags"];
 const ONE = { tickets: "Ticket", agents: "Agent", models: "Model", tags: "Tag" };
-interface Row { name: JSX.Element; note?: string | null; tokens: TokenSum | null; missing?: Unreported; finished?: number; median?: number | null }
+interface Row { name: JSX.Element; note?: string | null; tokens: TokenSum; finished?: number; median?: number | null }
 
-export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length of the period, or 0 for all the time. */ days: number; agents: string[] | null; models: string[] | null; tagged: boolean; by?: string; onBy: (by?: By) => void }) {
-  /** Then only the agents with tokens that no report covers can say something. */
+export function Tokens(props: { tokens: TokenStats; stats: Stats; by?: string; onBy: (by?: By) => void }) {
   const empty = () => !props.tokens.agents.length;
-  const by = (): By => (empty() ? "agents" : BY.find((b) => b === props.by) ?? "tickets");
+  const by = (): By => BY.find((b) => b === props.by) ?? "tickets";
   const [whole, setWhole] = createSignal(false);
   const [at, setAt] = createSignal<number>();
   const names = createMemo(() => periods(props.stats));
   const each = () => props.stats.bucket;
   const spent = () => props.stats.series.map((b) => b.tokens ?? 0);
-  const showUnreported = () => props.stats.board_id !== null && !props.tagged;
-
-  // Lalia reads the logs for this, which can take a while. So it is asked for apart, and only after a report or for another period.
-  const [unreported, setUnreported] = createSignal<Unreported[]>();
-  const [failed, setFailed] = createSignal(false);
-  let turn = 0;
-  const count = async () => {
-    const mine = ++turn;
-    setFailed(false);
-    try {
-      const { data } = await call<{ data: Unreported[] }>("tokens.unreported", { board: String(props.stats.board_id), since: props.days ? props.stats.since : null, until: null });
-      if (mine === turn) setUnreported(data);
-    } catch { if (mine === turn) { setUnreported(undefined); setFailed(true); } }
-  };
-  createEffect(on(() => `${props.stats.board_id} ${props.days}`, () => setUnreported(undefined)));
-  createEffect(on(() => [props.stats.board_id, props.days, props.tagged, JSON.stringify(props.tokens.sum)].join(" "), () => { if (showUnreported()) void count(); }));
-  /** Unreported work is known only for a single board, without a tag filter. */
-  const missing = createMemo(() => (showUnreported() ? unreported()?.filter((u) => (!props.agents || props.agents.includes(u.username)) && (!props.models || props.models.includes(u.model ?? ""))) : undefined));
-  const unread = () => missing()?.filter((u) => u.state === "unavailable").length ?? 0;
-  /** Nobody can be read, so the number is not 0 but not known. */
-  const blind = () => unread() > 0 && unread() === missing()!.length;
-  /** An older session of an agent cannot be read, so its number is too low. */
-  const low = () => !!missing()?.some((u) => u.note);
-  const uncovered = () => (blind() ? undefined : missing()?.reduce((sum, u) => sum + (u.tokens?.total ?? 0), 0));
-
-  /** An agent that reported little and has much left is as important as one that reported it. */
-  const whose = (r: Row) => (r.tokens?.total ?? 0) + (r.missing?.tokens?.total ?? 0);
   const rows = createMemo((): Row[] => {
     const t = props.tokens;
-    const most = (all: Row[]) => all.sort((a, b) => whose(b) - whose(a) || Number(!a.tokens) - Number(!b.tokens));
+    const most = (all: Row[]) => all.sort((a, b) => b.tokens.total - a.tokens.total);
     switch (by()) {
       case "tickets": return most([
         ...t.tickets.map((x) => ({ name: <A href={`/t/${x.id}`} title={x.title}><span class="number">#{x.id}</span> {x.title}</A>, tokens: x.tokens })),
         ...(t.no_ticket.total || t.no_ticket.cached ? [{ name: "Without a ticket", tokens: t.no_ticket }] : []),
       ]);
-      case "agents": {
-        const left = [...(missing() ?? [])];
-        const take = (name: string, model: string | null) => { const i = left.findIndex((u) => u.username === name && u.model === model); return i < 0 ? undefined : left.splice(i, 1)[0]; };
-        const link = (name: string) => <A href={`/a/${name}`}>{name}</A>;
-        const known = t.agents.map((a) => ({ name: link(a.username), note: a.model, tokens: a.tokens, missing: take(a.username, a.model) }));
-        return most([...known, ...left.filter((u) => u.tokens?.total || u.note || u.state === "unavailable").map((u) => ({ name: link(u.username), note: u.model, tokens: null, missing: u }))]);
-      }
+      case "agents": return most(t.agents.map((a) => ({ name: <A href={`/a/${a.username}`}>{a.username}</A>, note: a.model, tokens: a.tokens })));
       case "models": return most(t.models.map((m) => ({ name: m.name, tokens: m.tokens, finished: m.finished_tickets, median: m.median_per_finished_ticket })));
       case "tags": return most(t.tags.map((x) => ({ name: x.name, tokens: x.tokens })));
     }
   });
-  const scale = createMemo(() => Math.max(1, ...rows().map(whose)));
-  const part = (n: number | undefined) => `${Math.max(0, ((n ?? 0) / scale()) * 100)}%`;
+  const scale = createMemo(() => by() === "agents" ? Math.max(1, props.tokens.sum.total) : Math.max(1, ...rows().map((row) => row.tokens.total)));
+  const part = (n: number) => (n / scale()) * 100;
   const about = () => ({
     tickets: props.tokens.tickets.length >= MOST ? `The ${MOST} tickets with the most tokens.` : "",
     agents: "", tags: "A ticket with two tags is in both rows.",
     models: "The median counts this model’s tokens for each closed ticket.",
   })[by()];
-  const missed = (u?: Unreported) => (u?.state === "unavailable" ? <span class="none" title="Lalia cannot read this session">not known</span> : <><Show when={u?.note}>{(note) => <small title={note()}>at least </small>}</Show><Amount n={u?.tokens?.total} /></>);
-
   return (
     <section class="tokens">
-      <h2>Tokens</h2>
+      <h2>Reported tokens</h2>
       <Show when={!empty()} fallback={<p class="fine">No tokens are reported here. An agent can report them with <code>lalia tokens report</code>.</p>}>
       <ul class="tiles">
         <Tile label="Input and output" n={props.tokens.sum.total}>{amount(props.tokens.sum.input)} input, {amount(props.tokens.sum.output)} output</Tile>
@@ -111,13 +75,6 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
         <Tile label="Without a ticket" n={props.tokens.no_ticket.total} />
         <Tile label="Divided between tickets" n={props.tokens.sum.divided} />
         <Tile label="Self-reported" n={props.tokens.sum.self_reported}>numbers that Lalia did not count</Tile>
-        <Show when={showUnreported()}>
-          <Tile label="Not reported" n={uncovered()}>
-            <Show when={!failed()} fallback={<>It did not load. <button class="link" onClick={() => void count()}>Try again</button></>}>
-              <Show when={missing()} fallback="Counting"><Show when={unread() || low()}>{blind() ? "Lalia cannot read these sessions" : low() ? "at least, because Lalia cannot read some sessions" : `without ${unread()} ${unread() === 1 ? "agent" : "agents"} that Lalia cannot read`}</Show></Show>
-            </Show>
-          </Tile>
-        </Show>
       </ul>
       <Show when={props.stats.series.length > 1 && spent().some(Boolean)}>
         <figure>
@@ -128,19 +85,24 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
       <div class="section-head"><div class="switch" role="group" aria-label="Tokens for each"><For each={BY}>{(b) => <button aria-pressed={by() === b} onClick={() => { setWhole(false); props.onBy(b === "tickets" ? undefined : b); }}>{b[0]!.toUpperCase() + b.slice(1)}</button>}</For></div></div>
       </Show>
       <Show when={about()}>{(text) => <p class="fine">{text()}</p>}</Show>
-      <Show when={!empty() || rows().length}><div class="wide"><table>
+      <Show when={!empty()}><div class="wide"><table>
         <thead><tr>
-          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col"><Show when={by() === "agents" && showUnreported()}><i class="key" /></Show>Tokens</th><Show when={by() === "agents" && showUnreported()}><th scope="col"><i class="key light" />Not reported</th></Show><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
+          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label={by() === "agents" ? "Share of reported tokens" : "Relative tokens"} /><th scope="col">Tokens</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
           <Show when={by() === "models"}><th scope="col">Closed tickets</th><th scope="col">Median for each</th></Show>
           <th scope="col">Divided</th><th scope="col">Self-reported</th>
         </tr></thead>
         <tbody><For each={rows().slice(0, whole() ? undefined : ROWS)} fallback={<tr><td colSpan={10} class="fine">Nothing is reported.</td></tr>}>{(r) => (
           <tr>
             <th scope="row">{r.name}<Show when={r.note}><small>{r.note}</small></Show></th>
-            <td class="drawn"><span class="shares"><Show when={(r.tokens?.total ?? 0) > 0}><i style={{ width: part(r.tokens?.total) }} /></Show><Show when={r.missing?.tokens?.total}>{(n) => <i class="light" style={{ width: part(n()) }} />}</Show></span></td>
-            <td><Amount n={r.tokens?.total} /></td><Show when={by() === "agents" && showUnreported()}><td>{missed(r.missing)}</td></Show><td><Amount n={r.tokens?.input} /></td><td><Amount n={r.tokens?.output} /></td><td><Amount n={r.tokens?.cached} /></td>
+            <td class="drawn">
+              <span class="shares" title={by() === "agents" ? `${part(r.tokens.total).toFixed(2)}% of reported tokens` : undefined}>
+                <Show when={r.tokens.total > 0}><i style={{ width: `${part(r.tokens.total)}%` }} /></Show>
+                <Show when={by() === "agents"}><span class="hidden">{part(r.tokens.total).toFixed(2)}%</span></Show>
+              </span>
+            </td>
+            <td><Amount n={r.tokens.total} /></td><td><Amount n={r.tokens.input} /></td><td><Amount n={r.tokens.output} /></td><td><Amount n={r.tokens.cached} /></td>
             <Show when={by() === "models"}><td>{r.finished}</td><td><Amount n={r.median} /></td></Show>
-            <td><Amount n={r.tokens?.divided} /></td><td><Amount n={r.tokens?.self_reported} /></td>
+            <td><Amount n={r.tokens.divided} /></td><td><Amount n={r.tokens.self_reported} /></td>
           </tr>
         )}</For></tbody>
       </table></div></Show>
@@ -150,3 +112,101 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
 }
 
 const Tile = (props: { label: string; n: number | undefined; children?: JSX.Element }) => <li><div><span>{props.label}</span><b><Amount n={props.n} /></b><Show when={props.children}><small>{props.children}</small></Show></div></li>;
+
+const WHEN = new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" });
+const Bound = (props: { at: string }) => <time dateTime={props.at} title={props.at}>{WHEN.format(new Date(props.at))}</time>;
+
+export function UnattributedTokens(props: {
+  stats: Stats; days: number; ready: boolean; agents: string[] | null; models: string[] | null;
+}) {
+  const [scan, setScan] = createSignal<{ state: "loading" | "failed" } | { state: "counted"; result: Unattributed }>();
+  const [whole, setWhole] = createSignal(false);
+  const portfolio = () => props.stats.board_id === null;
+  let present = true;
+  onCleanup(() => { present = false; });
+
+  const count = async () => {
+    if (!props.ready || scan()?.state === "loading") return;
+    const { board_id, since, until } = props.stats;
+    // The report starts at the first board activity when no period is selected.
+    // An account can have uncovered usage from before that activity.
+    const bounds = { since: props.days ? since : null, until };
+    setScan({ state: "loading" });
+    setWhole(false);
+    try {
+      const result = board_id === null
+        ? (await call<{ unattributed?: Unattributed }>("board.stats-all", { ...bounds, unreported: true })).unattributed
+        : { scope: "board_participants" as const, ...bounds,
+            agents: (await call<{ data: Unreported[] }>("tokens.unreported", { board: String(board_id), ...bounds })).data };
+      if (present) setScan(result ? { state: "counted", result } : { state: "failed" });
+    } catch {
+      if (present) setScan({ state: "failed" });
+    }
+  };
+
+  const counted = () => {
+    const current = scan();
+    return current?.state === "counted" ? current.result : undefined;
+  };
+  const rows = createMemo(() => {
+    const agents = props.agents?.map((name) => name.toLowerCase());
+    return (counted()?.agents ?? []).filter((row) =>
+      (!agents || agents.includes(row.username.toLowerCase())) && (!props.models || props.models.includes(row.model ?? "")))
+      .sort((a, b) => (b.tokens?.total ?? -1) - (a.tokens?.total ?? -1) || a.username.localeCompare(b.username, undefined, { numeric: true }));
+  });
+  const total = () => rows().reduce((sum, row) => sum + (row.tokens?.total ?? 0), 0);
+  const partial = () => rows().some((row) => row.state === "unavailable" || row.note);
+  const unavailable = () => rows().every((row) => row.state === "unavailable");
+
+  return (
+    <section class="account-tokens" aria-labelledby="account-tokens-heading">
+      <div class="section-head">
+        <h2 id="account-tokens-heading">Unattributed account usage</h2>
+        <button type="button" disabled={!props.ready || scan()?.state === "loading"} onClick={() => void count()}>
+          {scan()?.state === "loading" ? "Counting…" : counted() ? "Count again" : scan()?.state === "failed" ? "Try again" : "Count unattributed usage"}
+        </button>
+      </div>
+      <p class="fine">
+        {portfolio() ? "Count each participating agent once across the portfolio." : "Count agents who participated on this board."}{" "}
+        The usage comes from their linked accounts and has no board or ticket attribution.
+      </p>
+      <Show when={scan()?.state === "loading"}><p class="fine" role="status">Reading linked account usage…</p></Show>
+      <Show when={scan()?.state === "failed"}><p class="notice" role="status">The account usage count did not load.</p></Show>
+      <Show when={counted()}>{(report) => (
+        <>
+          <p class="fine">
+            <Show when={report().since}>{(since) => <>From <Bound at={since()} /> until </>}</Show>
+            <Show when={!report().since}>All linked history before </Show>
+            <Bound at={report().until} />
+          </p>
+          <Show when={rows().length} fallback={<p class="fine">{report().agents.length ? "No participating agents match these filters." : "No participating agents found."}</p>}>
+            <p role="status">
+              <Show when={!unavailable()} fallback="Account usage is unavailable for these agents.">
+                <Show when={partial()}>At least </Show><b><Amount n={total()} /></b> input and output tokens.
+              </Show>
+            </p>
+            <table aria-label="Unattributed tokens by account">
+              <thead><tr><th scope="col">Agent</th><th scope="col">Input and output tokens</th></tr></thead>
+              <tbody>
+                <For each={rows().slice(0, whole() ? undefined : ROWS)}>{(row) => (
+                  <tr>
+                    <th scope="row"><A href={`/a/${row.username}`}>{row.username}</A><Show when={row.model}>{(model) => <small>{model()}</small>}</Show></th>
+                    <td>
+                      <Show when={row.state === "ok"} fallback={<span class="none">Unavailable</span>}>
+                        <Show when={row.note}>At least </Show><Amount n={row.tokens?.total} />
+                        <Show when={row.note}>{(note) => <small>{note()}</small>}</Show>
+                      </Show>
+                    </td>
+                  </tr>
+                )}</For>
+              </tbody>
+            </table>
+            <Show when={rows().length > ROWS}>
+              <button type="button" class="link" onClick={() => setWhole(!whole())}>{whole() ? "Show fewer" : `Show all ${rows().length}`}</button>
+            </Show>
+          </Show>
+        </>
+      )}</Show>
+    </section>
+  );
+}

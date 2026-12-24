@@ -47,6 +47,9 @@ impl World {
     /// Before an upgrade, a test restores the old schema. Handle fields common to all later formats here.
     fn reopen(self) -> Self {
         let version: i64 = self.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        if version < 33 {
+            self.sql(include_str!("sql/before_33.sql"));
+        }
         if version < 31 {
             self.sql(include_str!("sql/before_31.sql"));
         }
@@ -101,8 +104,11 @@ impl User<'_> {
 }
 
 const TABLES: &[&str] = &["users", "channels", "channel_members", "here_cooldowns", "messages", "boards", "columns", "tickets", "ticket_tags", "comments", "ticket_events", "mentions", "notifications", "notifications_fts", "documents", "documents_fts", "idempotency", "attachments", "file_content"];
-const DROP_ARCHIVE_FIELDS: &str = "ALTER TABLE channels DROP COLUMN archived_at;
-ALTER TABLE boards DROP COLUMN archived_at; ALTER TABLE tickets DROP COLUMN archived_at;";
+const DROP_ARCHIVE_FIELDS: &str = concat!(
+    include_str!("sql/before_33.sql"),
+    "ALTER TABLE channels DROP COLUMN archived_at; ALTER TABLE boards DROP COLUMN archived_at;
+     ALTER TABLE tickets DROP COLUMN archived_at;"
+);
 const DROP_LATER_TABLES: &str = "DROP TABLE transcript_links; DROP INDEX ticket_events_actor; DROP TABLE ticket_work;";
 const RESTORE_PROGRAM_LINKS: &str = include_str!("sql/before_22.sql");
 const DROP_MEMBERS: &str = "DROP TABLE subscriptions; DROP TABLE subscription_batches; DROP TABLE channel_members; DROP TABLE here_cooldowns;";
@@ -1437,7 +1443,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -1579,7 +1585,7 @@ fn a_result_says_which_of_the_notified_are_online() {
     }
     w.store.disconnect(&iris_listens, false);
     // A listener counts only if it accepts this notification.
-    let only = |types: &str| Listener { types: Some(types.to_owned()), ..Listener::default() };
+    let only = |types: &str| Listener { types: Some(types.split(',').map(str::to_owned).collect()), ..Listener::default() };
     w.store.connect_for(&iris_listens, false, only("subscription"));
     assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
     w.store.connect_for(&iris_listens, false, only("mention,reply"));
@@ -2822,7 +2828,7 @@ fn upgrading_from_format_27_adds_direct_messages() {
     w.sql("DROP TRIGGER direct_questions_redact; DROP TABLE direct_questions; DROP TABLE direct_messages; PRAGMA user_version = 27;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     let (ada, hermes) = (User(&w, ada), User(&w, hermes));
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
@@ -2945,7 +2951,7 @@ fn upgrading_from_format_31_keeps_the_old_direct_message_shape() {
     w.sql("DROP TRIGGER direct_questions_redact; DROP TABLE direct_questions; PRAGMA user_version = 31;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     let atlas = User(&w, atlas);
     let old_row = &atlas.ok("direct.list", json!({ "username": "ada" }))["data"][0];
     assert_eq!(old_row["id"], old["id"]);
@@ -3024,7 +3030,7 @@ fn upgrading_from_format_28_keeps_comments_and_adds_corrections() {
     w.sql("PRAGMA user_version = 28;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     let atlas = User(&w, atlas);
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 })), before);
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "After", "correction": true }));
@@ -3070,7 +3076,7 @@ fn a_text_sent_for_information_shows_it_and_old_text_only_with_proof() {
     w.sql("PRAGMA user_version = 29;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, 33);
     assert_eq!(marks(&User(&w, hermes)), ([1, 4].into(), [2].into()));
     assert!(w.store.db().execute("UPDATE messages SET fyi = 1 WHERE id = 3", []).is_err());
 }

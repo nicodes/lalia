@@ -116,8 +116,14 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 store.check_online();
                 let store = store.clone();
-                if let Err(error) = blocking(move || store.flush_subscriptions(chrono::Utc::now())).await {
-                    eprintln!("subscription delivery failed: {}", error.code);
+                if let Err(error) = blocking(move || {
+                    let now = chrono::Utc::now();
+                    if let Err(error) = store.flush_subscriptions(now) {
+                        eprintln!("subscription delivery failed: {}", error.code);
+                    }
+                    store.flush_missed_mentions(now)
+                }).await {
+                    eprintln!("missed mention check failed: {}", error.code);
                 }
             }
         });
@@ -427,6 +433,7 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
             "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
             "tokens.report" => sessions.report_tokens(&store, token.as_deref(), input)?,
             "tokens.unreported" => sessions.unreported_tokens(&store, token.as_deref(), input)?,
+            "board.stats" | "board.stats-all" if input["unreported"] == true => sessions.stats_with_unreported(&store, token.as_deref(), &op, input)?,
             "ticket.work" => store.call("ticket.work.view", token.as_deref(), input)?,
             _ => store.call(&op, token.as_deref(), input)?,
         })
@@ -474,7 +481,12 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
         })
     };
     let mut listening: Option<Listening> = None;
-    let kind = Listener { types: (!input["type"].is_null()).then(|| input["type"].to_string()), defers: input["fresh"] == true, direct: input["direct"] == true };
+    let types = match &input["type"] {
+        Value::String(list) => Some(list.split(',').map(str::trim).map(str::to_owned).collect()),
+        Value::Array(list) => Some(list.iter().filter_map(Value::as_str).map(str::trim).map(str::to_owned).collect()),
+        _ => None,
+    };
+    let kind = Listener { types, defers: input["fresh"] == true, direct: input["direct"] == true };
     // Until then, more items may arrive.
     let mut collected = None;
     loop {
@@ -828,7 +840,12 @@ mod tests {
     async fn a_filtered_wait_listens_only_for_its_types() {
         let w = World::new("filtered", Duration::from_secs(5));
         let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
-        for (types, missed) in [("subscription", json!(["hermes"])), ("reply,mention", Value::Null)] {
+        for (types, missed) in [
+            (json!("subscription"), json!(["hermes"])),
+            (json!(["missed_mention"]), json!(["hermes"])),
+            (json!("reply, mention"), Value::Null),
+            (json!(["mention"]), Value::Null),
+        ] {
             let input = json!({ "after": 1000, "hold": 25, "once": true, "type": types });
             let waiting = tokio::spawn(next(w.0.clone(), Some(hermes.clone()), input));
             let me = w.0.store.authenticate(Some(&hermes)).unwrap();
