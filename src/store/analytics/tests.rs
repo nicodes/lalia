@@ -143,6 +143,90 @@ impl Board {
 }
 
 #[test]
+fn ticket_column_times_sums_repeated_visits_and_excludes_paused_time() {
+    let board = Board::new(false);
+    let [queue, work, review, _] = board.columns[..] else { unreachable!() };
+    {
+        let db = board.store.db();
+        board.ticket(&db, 1, queue, 1);
+        board.event(&db, 1, &at(1), "created", json!({ "column": "Queue", "column_id": queue }));
+        board.move_ticket(&db, 1, 2, "Queue", "Work");
+        board.move_ticket(&db, 1, 3, "Work", "Review");
+        board.move_ticket(&db, 1, 4, "Review", "Work");
+        board.event(&db, 1, &at(5), "closed", json!({}));
+        board.move_ticket(&db, 1, 6, "Work", "Queue");
+        board.event(&db, 1, &at(7), "reopened", json!({}));
+        board.event(&db, 1, &at(8), "archived", json!({}));
+        board.event(&db, 1, &at(9), "restored", json!({}));
+
+        board.ticket(&db, 2, work, 1);
+        board.event(&db, 2, &at(1), "created", json!({ "column": "Queue", "column_id": queue }));
+        board.move_ticket(&db, 2, 2, "Queue", "Work");
+        board.event(&db, 2, &at(3), "archived", json!({}));
+        db.execute("UPDATE tickets SET archived_at = ?1 WHERE id = 2", [at(3)]).unwrap();
+    }
+    let person = board.store.register("riley", true).unwrap();
+    let first = board.store.call("ticket.column-times", Some(&person.token), json!({ "id": 1 })).unwrap();
+    let active_ms = (time(first["as_of"].as_str().unwrap()).unwrap() - time(&at(9)).unwrap()).num_milliseconds();
+    let column = |id, name, seconds, active| json!({ "key": format!("column:{id}"), "column_id": id, "name": name,
+        "seconds": seconds, "active": active });
+    assert_eq!(first["ticket_id"], 1);
+    assert_eq!(first["columns"], json!([
+        column(queue, "Queue", seconds(TimeDelta::days(2).num_milliseconds() + active_ms), true),
+        column(work, "Work", 2.0 * DAY, false), column(review, "Review", DAY, false),
+    ]));
+    let archived = board.store.call("ticket.column-times", Some(&person.token), json!({ "id": 2 })).unwrap();
+    assert_eq!(archived["columns"], json!([column(queue, "Queue", DAY, false), column(work, "Work", DAY, false)]));
+    let missing = board.store.call("ticket.column-times", Some(&person.token), json!({ "id": 73 })).unwrap_err();
+    assert_eq!((missing.code, missing.message.as_str()), ("NOT_FOUND", "Ticket 73 was not found."));
+    assert_eq!(board.store.call("ticket.column-times", None, json!({ "id": 1 })).unwrap_err().code, "AUTH_REQUIRED");
+}
+
+#[test]
+fn ticket_column_times_keeps_historical_columns_and_omits_legacy_closed_time() {
+    let board = Board::new(true);
+    let [queue, _, review, shipped] = board.columns[..] else { unreachable!() };
+    {
+        let db = board.store.db();
+        board.ticket(&db, 1, review, 1);
+        board.event(&db, 1, &at(1), "created", json!({ "column": "Queue", "column_id": queue }));
+        board.event(&db, 1, &at(2), "moved", json!({ "from": "Queue", "from_column_id": queue, "to": "Intake" }));
+        board.event(&db, 1, &at(3), "moved", json!({ "from": "Intake", "to": "Retired", "to_column_id": 9000 }));
+        board.event(&db, 1, &at(4), "moved", json!({ "from": "Retired", "from_column_id": 9000, "to": "Shipped", "to_column_id": shipped }));
+        board.mark_legacy_history(&db);
+        db.execute("UPDATE meta SET value = ?1 WHERE key = 'ticket_status_cutover_at'", [at(5)]).unwrap();
+        db.execute("INSERT INTO legacy_ticket_status VALUES (1, ?1, ?2, ?3)", params![shipped, review, at(4)]).unwrap();
+        db.execute("UPDATE tickets SET closed_at = ?1 WHERE id = 1", [at(4)]).unwrap();
+    }
+    let timing = board.store.call("ticket.column-times", Some(&board.token), json!({ "id": 1 })).unwrap();
+    assert_eq!(timing["columns"], json!([
+        { "key": format!("column:{queue}"), "column_id": queue, "name": "Queue", "seconds": DAY, "active": false },
+        { "key": "historical:Intake", "column_id": null, "name": "Intake", "seconds": DAY, "active": false },
+        { "key": "column:9000", "column_id": 9000, "name": "Retired", "seconds": DAY, "active": false },
+    ]));
+}
+
+#[test]
+fn ticket_column_times_includes_the_current_column_at_zero_seconds() {
+    let board = Board::new(false);
+    let queue = board.columns[0];
+    let me = board.store.authenticate(Some(&board.token)).unwrap();
+    let mut db = board.store.db();
+    let tx = db.transaction().unwrap();
+    board.ticket(&tx, 1, queue, 1);
+    board.event(&tx, 1, &at(1), "created", json!({ "column": "Queue", "column_id": queue }));
+    let now = at(1);
+    let time = time(&now).unwrap();
+    let mut ctx = Ctx { command: "ticket column-times", tx: &tx, store: &board.store, me, now, time,
+        events: Vec::new(), scrub: false, uploads: Vec::new(), fyi: false, counted: None };
+    let args = Args(BTreeMap::from([("id".to_owned(), json!(1))]));
+    let timing = ticket_column_times(&mut ctx, &args).unwrap();
+    assert_eq!(timing, json!({ "ticket_id": 1, "as_of": at(1), "columns": [
+        { "key": format!("column:{queue}"), "column_id": queue, "name": "Queue", "seconds": 0.0, "active": true },
+    ] }));
+}
+
+#[test]
 fn portfolio_without_boards_has_an_empty_report_and_drilldown() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let actor = store.register_agent("maker", Some("new-model"), None).unwrap();

@@ -19,6 +19,11 @@ export interface Board { id: number; name: string; description: string; columns:
 export type TicketStatus = "open" | "closed";
 export type TicketStatusFilter = TicketStatus | "all";
 export interface Ticket { id: number; board: string; board_id: number; column: string; column_id: number; position: number; title: string; description: string; tags: string[]; assignees: string[]; reviewers: string[]; status: TicketStatus; closed_at: string | null; created_by: string; /** Addresses of its pull requests. */ prs: string[]; comment_count: number; created_at: string; updated_at: string; redacted_at: string | null; archived_at: string | null; board_archived_at: string | null; files: Attachment[]; reactions: Reaction[]; /** Who hears about each change. Only in the view of one. */ subscribers?: string[]; /** What its agents reported. Only in the view of one. */ tokens?: { sum: TokenSum; agents: { username: string; tokens: TokenSum }[] } | null }
+export interface TicketColumnTimes {
+  ticket_id: number;
+  as_of: string;
+  columns: { key: string; column_id: number | null; name: string; seconds: number; active: boolean }[];
+}
 /** Where a ticket is worked on. */
 export interface Work { repo: string | null; branch: string | null }
 export interface Tag { tag: string; ticket_count: number }

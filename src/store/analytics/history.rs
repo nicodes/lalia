@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) struct Ticket {
     pub id: i64,
-    created: Time,
+    pub board_id: i64,
+    pub created: Time,
     column: i64,
     archived: bool,
     legacy: Option<LegacyTicket>,
@@ -64,28 +65,44 @@ struct Event {
     comment_author: Option<String>,
 }
 
+const TICKETS: &str = "SELECT t.id, t.created_at, t.column_id, t.archived_at IS NOT NULL,
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id),
+    legacy.from_column_id, legacy.to_column_id, legacy.closed_at, t.board_id
+    FROM tickets t LEFT JOIN legacy_ticket_status legacy ON legacy.ticket_id = t.id";
+
+fn ticket_row(row: &Row<'_>) -> Res<Ticket> {
+    let legacy = row.get::<_, Option<i64>>(5)?.map(|from| -> Res<_> {
+        Ok(LegacyTicket { from, to: row.get(6)?, closed_at: time(&row.get::<_, String>(7)?)? })
+    }).transpose()?;
+    Ok(Ticket { id: row.get(0)?, board_id: row.get(8)?, created: time(&row.get::<_, String>(1)?)?,
+        column: row.get(2)?, archived: row.get(3)?, legacy,
+        tags: serde_json::from_str(&row.get::<_, String>(4)?).map_err(internal)?, events: Vec::new() })
+}
+
+fn event_row(row: &Row<'_>) -> Res<(i64, Event)> {
+    Ok((row.get(0)?, Event { id: Some(row.get(1)?), kind: row.get(2)?,
+        data: serde_json::from_str(&row.get::<_, String>(3)?).map_err(internal)?,
+        at: time(&row.get::<_, String>(4)?)?, comment_author: None }))
+}
+
+pub(super) fn load_ticket(ctx: &Ctx, id: i64) -> Res<Ticket> {
+    let ticket = ctx.tx.query_row(&format!("{TICKETS} WHERE t.id = ?1"), [id], |row| Ok(ticket_row(row))).optional()?;
+    let mut ticket = ticket.ok_or_else(|| not_found(format!("Ticket {id}")))??;
+    let mut query = ctx.tx.prepare_cached(
+        "SELECT ticket_id, id, type, data, created_at FROM ticket_events
+         WHERE ticket_id = ?1 AND type IN ('created', 'moved', 'archived', 'restored', 'closed', 'reopened')
+         ORDER BY created_at, id",
+    )?;
+    ticket.events = query.query_map([id], |row| Ok(event_row(row)))?
+        .map(|row| row?.map(|(_, event)| event)).collect::<Res<_>>()?;
+    Ok(ticket)
+}
+
 pub(super) fn load_tickets(ctx: &Ctx, board: i64, options: &Options) -> Res<Vec<Ticket>> {
     let until = stamp(options.period.until);
-    let mut query = ctx.tx.prepare(
-        "SELECT t.id, t.created_at, t.column_id, t.archived_at IS NOT NULL,
-            (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id),
-            legacy.from_column_id, legacy.to_column_id, legacy.closed_at
-         FROM tickets t LEFT JOIN legacy_ticket_status legacy ON legacy.ticket_id = t.id
-         WHERE t.board_id = ?1 AND t.created_at < ?2 ORDER BY t.id",
-    )?;
-    let mut tickets: Vec<_> = query.query_map(params![board, until], |row| {
-        let from: Option<i64> = row.get(5)?;
-        let legacy = from.map(|from| -> rusqlite::Result<_> {
-            Ok((from, row.get(6)?, row.get::<_, String>(7)?))
-        }).transpose()?;
-        Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?, legacy))
-    })?.map(|row| {
-        let (id, created, column, archived, tags, legacy) = row?;
-        let legacy = legacy.map(|(from, to, closed_at)| -> Res<_> {
-            Ok(LegacyTicket { from, to, closed_at: time(&closed_at)? })
-        }).transpose()?;
-        Ok(Ticket { id, created: time(&created)?, column, archived, legacy, tags: serde_json::from_str(&tags).map_err(internal)?, events: Vec::new() })
-    }).collect::<Res<_>>()?;
+    let mut query = ctx.tx.prepare(&format!("{TICKETS} WHERE t.board_id = ?1 AND t.created_at < ?2 ORDER BY t.id"))?;
+    let mut tickets: Vec<_> = query.query_map(params![board, until], |row| Ok(ticket_row(row)))?
+        .map(|row| row?).collect::<Res<_>>()?;
 
     let include_comments = options.detailed || options.filter.by_person();
     let mut comments = BTreeMap::new();
@@ -115,20 +132,15 @@ pub(super) fn load_tickets(ctx: &Ctx, board: i64, options: &Options) -> Res<Vec<
          ORDER BY e.ticket_id, e.created_at, e.id",
     )?;
     let mut cursor = 0;
-    for row in query.query_map(params![board, until, include_comments], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
-    })? {
-        let (id, event, kind, data, at) = row?;
+    for row in query.query_map(params![board, until, include_comments], |row| Ok(event_row(row)))? {
+        let (id, mut event) = row??;
         while tickets[cursor].id < id {
             cursor += 1;
         }
-        let data: Value = serde_json::from_str(&data).map_err(internal)?;
-        let comment_author = if kind == "commented" {
-            data["id"].as_i64().and_then(|id| comments.remove(&id)).and_then(|(_, _, author)| author)
-        } else {
-            None
-        };
-        tickets[cursor].events.push(Event { id: Some(event), at: time(&at)?, kind, data, comment_author });
+        if event.kind == "commented" {
+            event.comment_author = event.data["id"].as_i64().and_then(|id| comments.remove(&id)).and_then(|(_, _, author)| author);
+        }
+        tickets[cursor].events.push(event);
     }
     // A comment row is evidence even if an imported history lacks its event.
     for (id, at, author) in comments.into_values() {
@@ -177,6 +189,8 @@ pub(super) type ColumnIndex = usize;
 pub(super) struct Column {
     pub key: String,
     pub id: Option<i64>,
+    /// The recorded ID of a column that was removed from the workflow.
+    pub historical_id: Option<i64>,
     pub board_id: i64,
     pub name: String,
     pub position: Option<i64>,
@@ -205,7 +219,7 @@ impl Columns {
             known_names.insert(name.to_ascii_lowercase(), id);
             columns.ids.insert(id, columns.list.len());
             let key = columns.key(format!("column:{id}"));
-            columns.list.push(Column { key, id: Some(id), board_id: board, name, position, finished, legacy_finished: false, aliases: BTreeSet::new() });
+            columns.list.push(Column { key, id: Some(id), historical_id: None, board_id: board, name, position, finished, legacy_finished: false, aliases: BTreeSet::new() });
         }
         let mut query = ctx.tx.prepare("SELECT column_id, name FROM legacy_finished_columns WHERE board_id = ?1")?;
         for row in query.query_map([board], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
@@ -309,7 +323,7 @@ impl Columns {
             None => format!("historical:{name}"),
         };
         let key = self.key(key);
-        self.list.push(Column { key, id: None, board_id: self.board_id, name: name.into(), position: None, finished: None, legacy_finished: false, aliases: BTreeSet::new() });
+        self.list.push(Column { key, id: None, historical_id: id, board_id: self.board_id, name: name.into(), position: None, finished: None, legacy_finished: false, aliases: BTreeSet::new() });
         index
     }
 
