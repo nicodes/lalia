@@ -325,6 +325,19 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         opt("reviewer", Line(33), "Only tickets this user reviews"),
         opt("tags", Tags, "Only tickets with all of these tags"),
     ];
+    let stats_options = |mut params: Vec<Param>| {
+        params.extend([
+            opt("since", MillisecondTime, "Start of the period, inclusive"), opt("until", MillisecondTime, "End of the period, exclusive"),
+            opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
+            opt("tags", Tags, "Any of these tags at the end of the period"),
+            opt("full", Flag, "Include charts and breakdowns"),
+            opt("interval", Choice(&["hour", "day", "week", "month"]), "Length of a chart point, up to 200 points (default: chosen by the period, hours up to 3 days)"),
+            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC). The built-in zone data is version 2025b, so a zone that changed its rules later can be one hour wrong"),
+            opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
+            opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
+        ]);
+        params
+    };
     let sources = &["message", "ticket", "comment"];
     vec![
         // Instance and discovery
@@ -442,17 +455,11 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board subscribe", User, Write, vec![board()], "subscription_state", "Get notified for each new ticket on a board, and for new comments and changes to all its tickets. Quick changes arrive together. To leave out one ticket, use `ticket unsubscribe`"),
         cmd("board unsubscribe", User, Write, vec![board()], "subscription_state", "Stop board subscription notifications; keep subscriptions to single tickets"),
-        cmd("board stats", User, Read, vec![board(),
-            opt("since", MillisecondTime, "Start of the period, inclusive"), opt("until", MillisecondTime, "End of the period, exclusive"),
-            opt("agents", Csv, "Any of these agent usernames"), opt("models", Csv, "Any of these model IDs"),
-            opt("tags", Tags, "Any of these tags at the end of the period"),
+        cmd("board stats", User, Read, stats_options(vec![board(),
             opt("work_column", Line(80), "Start of work column (name or ID)"), opt("review_column", Line(80), "Review column (name or ID)"),
-            opt("full", Flag, "Include charts and breakdowns"),
-            opt("interval", Choice(&["hour", "day", "week", "month"]), "Length of a chart point, up to 200 points (default: chosen by the period, hours up to 3 days)"),
-            opt("timezone", Line(64), "Time zone of the chart points, such as America/Los_Angeles (default: UTC). The built-in zone data is version 2025b, so a zone that changed its rules later can be one hour wrong"),
-            opt("drilldown", Line(512), "Return ticket IDs for a metric key"),
-            opt("after_id", Id, "For drilldown, only IDs greater than this"), opt("limit", Int(1, 200), "Maximum drilldown IDs (default 50)"),
-        ], "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
+        ]), "board_stats / stats_drilldown", "Measure ticket flow, time in columns and agent activity"),
+        cmd("board stats-all", User, Read, stats_options(vec![]), "board_stats / stats_drilldown",
+            "Measure ticket flow, time in columns and agent activity across active and archived boards"),
         cmd("board update", User, Write, vec![board(), opt("name", Line(80), "New name"), opt("description", Line(300), "New description")], "board", "Change a board (creator or administrator)"),
         cmd("board archive", User, Write, vec![board()], "board", "Make a board and its tickets read-only (creator or administrator)"),
         cmd("board restore", User, Write, vec![board()], "board", "Reopen an archived board (creator or administrator)"),
@@ -655,13 +662,16 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("board", &[("id", "integer"), ("name", "string"), ("description", "string"), ("columns", "[column]"), ("created_by", "string"), ("created_at", "time"), ("archived_at", "time?"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~")]),
     ("board_stats", &[
-        ("board_id", "integer"), ("board", "string"), ("since", "time"), ("until", "time"), ("has_finished_columns", "boolean"),
+        ("board_id", "integer?"), ("board", "string"), ("since", "time"), ("until", "time"), ("has_finished_columns", "boolean"),
         ("min_trend_tickets", "integer"), ("work_start", "first_assignment|column_entry"), ("work_column_id", "integer?"),
         ("review_column_id", "integer?"), ("ticket_count", "integer"), ("unmapped_columns", "[string]"), ("summary", "stats_summary"),
         ("bucket", "hour|day|week|month|year~"), ("timezone", "string~"), ("series", "[stats_bucket]~"), ("columns", "[stats_column]~"),
         ("bottleneck_column_key", "string?~"), ("oldest_open", "[stats_open_ticket]~"), ("longest_without_move", "[stats_open_ticket]~"),
         ("agents", "[stats_agent]~"), ("models", "[stats_group]~"), ("roles", "[stats_group]~"), ("tags", "[stats_tag]~"), ("tokens", "stats_tokens~"),
+        ("archive_scope", "string~"), ("boards", "[stats_board_row]~"),
     ]),
+    ("stats_board_row", &[("id", "integer"), ("name", "string"), ("archived_at", "time?"),
+        ("ticket_count", "integer"), ("summary", "stats_summary"), ("tokens", "token_sum")]),
     ("stats_tokens", &[("sum", "token_sum"), ("no_ticket", "token_sum"), ("tickets", "[stats_ticket_tokens]"), ("agents", "[stats_agent_tokens]"),
         ("models", "[stats_model_tokens]"), ("tags", "[stats_tag_tokens]")]),
     ("stats_ticket_tokens", &[("id", "integer"), ("title", "string"), ("tokens", "token_sum")]),
@@ -674,10 +684,10 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_summary", &[("created", "stats_count"), ("finished", "stats_count"), ("open", "stats_count"), ("rework_tickets", "stats_count"),
         ("creation_to_finished", "stats_duration"), ("work_start_to_finished", "stats_duration")]),
     ("stats_bucket", &[("since", "time"), ("until", "time"), ("created", "stats_count"), ("finished", "stats_count"),
-        ("open", "stats_count"), ("columns", "[stats_occupancy]"), ("tokens", "integer")]),
+        ("open", "stats_count"), ("rework_tickets", "stats_count~"), ("columns", "[stats_occupancy]"), ("tokens", "integer")]),
     ("stats_occupancy", &[("column_key", "string"), ("occupancy", "stats_count")]),
     ("stats_column", &[("key", "string"), ("id", "integer?"), ("name", "string"), ("position", "integer?"), ("finished", "boolean?"),
-        ("aliases", "[string]"), ("time_in_column", "stats_duration"), ("waiting", "stats_duration")]),
+        ("aliases", "[string]"), ("time_in_column", "stats_duration"), ("waiting", "stats_duration"), ("board_id", "integer~")]),
     ("stats_open_ticket", &[("id", "integer"), ("column_key", "string"), ("created_at", "time"), ("entered_at", "time"),
         ("age_seconds", "number"), ("seconds_without_move", "number")]),
     ("stats_people", &[("finished", "stats_count"), ("open", "stats_count"), ("rework_tickets", "stats_count"), ("comments", "stats_count"),

@@ -160,6 +160,46 @@ fn tokens_are_reported_from_the_command_line() {
 }
 
 #[test]
+fn all_boards_stats_and_drilldown_work_in_cli_and_web_api() {
+    let world = World::new("all-boards-stats");
+    world.ok(&["init", "ada"]);
+    world.team(&["atlas-1"]);
+    let run = |args: &[&str]| world.ok(&[&["--as", "atlas-1"], args].concat());
+    run(&["board", "create", "All boards"]);
+    run(&["board", "create", "Archive"]);
+    run(&["ticket", "create", "All boards", "--title", "First ticket"]);
+    run(&["ticket", "create", "Archive", "--title", "Second ticket"]);
+    run(&["board", "archive", "Archive"]);
+
+    let all = run(&["board", "stats-all", "--full", "--interval", "day", "--timezone", "UTC"]);
+    assert_eq!(all["archive_scope"], "active_and_archived");
+    assert_eq!(all["boards"].as_array().unwrap().len(), 2);
+    let key = all["summary"]["created"]["key"].as_str().unwrap();
+    let first = run(&["board", "stats-all", "--drilldown", key, "--limit", "1"]);
+    assert_eq!(first["data"], json!([1]));
+    assert_eq!(first["next_after_id"], 1);
+    let second = run(&["board", "stats-all", "--drilldown", key, "--after-id", "1"]);
+    assert_eq!(second["data"], json!([2]));
+    assert_eq!(run(&["board", "stats", "All boards"])["summary"]["created"]["count"], 1);
+
+    let login = world.login("ada");
+    let (_, passcode) = login.split_once(':').unwrap();
+    let (status, credentials) = web(&world, "", "auth.login", &json!({ "username": "ada", "passcode": passcode }));
+    assert_eq!(status, 200);
+    let token = credentials["token"].as_str().unwrap();
+    let mut period = json!({ "since": all["since"], "until": all["until"], "interval": "day", "timezone": "UTC" });
+    period["full"] = true.into();
+    let (status, report) = web(&world, token, "board.stats-all", &period);
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["archive_scope"], "active_and_archived");
+    assert_eq!(report["boards"], all["boards"]);
+    period["drilldown"] = key.into();
+    let (status, page) = web(&world, token, "board.stats-all", &period);
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["data"], json!([1, 2]));
+}
+
+#[test]
 fn local_links_open_exact_items_and_survive_a_channel_rename() {
     let world = World::new("item-links");
     world.team(&["atlas-1"]);

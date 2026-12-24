@@ -1,5 +1,5 @@
 use super::*;
-use history::{ColumnIndex, Columns, Facts, Metric, People};
+use history::{Column, ColumnIndex, Facts, Metric, People};
 
 const MIN_TREND_TICKETS: usize = 5;
 const MAX_POINTS: usize = 200;
@@ -8,13 +8,18 @@ struct Drilldown<'a> {
     key: Option<&'a str>,
     after: i64,
     limit: usize,
-    ids: Vec<i64>,
+    ids: BTreeSet<i64>,
 }
 
 impl Drilldown<'_> {
     fn add(&mut self, key: &str, ticket: i64) {
-        if self.key == Some(key) && ticket > self.after && self.ids.len() <= self.limit {
-            self.ids.push(ticket);
+        if self.key == Some(key) && ticket > self.after {
+            self.ids.insert(ticket);
+            // Board histories can have interleaved IDs. Keep the first page
+            // and one extra match to tell whether there is another page.
+            if self.ids.len() > self.limit + 1 {
+                self.ids.pop_last();
+            }
         }
     }
 }
@@ -32,7 +37,7 @@ impl Measure {
         Self { key, last: None, tickets: 0, count: 0, durations: Vec::new() }
     }
 
-    // Tickets arrive in ID order. A metric keeps one drilldown ID per ticket even
+    // Each ticket's facts arrive together. A metric keeps one drilldown ID per ticket even
     // when several observations (comments, reviewers or assignees) contributed.
     fn add(&mut self, ticket: i64, drilldown: &mut Drilldown) -> bool {
         if self.last == Some(ticket) {
@@ -71,7 +76,8 @@ impl Measure {
     }
 }
 
-struct Summary {
+pub(super) struct Summary {
+    pub ticket_count: usize,
     created: Measure,
     finished: Measure,
     open: Measure,
@@ -81,8 +87,9 @@ struct Summary {
 }
 
 impl Summary {
-    fn new(key: &str) -> Self {
+    pub fn new(key: &str) -> Self {
         Self {
+            ticket_count: 0,
             created: Measure::new(format!("{key}:created")),
             finished: Measure::new(format!("{key}:finished")),
             open: Measure::new(format!("{key}:open")),
@@ -93,6 +100,7 @@ impl Summary {
     }
 
     fn add(&mut self, facts: &Facts, period: &Period, open: bool, drilldown: &mut Drilldown) {
+        self.ticket_count += 1;
         if period.contains(facts.created) {
             self.created.count(facts.id, drilldown, false);
         }
@@ -106,12 +114,12 @@ impl Summary {
         if open {
             self.open.count(facts.id, drilldown, false);
         }
-        if facts.rework {
+        if !facts.rework.is_empty() {
             self.rework.count(facts.id, drilldown, false);
         }
     }
 
-    fn json(&mut self) -> Value {
+    pub fn json(&mut self) -> Value {
         json!({
             "created": self.created.count_json(), "open": self.open.count_json(), "rework_tickets": self.rework.count_json(),
             "finished": self.finished.count_json(),
@@ -181,9 +189,9 @@ struct OpenTicket {
 }
 
 impl OpenTicket {
-    fn json(&self, columns: &Columns, until: Time) -> Value {
+    fn json(&self, columns: &[&Column], until: Time) -> Value {
         json!({
-            "id": self.id, "column_key": columns.list[self.column].key, "created_at": stamp(self.created),
+            "id": self.id, "column_key": columns[self.column].key, "created_at": stamp(self.created),
             "entered_at": stamp(self.entered), "age_seconds": seconds((until - self.created).num_milliseconds()),
             "seconds_without_move": seconds((until - self.entered).num_milliseconds()),
         })
@@ -192,9 +200,8 @@ impl OpenTicket {
 
 pub(super) struct Report<'a> {
     options: &'a Options<'a>,
-    columns: &'a Columns,
+    columns: Vec<&'a Column>,
     people: &'a People,
-    count: usize,
     summary: Summary,
     visits: Vec<Measure>,
     waiting: Vec<Measure>,
@@ -208,35 +215,41 @@ pub(super) struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    pub fn new(options: &'a Options, columns: &'a Columns, people: &'a People,
-        key: Option<&'a str>, after: Option<i64>, limit: Option<i64>) -> Res<Self> {
+    pub fn new(options: &'a Options, columns: Vec<&'a Column>, people: &'a People, args: &'a Args) -> Res<Self> {
         Ok(Self {
-            options, columns, people, count: 0, summary: Summary::new("board"),
-            visits: columns.list.iter().map(|column| Measure::new(format!("{}:time_in_column", column.key))).collect(),
-            waiting: columns.list.iter().map(|column| Measure::new(format!("{}:waiting", column.key))).collect(),
+            options, people, summary: Summary::new(if options.portfolio { "portfolio" } else { "board" }),
+            visits: columns.iter().map(|column| Measure::new(format!("{}:time_in_column", column.key))).collect(),
+            waiting: columns.iter().map(|column| Measure::new(format!("{}:waiting", column.key))).collect(),
             open: Vec::new(), agents: BTreeMap::new(), models: BTreeMap::new(), roles: BTreeMap::new(), tags: BTreeMap::new(),
-            series: Series::new(options, columns)?,
-            drilldown: Drilldown { key, after: after.unwrap_or(0), limit: limit.unwrap_or(50) as usize, ids: Vec::new() },
+            series: Series::new(options, &columns)?,
+            columns,
+            drilldown: Drilldown {
+                key: args.opt("drilldown"), after: args.opt_int("after_id").unwrap_or(0),
+                limit: args.opt_int("limit").unwrap_or(50) as usize, ids: BTreeSet::new(),
+            },
         })
     }
 
-    pub fn add(&mut self, facts: Facts) {
-        self.count += 1;
+    pub fn add(&mut self, facts: Facts, offset: usize, board: Option<&mut Summary>) {
         let open = facts.waiting.as_ref().is_some_and(|waiting| waiting.open);
         let period = &self.options.period;
         let drilldown = &mut self.drilldown;
         self.summary.add(&facts, period, open, drilldown);
+        if let Some(board) = board {
+            board.add(&facts, period, open, drilldown);
+        }
         if !self.options.detailed {
             return;
         }
-        self.series.add(&facts, period, drilldown);
+        self.series.add(&facts, offset, period, drilldown);
         for (index, ms) in &facts.visits {
-            self.visits[*index].sample(facts.id, drilldown, *ms);
+            self.visits[offset + index].sample(facts.id, drilldown, *ms);
         }
         if let Some(waiting) = &facts.waiting {
-            self.waiting[waiting.column].sample(facts.id, drilldown, waiting.active_ms);
+            let column = offset + waiting.column;
+            self.waiting[column].sample(facts.id, drilldown, waiting.active_ms);
             if open {
-                self.open.push(OpenTicket { id: facts.id, column: waiting.column, created: facts.created, entered: waiting.entered });
+                self.open.push(OpenTicket { id: facts.id, column, created: facts.created, entered: waiting.entered });
             }
         }
         for name in &facts.participants {
@@ -262,23 +275,30 @@ impl<'a> Report<'a> {
             });
             tag.summary.add(&facts, period, open, drilldown);
             for (index, ms) in &facts.visits {
-                tag.columns.entry(*index)
-                    .or_insert_with(|| Measure::new(format!("{}:{}:time_in_column", tag.key, self.columns.list[*index].key)))
+                let index = offset + index;
+                tag.columns.entry(index)
+                    .or_insert_with(|| Measure::new(format!("{}:{}:time_in_column", tag.key, self.columns[index].key)))
                     .sample(facts.id, drilldown, *ms);
             }
         }
     }
 
-    pub fn finish(mut self, board_id: i64, board: String) -> Res<Value> {
+    pub fn finish(mut self, board_id: Option<i64>, board: &str, boards: Vec<Value>) -> Res<Value> {
         let order = self.column_order();
-        let unmapped: BTreeSet<_> = self.columns.list.iter().filter(|column| column.id.is_none()).map(|column| &column.name).collect();
+        let unmapped: BTreeSet<_> = self.columns.iter().filter(|column| column.id.is_none()).map(|column| &column.name).collect();
         let mut result = json!({
             "board_id": board_id, "board": board, "since": stamp(self.options.period.since), "until": stamp(self.options.period.until),
-            "has_finished_columns": self.columns.has_finished(), "min_trend_tickets": MIN_TREND_TICKETS,
+            "has_finished_columns": self.columns.iter().any(|column| column.finished == Some(true)), "min_trend_tickets": MIN_TREND_TICKETS,
             "work_start": if self.options.work.is_some() { "column_entry" } else { "first_assignment" },
             "work_column_id": self.options.work, "review_column_id": self.options.review,
-            "ticket_count": self.count, "unmapped_columns": unmapped, "summary": self.summary.json(),
+            "ticket_count": self.summary.ticket_count, "unmapped_columns": unmapped, "summary": self.summary.json(),
         });
+        if self.options.portfolio {
+            result["archive_scope"] = "active_and_archived".into();
+            if self.options.detailed {
+                result["boards"] = boards.into();
+            }
+        }
         if self.options.detailed {
             self.details(&mut result, &order);
         }
@@ -288,7 +308,7 @@ impl<'a> Report<'a> {
             }
             let ids = &mut self.drilldown.ids;
             let next = if ids.len() > self.drilldown.limit {
-                ids.pop();
+                ids.pop_last();
                 ids.last().copied()
             } else {
                 None
@@ -299,10 +319,10 @@ impl<'a> Report<'a> {
     }
 
     fn column_order(&self) -> Vec<ColumnIndex> {
-        let mut order: Vec<_> = (0..self.columns.list.len()).collect();
+        let mut order: Vec<_> = (0..self.columns.len()).collect();
         order.sort_by_key(|index| {
-            let column = &self.columns.list[*index];
-            (column.position.unwrap_or(i64::MAX), &column.name, &column.key)
+            let column = self.columns[*index];
+            (column.board_id, column.position.unwrap_or(i64::MAX), &column.name, &column.key)
         });
         order
     }
@@ -310,27 +330,31 @@ impl<'a> Report<'a> {
     fn details(&mut self, result: &mut Value, order: &[ColumnIndex]) {
         let mut bottleneck: Option<(f64, &str)> = None;
         result["columns"] = order.iter().map(|&index| {
-            let column = &self.columns.list[index];
+            let column = self.columns[index];
             let (duration, median) = self.visits[index].duration_json();
             if column.finished == Some(false) && self.visits[index].tickets >= MIN_TREND_TICKETS
                 && let Some(median) = median && bottleneck.is_none_or(|(best, _)| median > best)
             {
                 bottleneck = Some((median, &column.key));
             }
-            json!({
+            let mut row = json!({
                 "key": column.key, "id": column.id, "name": column.name, "position": column.position, "finished": column.finished,
                 "aliases": column.aliases, "time_in_column": duration, "waiting": self.waiting[index].duration_json().0,
-            })
+            });
+            if self.options.portfolio {
+                row["board_id"] = column.board_id.into();
+            }
+            row
         }).collect::<Vec<_>>().into();
         result["bottleneck_column_key"] = json!(bottleneck.map(|(_, key)| key));
         result["bucket"] = json!(self.series.unit);
         result["timezone"] = json!(self.options.timezone.name());
-        result["series"] = if self.count >= MIN_TREND_TICKETS { self.series.json(order, self.columns) } else { json!([]) };
+        result["series"] = if self.summary.ticket_count >= MIN_TREND_TICKETS { self.series.json(order, &self.columns) } else { json!([]) };
         let until = self.options.period.until;
         self.open.sort_by_key(|ticket| (ticket.created, ticket.id));
-        result["oldest_open"] = self.open.iter().take(10).map(|ticket| ticket.json(self.columns, until)).collect::<Vec<_>>().into();
+        result["oldest_open"] = self.open.iter().take(10).map(|ticket| ticket.json(&self.columns, until)).collect::<Vec<_>>().into();
         self.open.sort_by_key(|ticket| (ticket.entered, ticket.id));
-        result["longest_without_move"] = self.open.iter().take(10).map(|ticket| ticket.json(self.columns, until)).collect::<Vec<_>>().into();
+        result["longest_without_move"] = self.open.iter().take(10).map(|ticket| ticket.json(&self.columns, until)).collect::<Vec<_>>().into();
         let review = self.options.review.is_some();
         result["agents"] = self.agents.iter_mut().map(|(name, metrics)| {
             let person = self.people.get(name).expect("participation only includes known agents");
@@ -341,7 +365,7 @@ impl<'a> Report<'a> {
         result["tags"] = self.tags.iter_mut().map(|(name, tag)| {
             let columns: Vec<_> = order.iter().filter_map(|index| {
                 let measure = tag.columns.get_mut(index)?;
-                Some(json!({ "column_key": self.columns.list[*index].key, "time_in_column": measure.duration_json().0 }))
+                Some(json!({ "column_key": self.columns[*index].key, "time_in_column": measure.duration_json().0 }))
             }).collect();
             json!({ "name": name, "summary": tag.summary.json(), "columns": columns })
         }).collect::<Vec<_>>().into();
@@ -369,6 +393,7 @@ struct Bucket {
     created: Measure,
     finished: Measure,
     open: Measure,
+    rework: Option<Measure>,
     occupancy: Vec<Measure>,
 }
 
@@ -378,7 +403,7 @@ struct Series {
 }
 
 impl Series {
-    fn new(options: &Options, columns: &Columns) -> Res<Self> {
+    fn new(options: &Options, columns: &[&Column]) -> Res<Self> {
         let Period { since, until } = options.period;
         // "The last 3 days" can be a little longer when the request arrives.
         let hourly = until - since <= TimeDelta::hours(73);
@@ -405,7 +430,8 @@ impl Series {
                     since: start, until: end,
                     created: Measure::new(format!("{key}:created")), finished: Measure::new(format!("{key}:finished")),
                     open: Measure::new(format!("{key}:open")),
-                    occupancy: columns.list.iter().map(|column| Measure::new(format!("{key}:{}:occupancy", column.key))).collect(),
+                    rework: options.portfolio.then(|| Measure::new(format!("{key}:rework_tickets"))),
+                    occupancy: columns.iter().map(|column| Measure::new(format!("{key}:{}:occupancy", column.key))).collect(),
                 });
                 start = end;
             }
@@ -413,7 +439,7 @@ impl Series {
         Ok(Self { unit, buckets })
     }
 
-    fn add(&mut self, facts: &Facts, period: &Period, drilldown: &mut Drilldown) {
+    fn add(&mut self, facts: &Facts, offset: usize, period: &Period, drilldown: &mut Drilldown) {
         if period.contains(facts.created) {
             let index = self.buckets.partition_point(|bucket| bucket.until <= facts.created);
             self.buckets[index].created.count(facts.id, drilldown, false);
@@ -422,11 +448,17 @@ impl Series {
             let index = self.buckets.partition_point(|bucket| bucket.until <= *at);
             self.buckets[index].finished.count(facts.id, drilldown, false);
         }
+        for at in &facts.rework {
+            let index = self.buckets.partition_point(|bucket| bucket.until <= *at);
+            if let Some(rework) = &mut self.buckets[index].rework {
+                rework.count(facts.id, drilldown, false);
+            }
+        }
         for interval in &facts.intervals {
             let first = self.buckets.partition_point(|bucket| bucket.until <= interval.start);
             let last = self.buckets.partition_point(|bucket| bucket.until <= interval.end);
             for bucket in &mut self.buckets[first..last] {
-                bucket.occupancy[interval.column].count(facts.id, drilldown, false);
+                bucket.occupancy[offset + interval.column].count(facts.id, drilldown, false);
                 if interval.open {
                     bucket.open.count(facts.id, drilldown, false);
                 }
@@ -434,15 +466,19 @@ impl Series {
         }
     }
 
-    fn json(&self, order: &[ColumnIndex], columns: &Columns) -> Value {
+    fn json(&self, order: &[ColumnIndex], columns: &[&Column]) -> Value {
         self.buckets.iter().map(|bucket| {
             let occupancy: Vec<_> = order.iter().map(|&index| json!({
-                "column_key": columns.list[index].key, "occupancy": bucket.occupancy[index].count_json(),
+                "column_key": columns[index].key, "occupancy": bucket.occupancy[index].count_json(),
             })).collect();
-            json!({
+            let mut point = json!({
                 "since": stamp(bucket.since), "until": stamp(bucket.until), "created": bucket.created.count_json(),
                 "finished": bucket.finished.count_json(), "open": bucket.open.count_json(), "columns": occupancy,
-            })
+            });
+            if let Some(rework) = &bucket.rework {
+                point["rework_tickets"] = rework.count_json();
+            }
+            point
         }).collect::<Vec<_>>().into()
     }
 }

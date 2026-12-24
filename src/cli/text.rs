@@ -271,7 +271,8 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
         }
         "board_stats" => {
             let summary = &item["summary"];
-            head(out, &[format!("board {}", word(&item["board"])), format!("{} to {}", time(&item["since"]), time(&item["until"]))]);
+            let title = if item["archive_scope"].is_string() { "All boards".into() } else { format!("board {}", word(&item["board"])) };
+            head(out, &[title, format!("{} to {}", time(&item["since"]), time(&item["until"]))]);
             let counts = [("created", "created"), ("finished", "closed"), ("open", "open at the end"), ("rework_tickets", "went back")];
             let _ = writeln!(out, "tickets: {}", counts.iter().filter(|(field, _)| summary[field].is_object())
                 .map(|(field, name)| format!("{} {name}", summary[field]["count"])).collect::<Vec<_>>().join(", "));

@@ -125,6 +125,13 @@ times and breakdowns by agent, model, role and tag. Filter with `--since`,
 in a workflow column. Closed intervals are excluded from work time and occupancy.
 Set the chart interval with `--interval` and its clock with `--timezone`.
 
+Use `lalia board stats-all` or the `board.stats-all` API operation to measure
+all active and archived boards in one period. The default period starts at the
+first ticket or token report. Add `--full` for charts and a row for every board,
+including empty boards. Use the same filters and chart settings when you pass
+a portfolio or board row metric key to `board stats-all --drilldown`. The report
+measures work from the first assignment and shows board-only tokens separately.
+
 A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
 `ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch
 and `ticket work view` to see its current local commit. The daemon never runs Git or contacts a hosting service.
