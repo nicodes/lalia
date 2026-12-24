@@ -5,7 +5,8 @@ import { Navigate, Route, Router, useLocation, type RouteSectionProps } from "@s
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack } from "solid-js";
 import { render } from "solid-js/web";
 import { all, call, chats, countMentions, signOut, token, type Board, type Channel, type User } from "./api";
-import { AnalyticsPage } from "./analytics";
+import { AllBoardsPage } from "./all-boards";
+import { AllBoardsAnalyticsPage, AnalyticsPage } from "./analytics";
 import { BoardPage } from "./board";
 import { ChannelPage } from "./channel";
 import { DirectPage } from "./direct";
@@ -133,8 +134,10 @@ render(() => (
   <Router root={Shell}>
     <Route path="/" component={NowPage} />
     <Route path="/c/:name/:message?" component={ChannelPage} />
+    <Route path="/boards" component={AllBoardsPage} />
     <Route path="/b/:id" component={BoardPage} />
     <Route path="/b/:id/analytics" component={AnalyticsPage} />
+    <Route path="/analytics" component={AllBoardsAnalyticsPage} />
     <Route path="/tickets" component={TicketsPage} />
     <Route path="/t/:id/:comment?" component={TicketPage} />
     <Route path="/a/:name" component={PersonPage} />

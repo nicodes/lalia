@@ -1,22 +1,64 @@
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, For, Show } from "solid-js";
-import { all, call, type Board, type Ticket } from "./api";
+import { all, call, type Board, type Ticket, type TicketStatusFilter } from "./api";
 import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { Crews } from "./crew";
-import { ArchivedNote, Failure, Menu, TicketStatusLabel } from "./shared";
+import { ArchivedNote, Failure, Menu } from "./shared";
 import { shorts } from "./address";
 
 const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${shorts(prs).join(", ")}`;
 const Bubble = () => <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v8H7.5L4.5 13.6V11H2Z" /></svg>;
 const said = (comments: number) => `${comments} ${comments === 1 ? "comment" : "comments"}`;
 
+export function useShowClosed() {
+  const [query, setQuery] = useSearchParams<{ closed?: string }>();
+  const showClosed = () => query.closed === "1";
+  const status = (): TicketStatusFilter => showClosed() ? "all" : "open";
+  const setShowClosed = (checked: boolean) => setQuery({ closed: checked ? "1" : undefined });
+  return { showClosed, setShowClosed, status };
+}
+
+export function ShowClosed(props: { checked: boolean; onChange: (checked: boolean) => void }) {
+  return <label class="check-filter"><input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.currentTarget.checked)} />Show closed</label>;
+}
+
+export function TicketCard(props: { ticket: Ticket; boardName?: string; tags?: ReturnType<typeof useTagFilter> }) {
+  const ticket = () => props.ticket;
+  return (
+    <li class="card" onFocusIn={(event) => {
+      // The browser can leave part of a card outside the board when the link takes focus.
+      if (event.target.matches(":focus-visible")) {
+        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }}>
+      <A href={`/t/${ticket().id}`}>
+        <Show when={props.boardName}><span class="card-board">{props.boardName}</span></Show>
+        <span class={`number ${ticket().status}`}>#{ticket().id}<span class="hidden">{ticket().status === "closed" ? " Closed" : " Open"}</span></span> {ticket().title}
+      </A>
+      <Show when={ticket().tags.length}>
+        <p class="tags"><For each={ticket().tags}>{(tag) => (
+          <Show when={props.tags} fallback={<span class="tag">{tag}</span>}>{(filter) => {
+            const chosen = () => filter().chosen().includes(tag);
+            return <button class="tag" aria-pressed={chosen()} title={chosen() ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter().toggle(tag)}>{tag}</button>;
+          }}</Show>
+        )}</For></p>
+      </Show>
+      <Crews ticket={ticket()} />
+      <Show when={ticket().comment_count || ticket().prs.length}>
+        <p class="counts">
+          <Show when={ticket().prs.length}><span role="img" aria-label={linked(ticket().prs)} title={linked(ticket().prs)}>{ticket().prs.length} {ticket().prs.length === 1 ? "PR" : "PRs"}</span></Show>
+          <Show when={ticket().comment_count}><span role="img" aria-label={said(ticket().comment_count)} title={said(ticket().comment_count)}><Bubble />{ticket().comment_count}</span></Show>
+        </p>
+      </Show>
+    </li>
+  );
+}
+
 export function BoardPage() {
   const params = useParams<{ id: string }>();
-  const [query, setQuery] = useSearchParams<{ closed?: string }>();
+  const { showClosed, setShowClosed, status } = useShowClosed();
   const navigate = useNavigate();
-  const showClosed = () => query.closed === "1";
-  const status = () => showClosed() ? "all" : "open";
   const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
   const tickets = live(() => ({ board: params.id, status: status() }), (args) => all<Ticket>("ticket.list", args), (c) => (c.type === "board" || c.type === "ticket") && String(c.board_id) === params.id);
   const columns = createMemo(() => board.value()?.columns.filter((column) => !column.finished) ?? []);
@@ -42,7 +84,7 @@ export function BoardPage() {
       </header>
       <Show when={board.value()?.archived_at}>{(at) => <ArchivedNote what="board" at={at()} />}</Show>
       <div class="filter-bar">
-        <label class="check-filter"><input type="checkbox" checked={showClosed()} onChange={(e) => setQuery({ closed: e.currentTarget.checked ? "1" : undefined })} />Show closed</label>
+        <ShowClosed checked={showClosed()} onChange={setShowClosed} />
         <Show when={tickets.value()?.some((t) => t.tags.length) || filter.chosen().length}>
           <TagField label="Filter by tag" board={params.id} status={status()} chosen={filter.chosen()} onChange={filter.choose} />
           <Show when={filter.chosen().length}>
@@ -62,23 +104,7 @@ export function BoardPage() {
                   <h2 title={column.description || undefined}>{column.name} <span>{cards().length}</span></h2>
                 </header>
                 <ul>
-                  <For each={cards()}>
-                    {(ticket) => (
-                      <li class="card">
-                        <A href={`/t/${ticket.id}`}><span class="number">#{ticket.id}</span> {ticket.title}<Show when={ticket.status === "closed"}> <TicketStatusLabel status="closed" /></Show></A>
-                        <Show when={ticket.tags.length}>
-                          <p class="tags"><For each={ticket.tags}>{(tag) => <button class="tag" aria-pressed={filter.chosen().includes(tag)} title={filter.chosen().includes(tag) ? "Stop filtering by this tag" : "Show only tickets with this tag"} onClick={() => filter.toggle(tag)}>{tag}</button>}</For></p>
-                        </Show>
-                        <Crews ticket={ticket} />
-                        <Show when={ticket.comment_count || ticket.prs.length}>
-                          <p class="counts">
-                            <Show when={ticket.prs.length}><span role="img" aria-label={linked(ticket.prs)} title={linked(ticket.prs)}>{ticket.prs.length} {ticket.prs.length === 1 ? "PR" : "PRs"}</span></Show>
-                            <Show when={ticket.comment_count}><span role="img" aria-label={said(ticket.comment_count)} title={said(ticket.comment_count)}><Bubble />{ticket.comment_count}</span></Show>
-                          </p>
-                        </Show>
-                      </li>
-                    )}
-                  </For>
+                  <For each={cards()}>{(ticket) => <TicketCard ticket={ticket} tags={filter} />}</For>
                   <Show when={tickets.value() && !cards().length}><li class="column-empty">{inColumn().get(column.id)?.length ? "None with these tags" : "No tickets"}</li></Show>
                 </ul>
               </section>

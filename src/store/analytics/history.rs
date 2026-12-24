@@ -177,6 +177,7 @@ pub(super) type ColumnIndex = usize;
 pub(super) struct Column {
     pub key: String,
     pub id: Option<i64>,
+    pub board_id: i64,
     pub name: String,
     pub position: Option<i64>,
     pub finished: Option<bool>,
@@ -186,14 +187,16 @@ pub(super) struct Column {
 
 pub(super) struct Columns {
     pub list: Vec<Column>,
+    board_id: i64,
+    portfolio: bool,
     ids: HashMap<i64, ColumnIndex>,
     legacy: HashMap<String, ColumnIndex>,
 }
 
 impl Columns {
-    pub fn load(ctx: &Ctx, board: i64, tickets: &[Ticket], status: &StatusHistory) -> Res<Self> {
+    pub fn load(ctx: &Ctx, board: i64, tickets: &[Ticket], status: &StatusHistory, portfolio: bool) -> Res<Self> {
         let mut query = ctx.tx.prepare("SELECT id, name, position, finished FROM columns WHERE board_id = ?1 ORDER BY position, id")?;
-        let mut columns = Self { list: Vec::new(), ids: HashMap::new(), legacy: HashMap::new() };
+        let mut columns = Self { list: Vec::new(), board_id: board, portfolio, ids: HashMap::new(), legacy: HashMap::new() };
         let mut known_names = HashMap::new();
         let mut frozen_names: HashMap<String, i64> = HashMap::new();
         let mut evidence: HashMap<&str, NameEvidence<'_>> = HashMap::new();
@@ -201,7 +204,8 @@ impl Columns {
             let (id, name, position, finished) = row?;
             known_names.insert(name.to_ascii_lowercase(), id);
             columns.ids.insert(id, columns.list.len());
-            columns.list.push(Column { key: format!("column:{id}"), id: Some(id), name, position, finished, legacy_finished: false, aliases: BTreeSet::new() });
+            let key = columns.key(format!("column:{id}"));
+            columns.list.push(Column { key, id: Some(id), board_id: board, name, position, finished, legacy_finished: false, aliases: BTreeSet::new() });
         }
         let mut query = ctx.tx.prepare("SELECT column_id, name FROM legacy_finished_columns WHERE board_id = ?1")?;
         for row in query.query_map([board], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
@@ -304,8 +308,13 @@ impl Columns {
             }
             None => format!("historical:{name}"),
         };
-        self.list.push(Column { key, id: None, name: name.into(), position: None, finished: None, legacy_finished: false, aliases: BTreeSet::new() });
+        let key = self.key(key);
+        self.list.push(Column { key, id: None, board_id: self.board_id, name: name.into(), position: None, finished: None, legacy_finished: false, aliases: BTreeSet::new() });
         index
+    }
+
+    fn key(&self, key: String) -> String {
+        if self.portfolio { format!("board:{}:{key}", self.board_id) } else { key }
     }
 
     fn alias(&mut self, index: ColumnIndex, name: &str) {
@@ -320,10 +329,6 @@ impl Columns {
 
     fn legacy_finished(&self, column: ColumnIndex) -> bool {
         self.list[column].legacy_finished
-    }
-
-    pub fn has_finished(&self) -> bool {
-        self.list.iter().any(|column| column.finished == Some(true))
     }
 }
 
@@ -396,7 +401,7 @@ pub(super) struct Facts {
     pub created: Time,
     pub closures: Vec<Time>,
     pub work_to_close_ms: Option<i64>,
-    pub rework: bool,
+    pub rework: Vec<Time>,
     pub visits: HashMap<ColumnIndex, i64>,
     pub intervals: Vec<Interval>,
     pub waiting: Option<Waiting>,
@@ -520,7 +525,7 @@ pub(super) fn replay(ticket: Ticket, options: &Options, columns: &Columns, peopl
     let mut replay = Replay {
         options, people, columns,
         facts: Facts {
-            id: ticket.id, created: ticket.created, closures: Vec::new(), work_to_close_ms: None, rework: false, visits: HashMap::new(),
+            id: ticket.id, created: ticket.created, closures: Vec::new(), work_to_close_ms: None, rework: Vec::new(), visits: HashMap::new(),
             intervals: Vec::new(), waiting: None, tags, participants: BTreeSet::new(), people: Vec::new(),
         },
         visit: Visit::new(initial, ticket.created, active),
@@ -701,7 +706,7 @@ impl Replay<'_> {
                 && let (Some(from), Some(to)) = (self.columns.list[from].position, self.columns.list[to].position)
                 && to < from
             {
-                self.facts.rework = true;
+                self.facts.rework.push(at);
                 self.credit(at, |_, _, _| Some(Metric::Rework));
             }
         }

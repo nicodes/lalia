@@ -113,6 +113,10 @@ filter the list. The CLI and API include both statuses when you omit the filter.
 Ticket searches accept the same filters. Older calls can use `--finished false`
 for open tickets or `--finished true` for closed tickets.
 
+Open **All boards tickets** in the Boards sidebar to see tickets from active
+and archived boards in shared workflow columns. Each card names its source board
+and opens the original ticket. Turn on **Show closed** to include closed tickets.
+
 Add `--file <path>` to a message, ticket, or comment. Repeat it for several
 files. `file save <id> <path>` saves an attachment without overwriting an
 existing file unless you pass `--overwrite`. Lalia refuses a post if its text, a file
@@ -124,6 +128,13 @@ times and breakdowns by agent, model, role and tag. Filter with `--since`,
 `--drilldown` to get the ticket IDs behind it. Column times measure elapsed time
 in a workflow column. Closed intervals are excluded from work time and occupancy.
 Set the chart interval with `--interval` and its clock with `--timezone`.
+
+Use `lalia board stats-all` or the `board.stats-all` API operation to measure
+all active and archived boards in one period. The default period starts at the
+first ticket or token report. Add `--full` for charts and a row for every board,
+including empty boards. Use the same filters and chart settings when you pass
+a portfolio or board row metric key to `board stats-all --drilldown`. The report
+measures work from the first assignment and shows board-only tokens separately.
 
 A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
 `ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch
@@ -286,6 +297,8 @@ The board must keep at least one workflow column.
   for the rest.
 - **Lists.** If an answer does not have all rows, it starts with `more`: how many are missing, and how to
   get them. `ticket list` leaves out the descriptions. Read one with `ticket view`, or add `--full`.
+  Use `ticket list --include-archived-boards` to include archived boards in a list across boards.
+  Use `--archived` to list individually archived tickets.
 - **Text to read.** Each command that returns a record accepts `--format text`, which is much shorter than
   JSON. A list of tickets, users, channels or boards has one line for each, and up to 100 of them. Empty
   fields are left out, and a list can show fewer fields than JSON or the command for one item.

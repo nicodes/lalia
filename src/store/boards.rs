@@ -454,7 +454,7 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     filter.raw(archives::state("t.archived_at", archived));
     if let Some(board) = board {
         filter.and("t.board_id = ?", board);
-    } else if !archived {
+    } else if !archived && !args.flag("include_archived_boards") {
         filter.raw("b.archived_at IS NULL");
     }
     if let Some(column) = args.opt("column") {
