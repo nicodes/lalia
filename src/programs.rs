@@ -15,6 +15,7 @@ pub(crate) use claude::proc_start;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -158,6 +159,13 @@ pub(crate) trait Watch: Send {
 /// a program comes before one that only mirrors its sessions.
 pub(crate) fn all(home: &Path) -> Vec<Box<dyn Program>> {
     vec![Box::new(opencode::OpenCode::new(home)), Box::new(codex::Codex::new(home)), Box::new(claude::Claude::new(home))]
+}
+
+/// A program's display name from its stored key. No session or log is needed.
+pub(crate) fn name(key: &str) -> Option<&'static str> {
+    static NAMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(||
+        all(Path::new("")).into_iter().map(|program| (program.key(), program.name())).collect());
+    NAMES.get(key).copied()
 }
 
 /// What `here` answers if it is not certain which program runs this process.

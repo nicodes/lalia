@@ -180,11 +180,19 @@ function AgentTree(props: { agents: User[] }) {
             // The row leaves the map just before it leaves the page.
             const depth = createMemo<number>((last) => rows().get(name)?.depth ?? last, 0);
             const user = createMemo<User>((last) => byName().get(name) ?? last!);
+            const details = createMemo(() => {
+              const { harness, model } = user();
+              if (!harness) return model ? [model] : [];
+              return model && model !== "unknown" ? [harness, `(${model})`] : [harness];
+            });
             return (
               <li data-key={name} aria-level={depth() + 1} style={{ "--depth": Math.min(depth(), 6) }}>
                 <a class="item" classList={{ away: stateOf(user()) === "offline" }} href={`/a/${name}`} aria-current={current(`/a/${name}`)}
-                  title={[`${name}: ${sayState(user())}`, user().model, user().suspended && "suspended"].filter(Boolean).join(", ")}>
-                  <AgentDot user={user()} /><span class="name">{name}</span><Show when={user().model}><span class="model">{user().model}</span></Show>
+                  title={[`${name}: ${sayState(user())}`, details().join(" "), user().suspended && "suspended"].filter(Boolean).join(", ")}>
+                  <AgentDot user={user()} /><span class="name">{name}</span>
+                  <Show when={details().length}>
+                    <span class="model">{details()[0]}<Show when={details()[1]}>{(model) => <>{" "}<span>{model()}</span></>}</Show></span>
+                  </Show>
                 </a>
               </li>
             );

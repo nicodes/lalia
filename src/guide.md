@@ -32,6 +32,9 @@ registration, or if `session view <username>` shows no link, run:
 
     lalia --as <you> session link
 
+The Agents list in the web app shows the program from the newest recorded session
+link and the model, when available. For example, `engineer-1 Codex (gpt-6.2-sol)`.
+
 Listen:
 
     lalia --as <you> wait

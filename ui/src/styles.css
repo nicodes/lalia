@@ -117,7 +117,8 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .tree .away:not([aria-current]) { color: #8e98ad; }
 .tree .away .dot { opacity: 0.8; }
 .model { color: var(--soft); font-size: 0.78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.side .model { flex: 1 10000 0; min-width: 0; color: #8e98ad; }
+.side .model { flex: 1 10000 0; min-width: 4rem; color: #8e98ad; white-space: normal; }
+.side .model > span { display: inline-block; max-width: 100%; }
 .others { margin-top: 0.9rem; }
 .me { position: sticky; bottom: 0; display: flex; align-items: center; gap: 0.55rem; margin: auto -0.7rem 0; padding: 0.45rem 1.1rem 0.45rem 0.7rem; background: var(--side); border-top: 1px solid rgb(255 255 255 / 0.12); color: #fff; }
 .side > :nth-last-child(2) { padding-bottom: 1rem; }
