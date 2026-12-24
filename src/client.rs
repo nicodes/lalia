@@ -210,6 +210,20 @@ impl Client {
         self.post(&format!("{}/control/{action}", info["url"].as_str().unwrap_or_default()), Some(&token), args, None, self.timeout,
             matches!(action, "init" | "stop" | "backup").then_some(action))
     }
+
+    /// Presence evidence is optional. A closed daemon or older CLI setup still works as before.
+    pub(crate) fn claim_opencode_worker(&self, info: &Value, token: &str) {
+        if !cfg!(target_os = "linux") || self.is_remote() {
+            return;
+        }
+        let Some(("opencode", crate::programs::Here::Session(session))) = crate::programs::here(crate::agent_sessions::home().as_deref()) else { return };
+        let (Some(origin), Ok(control)) = (info["url"].as_str(), std::fs::read_to_string(self.home.control())) else { return };
+        let body = json!({ "session": session, "caller": std::process::id() }).to_string();
+        let _ = self.agent.post(format!("{origin}/control/opencode-worker"))
+            .header("authorization", authorization(token)).header("x-lalia-control", control)
+            .header("content-type", "application/json").config()
+            .timeout_global(Some(self.within(Duration::from_secs(2), LAST_TRY))).build().send(body.as_bytes());
+    }
 }
 
 /// An agent sends its login with every request; a person's command sends a session token.

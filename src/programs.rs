@@ -10,6 +10,7 @@ mod opencode;
 mod shell;
 
 pub(crate) use opencode::registration_hint as opencode_registration_hint;
+pub(crate) use opencode::Workers as OpenCodeWorkers;
 pub(crate) use codex::wake::Wake as CodexWake;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -161,7 +162,11 @@ pub(crate) trait Watch: Send {
 /// The adapters. If two of them know the same session, the first one is preferred, so
 /// a program comes before one that only mirrors its sessions.
 pub(crate) fn all(home: &Path) -> Vec<Box<dyn Program>> {
-    vec![Box::new(opencode::OpenCode::new(home)), Box::new(codex::Codex::new(home)), Box::new(claude::Claude::new(home))]
+    all_with_workers(home, OpenCodeWorkers::default())
+}
+
+pub(crate) fn all_with_workers(home: &Path, workers: OpenCodeWorkers) -> Vec<Box<dyn Program>> {
+    vec![Box::new(opencode::OpenCode::new(home, workers)), Box::new(codex::Codex::new(home)), Box::new(claude::Claude::new(home))]
 }
 
 /// A program's display name from its stored key. No session or log is needed.
@@ -227,8 +232,11 @@ fn nearest(marks: &[(&str, Option<u32>)], ancestors: &[u32], inherited: &dyn Fn(
 
 /// The processes above this one, the nearest first. Empty if the system does not show them.
 fn ancestors() -> Vec<u32> {
+    ancestors_from(std::process::id())
+}
+
+fn ancestors_from(mut pid: u32) -> Vec<u32> {
     let mut found = Vec::new();
-    let mut pid = std::process::id();
     while let Some(parent) = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
         .and_then(|stat| stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok())
         .filter(|parent| *parent > 1 && !found.contains(parent))
