@@ -63,9 +63,9 @@ impl Sum {
     }
 }
 
-const SHARES: &str = "SELECT u.name, s.ticket_id, r.created_at, s.input, s.output, s.cached, r.self_reported,
-        (SELECT count(*) FROM token_shares WHERE report_id = r.id) > 1
-    FROM token_shares s JOIN token_reports r ON r.id = s.report_id JOIN users u ON u.id = r.user_id";
+const SHARE_FIELDS: &str = "u.name, s.ticket_id, r.created_at, s.input, s.output, s.cached, r.self_reported,
+        (SELECT count(*) FROM token_shares WHERE report_id = r.id) > 1";
+const SHARE_SOURCE: &str = "FROM token_shares s JOIN token_reports r ON r.id = s.report_id JOIN users u ON u.id = r.user_id";
 
 fn share(r: &Row) -> rusqlite::Result<Share> {
     Ok(Share {
@@ -74,16 +74,17 @@ fn share(r: &Row) -> rusqlite::Result<Share> {
     })
 }
 
-/// Everything reported for a board and its tickets before a time.
-pub(super) fn on_board(ctx: &Ctx, board: i64, until: &str) -> Res<Vec<Share>> {
-    let mut query = ctx.tx.prepare(&format!("{SHARES} LEFT JOIN tickets t ON t.id = s.ticket_id
-        WHERE coalesce(s.board_id, t.board_id) = ?1 AND r.created_at < ?2 ORDER BY r.id"))?;
-    Ok(query.query_map(params![board, until], share)?.collect::<Result<_, _>>()?)
+/// Each share before a time, with the board it belongs to.
+pub(super) fn on_boards(ctx: &Ctx, board: Option<i64>, until: &str) -> Res<Vec<(i64, Share)>> {
+    let mut query = ctx.tx.prepare(&format!("SELECT {SHARE_FIELDS}, coalesce(s.board_id, t.board_id)
+        {SHARE_SOURCE} LEFT JOIN tickets t ON t.id = s.ticket_id
+        WHERE (?1 IS NULL OR coalesce(s.board_id, t.board_id) = ?1) AND r.created_at < ?2 ORDER BY r.id"))?;
+    Ok(query.query_map(params![board, until], |r| Ok((r.get(8)?, share(r)?)))?.collect::<Result<_, _>>()?)
 }
 
 /// The sum of a ticket and of each agent on it, the highest first. Null without a report.
 pub(super) fn on_ticket(ctx: &Ctx, ticket: i64) -> Res<Value> {
-    let mut query = ctx.tx.prepare_cached(&format!("{SHARES} WHERE s.ticket_id = ?1 ORDER BY r.id"))?;
+    let mut query = ctx.tx.prepare_cached(&format!("SELECT {SHARE_FIELDS} {SHARE_SOURCE} WHERE s.ticket_id = ?1 ORDER BY r.id"))?;
     let (mut sum, mut agents) = (Sum::default(), BTreeMap::<String, Sum>::new());
     for row in query.query_map([ticket], share)? {
         let share = row?;

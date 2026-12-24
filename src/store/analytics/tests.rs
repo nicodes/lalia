@@ -115,10 +115,14 @@ impl Board {
     }
 
     fn ticket(&self, db: &Connection, id: i64, column: i64, day: i64) {
+        self.ticket_on(db, id, 1, column, day);
+    }
+
+    fn ticket_on(&self, db: &Connection, id: i64, board: i64, column: i64, day: i64) {
         db.execute(
             "INSERT INTO tickets (id, board_id, column_id, position, title, description, author_id, created_at, updated_at)
-             VALUES (?1, 1, ?2, ?1, 'Synthetic title', 'Synthetic description', ?3, ?4, ?4)",
-            params![id, column, self.actor, at(day)],
+             VALUES (?1, ?2, ?3, ?1, 'Synthetic title', 'Synthetic description', ?4, ?5, ?5)",
+            params![id, board, column, self.actor, at(day)],
         ).unwrap();
     }
 
@@ -136,6 +140,172 @@ impl Board {
             params![ticket, author, at]).unwrap();
         self.event(db, ticket, at, "commented", json!({ "id": db.last_insert_rowid() }));
     }
+}
+
+#[test]
+fn portfolio_without_boards_has_an_empty_report_and_drilldown() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let actor = store.register_agent("maker", Some("new-model"), None).unwrap();
+    let stats = |args| store.call("board.stats-all", Some(&actor.token), args).unwrap();
+    let report = stats(json!({ "full": true }));
+    assert_eq!(report["since"], report["until"]);
+    assert_eq!(report["boards"], json!([]));
+    assert_eq!(report["series"], json!([]));
+    assert_eq!(report["tokens"]["sum"]["total"], 0);
+    assert_eq!(stats(json!({ "drilldown": report["summary"]["finished"]["key"],
+        "since": report["since"], "until": report["until"] }))["data"], json!([]));
+}
+
+#[test]
+fn portfolio_replays_uneven_boards_with_shared_filters_and_global_ticket_pages() {
+    let fixture = Board::new(false);
+    let call = |op, args| fixture.store.call(op, Some(&fixture.token), args).unwrap();
+    let archived = call("board.create", json!({ "name": "All boards", "columns": ["Queue", "Work", "Review"] }));
+    let archived_id = archived["id"].as_i64().unwrap();
+    let archived_queue = archived["columns"][0]["id"].as_i64().unwrap();
+    let archived_work = archived["columns"][1]["id"].as_i64().unwrap();
+    let empty = call("board.create", json!({ "name": "Supply" }));
+    let idle = call("board.create", json!({ "name": "Idle" }));
+    let [queue, work, _, _] = fixture.columns[..] else { unreachable!() };
+
+    {
+        let db = fixture.store.db();
+        for (id, board, column) in [(1, 1, work), (2, archived_id, archived_work), (3, 1, work),
+            (4, archived_id, archived_queue), (5, 1, work), (6, 1, queue)]
+        {
+            fixture.ticket_on(&db, id, board, column, 2);
+        }
+        for (id, column, assignee) in [(1, "Review", Some(AMBER)), (2, "Work", Some(BIRCH)),
+            (3, "Work", None), (4, "Retired", None), (5, "Work", Some(AMBER)), (6, "Retired", None)]
+        {
+            fixture.event(&db, id, &at(2), "created", json!({ "column": column, "assignee": assignee }));
+        }
+        db.execute("INSERT INTO ticket_tags VALUES (1, 'fast'), (2, 'fast'), (3, 'slow')", []).unwrap();
+    }
+
+    for (args, when) in [
+        (json!({ "board": "Workshop", "input": 5 }), at(1)),
+        (json!({ "board": "Supply", "input": 17 }), "2025-01-01T12:00:00.000Z".into()),
+        (json!({ "tickets": [1, 2, 3], "shares": ["1", "2", "1"], "input": 32, "output": 12, "cached": 8 }), at(4)),
+    ] {
+        let id = call("tokens.report", args)["id"].as_i64().unwrap();
+        fixture.store.db().execute("UPDATE token_reports SET created_at = ?1 WHERE id = ?2", params![when, id]).unwrap();
+    }
+
+    fixture.change_at("ticket.close", json!({ "id": 1 }), &at(3));
+    fixture.change_at("ticket.close", json!({ "id": 2 }), &at(10));
+    {
+        let db = fixture.store.db();
+        fixture.event(&db, 3, &at(3), "assigned", json!({ "to": AMBER }));
+        // A move while closed is not rework. Two moves back in one day count once.
+        for (when, from, to) in [
+            ("2025-01-03T12:00:00.000Z", "Review", "Queue"),
+            ("2025-01-04T01:00:00.000Z", "Queue", "Review"),
+            ("2025-01-04T02:00:00.000Z", "Review", "Work"),
+            ("2025-01-04T03:00:00.000Z", "Work", "Review"),
+            ("2025-01-04T04:00:00.000Z", "Review", "Work"),
+            ("2025-01-05T01:00:00.000Z", "Work", "Queue"),
+            ("2025-01-05T02:00:00.000Z", "Queue", "Work"),
+        ] {
+            fixture.event(&db, 1, when, "moved", json!({ "from": from, "to": to }));
+        }
+        for id in [4, 6] {
+            fixture.move_ticket(&db, id, 8, "Retired", "Queue");
+        }
+    }
+    fixture.change_at("ticket.close", json!({ "id": 3 }), &at(5));
+    fixture.change_at("ticket.close", json!({ "id": 5 }), &at(7));
+    fixture.change_at("ticket.reopen", json!({ "id": 1 }), &at(4));
+    fixture.change_at("ticket.close", json!({ "id": 1 }), &at(6));
+    fixture.change_at("ticket.reopen", json!({ "id": 1 }), "2025-01-06T12:00:00.000Z");
+    fixture.change_at("ticket.close", json!({ "id": 1 }), "2025-01-06T18:00:00.000Z");
+    call("board.archive", json!({ "board": "All boards" }));
+
+    let args = json!({ "until": at(11), "interval": "day" });
+    let stats = |extra: Value| {
+        let mut args = args.clone();
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        call("board.stats-all", args)
+    };
+    let full = stats(json!({ "full": true }));
+    assert_eq!(full["board_id"], Value::Null);
+    assert_eq!(full["archive_scope"], "active_and_archived");
+    assert_eq!(full["since"], at(1));
+    assert_eq!(full["work_start"], "first_assignment");
+    assert_eq!(full["ticket_count"], 6);
+    assert_eq!(stats(json!({}))["summary"], full["summary"]);
+    count(&full["summary"]["open"], 2, 2);
+    count(&full["summary"]["finished"], 4, 4);
+    count(&full["summary"]["rework_tickets"], 1, 1);
+    duration(&full["summary"]["creation_to_finished"], 4, 4, 4.0, 8.0, 8.0);
+    duration(&full["summary"]["work_start_to_finished"], 4, 4, 3.5, 8.0, 8.0);
+
+    let rows = full["boards"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|row| row["ticket_count"].as_i64().unwrap()).collect::<Vec<_>>(), [4, 2, 0, 0]);
+    assert_eq!(rows[0]["summary"]["creation_to_finished"]["median_seconds"], 3.0 * DAY);
+    assert_eq!(rows[1]["summary"]["creation_to_finished"]["median_seconds"], 8.0 * DAY);
+    assert_eq!(rows[1]["id"], archived_id);
+    assert!(rows[1]["archived_at"].is_string());
+    assert_eq!(rows[2]["id"], empty["id"]);
+    assert_eq!(rows[3]["id"], idle["id"]);
+    assert_eq!(stats(json!({ "drilldown": rows[1]["summary"]["finished"]["key"] }))["data"], json!([2]));
+    let named = call("board.stats", json!({ "board": "All boards", "until": at(11) }));
+    assert_eq!(named["board_id"], archived_id);
+    assert_eq!(named["ticket_count"], 2);
+    assert_eq!(named["since"], at(2));
+    assert!(named["archive_scope"].is_null());
+
+    let finished = &full["summary"]["finished"]["key"];
+    let first = stats(json!({ "drilldown": finished, "limit": 2 }));
+    assert_eq!(first["data"], json!([1, 2]));
+    assert_eq!(first["next_after_id"], 2);
+    let second = stats(json!({ "drilldown": finished, "limit": 2, "after_id": first["next_after_id"] }));
+    assert_eq!(second["data"], json!([3, 5]));
+    assert_eq!(second["next_after_id"], Value::Null);
+    assert_eq!(stats(json!({ "drilldown": full["summary"]["open"]["key"] }))["data"], json!([4, 6]));
+
+    let series = full["series"].as_array().unwrap();
+    for (bucket, n) in [(2, 0), (3, 1), (4, 1)] {
+        count(&series[bucket]["rework_tickets"], n, n);
+    }
+    count(&series[5]["finished"], 1, 1);
+    assert_eq!(stats(json!({ "drilldown": series[3]["rework_tickets"]["key"] }))["data"], json!([1]));
+    let columns = full["columns"].as_array().unwrap();
+    let retired: Vec<_> = columns.iter().filter(|column| column["name"] == "Retired").collect();
+    assert_eq!(retired.len(), 2);
+    assert_ne!(retired[0]["key"], retired[1]["key"]);
+    for (column, board, id) in [(retired[0], 1, 6), (retired[1], archived_id, 4)] {
+        assert_eq!(column["board_id"], board);
+        let occupancy = series[2]["columns"].as_array().unwrap().iter().find(|row| row["column_key"] == column["key"]).unwrap();
+        assert_eq!(stats(json!({ "drilldown": occupancy["occupancy"]["key"] }))["data"], json!([id]));
+        assert_eq!(stats(json!({ "drilldown": column["time_in_column"]["key"] }))["data"], json!([id]));
+    }
+    for (ticket, board) in [(4, archived_id), (6, 1)] {
+        let row = full["oldest_open"].as_array().unwrap().iter().find(|row| row["id"] == ticket).unwrap();
+        let column = columns.iter().find(|column| column["key"] == row["column_key"]).unwrap();
+        assert_eq!(column["board_id"], board);
+        assert_eq!(column["name"], "Queue");
+    }
+
+    let tokens = &full["tokens"];
+    assert_eq!(tokens["sum"], json!({ "total": 66, "input": 54, "output": 12, "cached": 8, "self_reported": 66, "divided": 44 }));
+    assert_eq!(tokens["no_ticket"]["total"], 22);
+    assert_eq!(tokens["tickets"].as_array().unwrap().iter().map(|row| (row["id"].as_i64().unwrap(), row["tokens"]["total"].as_i64().unwrap()))
+        .collect::<Vec<_>>(), [(2, 22), (1, 11), (3, 11)]);
+    assert_eq!(rows.iter().map(|row| row["tokens"]["total"].as_i64().unwrap()).collect::<Vec<_>>(), [27, 22, 17, 0]);
+    assert_eq!((&series[0]["tokens"], &series[3]["tokens"]), (&json!(22), &json!(44)));
+
+    let mut filters = json!({ "full": true, "since": at(3), "until": at(8),
+        "agents": [AMBER, BIRCH], "models": ["new-model"], "tags": ["fast"], "timezone": "America/Los_Angeles" });
+    let filtered = stats(filters.clone());
+    assert_eq!(filtered["since"], at(3));
+    assert_eq!(filtered["timezone"], "America/Los_Angeles");
+    assert_eq!(filtered["ticket_count"], 1);
+    count(&filtered["summary"]["finished"], 1, 1);
+    assert_eq!(filtered["tokens"]["sum"]["total"], 33);
+    assert_eq!(filtered["tokens"]["no_ticket"]["total"], 0);
+    filters["drilldown"] = filtered["summary"]["finished"]["key"].clone();
+    assert_eq!(stats(filters)["data"], json!([1]));
 }
 
 fn count(value: &Value, n: i64, tickets: i64) {

@@ -119,7 +119,8 @@ session logs. Only human administrators can read feedback.
 
 ## Measure a board
 
-`lalia board stats Launch` summarizes a board. Column times are elapsed times.
+Use `board stats Launch` for one board and `board stats-all` for active and
+archived boards.
 
 ## Find and expand
 
