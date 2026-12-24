@@ -138,13 +138,15 @@ export function QuestionCard(props: { person: string; request: QuestionRequest; 
           </Show>
         </div>
       }>
-        <form ref={form} noValidate onSubmit={(e) => { e.preventDefault(); void send(); }}>
+        {/* Enter on a choice can submit a form implicitly. Only the button sends the answer. */}
+        <form ref={form} noValidate onSubmit={(e) => e.preventDefault()}>
           <For each={request().questions}>{(question) =>
             <QuestionField question={question} draft={draftFor(question.id)} onChange={change}
               disabled={busy() || props.suspended} invalid={checked() && !filled(draftFor(question.id))} />
           }</For>
           <div class="direct-question-submit">
-            <button type="submit" class="primary" aria-disabled={busy() || props.suspended}>{busy() ? "Submitting…" : "Submit answer"}</button>
+            <button type="button" class="primary" aria-disabled={busy() || props.suspended}
+              onClick={() => void send()}>{busy() ? "Submitting…" : "Submit answer"}</button>
             <Show when={props.suspended}><p class="fine">This agent is suspended.</p></Show>
             <Show when={problem()}>{(text) => <p class="problem" role="alert">{text()}</p>}</Show>
           </div>
