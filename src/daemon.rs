@@ -427,6 +427,7 @@ async fn call_inner(app: &App, op: String, headers: HeaderMap, body: Result<Byte
             "admin.backup" => store.backup(&store.authenticate(token.as_deref())?, text("path")?)?,
             "tokens.report" => sessions.report_tokens(&store, token.as_deref(), input)?,
             "tokens.unreported" => sessions.unreported_tokens(&store, token.as_deref(), input)?,
+            "board.stats" | "board.stats-all" if input["unreported"] == true => sessions.stats_with_unreported(&store, token.as_deref(), &op, input)?,
             "ticket.work" => store.call("ticket.work.view", token.as_deref(), input)?,
             _ => store.call(&op, token.as_deref(), input)?,
         })

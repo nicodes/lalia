@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::Sessions;
 use crate::error::{Error, Res, internal};
 use crate::programs::{Counted, Session, Tokens};
 use crate::registry;
-use crate::store::tokens::{Count, Part, by_hand, covered, missing_note};
+use crate::store::tokens::{Count, Part, by_hand, covered, missing_note, participants};
 use crate::store::Store;
 
 type Cache = HashMap<(String, Session), Counted>;
@@ -42,16 +42,47 @@ impl Sessions {
         let (since, until) = (time(args.opt("since"))?, time(args.opt("until"))?);
         for agent in answer["data"].as_array_mut().into_iter().flatten() {
             let user = store.db().query_row("SELECT id FROM users WHERE name = ?1", [agent["username"].as_str()], |r| r.get(0))?;
-            let mut cache = self.counted.lock().expect("token count mutex");
-            if let Ok(count) = self.uncounted(store, &mut cache, user, since, until) {
-                agent["state"] = "ok".into();
-                agent["tokens"] = count.tokens.json();
-                if let Some(note) = missing_note(count.missing) {
-                    agent["note"] = note.into();
-                }
-            }
+            self.count_unreported_agent(store, user, agent, since, until);
         }
         Ok(answer)
+    }
+
+    pub fn stats_with_unreported(&self, store: &Store, token: Option<&str>, op: &str, input: Value) -> Res<Value> {
+        let mut answer = store.call(op, token, input.clone())?;
+        let command = registry::find(op).expect("a known stats command");
+        let args = registry::validate(command, input)?.args;
+        let board = answer["board_id"].as_i64();
+        let scope = if board.is_some() { "board_participants" } else { "portfolio_participants" };
+        // The default is all linked history. Use the same effective end as reported stats.
+        let since = args.opt("since").and_then(|_| answer["since"].as_str());
+        let until = answer["until"].as_str();
+        let (start, end) = (time(since)?, time(until)?);
+        let names = args.list("agents").unwrap_or_default();
+        let models = args.list("models").unwrap_or_default();
+        // Release the database connection before asking the programs to read their logs.
+        let roster = participants(&store.db(), board)?;
+        let mut agents = Vec::new();
+        for person in roster.into_iter().filter(|person| {
+            (names.is_empty() || names.iter().any(|name| name.eq_ignore_ascii_case(&person.username)))
+                && (models.is_empty() || person.model.as_deref().is_some_and(|model| models.contains(&model)))
+        }) {
+            let mut agent = person.row();
+            self.count_unreported_agent(store, person.id, &mut agent, start, end);
+            agents.push(agent);
+        }
+        answer["unattributed"] = json!({ "scope": scope, "since": since, "until": until, "agents": agents });
+        Ok(answer)
+    }
+
+    fn count_unreported_agent(&self, store: &Store, user: i64, agent: &mut Value, since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>>) {
+        let mut cache = self.counted.lock().expect("token count mutex");
+        if let Ok(count) = self.uncounted(store, &mut cache, user, since, until) {
+            agent["state"] = "ok".into();
+            agent["tokens"] = count.tokens.json();
+            if let Some(note) = missing_note(count.missing) {
+                agent["note"] = note.into();
+            }
+        }
     }
 
     fn uncounted(&self, store: &Store, cache: &mut Cache, user: i64, since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>>) -> Res<Count> {
@@ -146,8 +177,6 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use chrono::TimeDelta;
-    use serde_json::json;
-
     use super::*;
     use crate::store::{secret, stamp};
 
@@ -285,6 +314,70 @@ mod tests {
         assert_eq!([w.total(&main), w.total(&sub), w.total(&next)], [1, 30, 40], "a started agent counts from the start of its session");
         assert!(w.report(&mirror, json!({ "board": "Launch" })).unwrap_err().message.contains("--input"), "a mirrored log has no numbers");
         assert_eq!(waiting(json!({ "board": "Launch" }))[0], row("child", Some(0)));
+    }
+
+    #[test]
+    fn stats_keep_account_usage_outside_reported_board_and_portfolio_totals() {
+        let mut w = World::new();
+        w.start -= TimeDelta::minutes(30);
+        let [(_, login), (single, single_login), (multi, multi_login), (outside, _)] =
+            ["owner", "single", "multi", "outside"].map(|name| w.agent(name));
+        let call = |op, args| w.store.call(op, Some(&login), args).unwrap();
+        for board in ["First", "Second"] {
+            call("board.create", json!({ "name": board }));
+        }
+        let first = call("ticket.create", json!({ "board": "First", "title": "Alpha", "assignee": "single,multi" }))["id"].clone();
+        let second = call("ticket.create", json!({ "board": "Second", "title": "Beta", "assignee": "multi" }))["id"].clone();
+
+        w.answer("single", "single-report", 2, [10, 0, 100, 10], 1);
+        w.answer("multi", "multi-report", 3, [16, 0, 40, 4], 1);
+        w.link(single, "single", 1);
+        w.link(multi, "multi", 2);
+        w.report(&single_login, json!({ "tickets": [first] })).unwrap();
+        w.report(&multi_login, json!({ "tickets": [first, second], "shares": "75,25" })).unwrap();
+        w.report(&multi_login, json!({ "board": "Second", "input": 2 })).unwrap();
+
+        w.answer("single", "single-open", 5, [1, 0, 0, 2], 1);
+        w.answer("multi", "multi-open", 5, [20, 0, 200, 10], 1);
+        w.answer("multi", "multi-later", 6, [30, 0, 300, 10], 1);
+        w.answer("missing", "older", 0, [5, 0, 0, 0], 1);
+        w.link(multi, "missing", 0);
+        fs::rename(w.log("missing"), w.home.join("moved-log")).unwrap();
+        w.answer("outside", "outside-open", 5, [40, 0, 0, 1], 1);
+        w.link(outside, "outside", 1);
+
+        let stats = |op, input| w.sessions.stats_with_unreported(&w.store, Some(&login), op, input).unwrap();
+        let a = stats("board.stats", json!({ "board": "First", "unreported": true }));
+        let b = stats("board.stats", json!({ "board": "Second", "unreported": true }));
+        let all = stats("board.stats-all", json!({ "unreported": true }));
+        assert_eq!(a["tokens"], call("board.stats", json!({ "board": "First", "full": true }))["tokens"]);
+        assert_eq!([&a["tokens"]["sum"]["total"], &b["tokens"]["sum"]["total"], &all["tokens"]["sum"]["total"]],
+                   [&json!(35), &json!(7), &json!(42)]);
+        assert_eq!([&all["boards"][0]["tokens"]["total"], &all["boards"][1]["tokens"]["total"]], [&json!(35), &json!(7)]);
+        assert!(all["boards"][0].get("unattributed").is_none());
+        assert_eq!(a["unattributed"]["scope"], "board_participants");
+        assert_eq!(all["unattributed"]["scope"], "portfolio_participants");
+        assert_eq!(a["unattributed"]["until"], a["until"]);
+        assert!(a["unattributed"]["since"].is_null());
+        let roster = &all["unattributed"]["agents"];
+        assert_eq!(roster, &a["unattributed"]["agents"]);
+        assert_eq!(roster.as_array().unwrap().len(), 3);
+        assert_eq!((&roster[0]["username"], &roster[0]["tokens"]["total"]), (&json!("multi"), &json!(70)));
+        assert!(roster[0]["note"].as_str().unwrap().contains("1 older linked session"));
+        assert_eq!((&roster[1]["username"], &roster[1]["state"], &roster[1]["tokens"]), (&json!("owner"), &json!("unavailable"), &Value::Null));
+        assert_eq!((&roster[2]["username"], &roster[2]["tokens"]["total"]), (&json!("single"), &json!(3)));
+        assert_eq!(b["unattributed"]["agents"][0], roster[0]);
+        registry::conforms("board_stats", &all).unwrap();
+
+        let (since, until) = (stamp(w.at(5)), stamp(w.at(6)));
+        let bounded = stats("board.stats-all", json!({ "unreported": true, "since": since, "until": until, "agents": "MULTI" }));
+        assert_eq!((&bounded["unattributed"]["since"], &bounded["unattributed"]["until"]), (&json!(since), &json!(until)));
+        let bounded = bounded["unattributed"]["agents"].as_array().unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert_eq!((&bounded[0]["username"], &bounded[0]["tokens"]["total"]), (&json!("multi"), &json!(30)));
+        assert!(call("board.stats-all", json!({ "full": true })).get("unattributed").is_none());
+        assert_eq!(w.sessions.stats_with_unreported(&w.store, Some(&login), "board.stats", json!({ "board": "First",
+            "unreported": true, "drilldown": "summary.created" })).unwrap_err().extra["argument"], "unreported");
     }
 
     #[test]

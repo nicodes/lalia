@@ -235,17 +235,39 @@ pub(super) fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 /// The agents that take part in a board. The daemon then counts what they did not report.
 pub(super) fn agents(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
-    let mut query = ctx.tx.prepare("WITH here AS (SELECT id, author_id FROM tickets WHERE board_id = ?1)
-        SELECT u.name, u.model FROM users u WHERE u.kind = 'agent' AND u.id IN (
+    let agents: Vec<_> = participants(ctx.tx, Some(board))?.into_iter().map(|agent| agent.row()).collect();
+    Ok(json!({ "data": agents }))
+}
+
+pub(crate) struct Participant {
+    pub id: i64,
+    pub username: String,
+    pub model: Option<String>,
+}
+
+impl Participant {
+    pub fn row(&self) -> Value {
+        json!({ "username": self.username, "model": self.model, "state": "unavailable", "tokens": null })
+    }
+}
+
+/// One roster for the selected board, or the distinct union across all boards.
+pub(crate) fn participants(db: &Connection, board: Option<i64>) -> Res<Vec<Participant>> {
+    let (tickets, shares) = if board.is_some() {
+        ("WHERE board_id = ?1", "WHERE s.board_id = ?1 OR s.ticket_id IN (SELECT id FROM here)")
+    } else {
+        ("", "")
+    };
+    let mut query = db.prepare_cached(&format!("WITH here AS (SELECT id, author_id FROM tickets {tickets})
+        SELECT u.id, u.name, u.model FROM users u WHERE u.kind = 'agent' AND u.id IN (
             SELECT author_id FROM here
             UNION SELECT user_id FROM ticket_people WHERE ticket_id IN (SELECT id FROM here)
             UNION SELECT author_id FROM comments WHERE ticket_id IN (SELECT id FROM here)
-            UNION SELECT r.user_id FROM token_shares s JOIN token_reports r ON r.id = s.report_id
-                WHERE s.board_id = ?1 OR s.ticket_id IN (SELECT id FROM here)
-        ) ORDER BY u.name")?;
-    let agents = query.query_map([board], |r| Ok(json!({ "username": r.get::<_, String>(0)?, "model": r.get::<_, Option<String>>(1)?,
-        "state": "unavailable", "tokens": null })))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({ "data": agents }))
+            UNION SELECT r.user_id FROM token_shares s JOIN token_reports r ON r.id = s.report_id {shares}
+        ) ORDER BY u.name"))?;
+    Ok(query.query_map(rusqlite::params_from_iter(board), |r| Ok(Participant {
+        id: r.get(0)?, username: r.get(1)?, model: r.get(2)?,
+    }))?.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]

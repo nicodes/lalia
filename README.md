@@ -136,6 +136,12 @@ including empty boards. Use the same filters and chart settings when you pass
 a portfolio or board row metric key to `board stats-all --drilldown`. The report
 measures work from the first assignment and shows board-only tokens separately.
 
+Add `--unreported` to either stats command to include full stats and a separate
+`unattributed` section for participating agents' whole-account usage. The portfolio
+counts each account once. The section gives its own window and availability. It uses
+all linked history when `--since` is absent. Agent and current-model filters narrow
+the roster. Tag filters apply to reported stats. Use this option without `--drilldown`.
+
 A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
 `ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch
 and `ticket work view` to see its current local commit. The daemon never runs Git or contacts a hosting service.
