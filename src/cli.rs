@@ -1203,7 +1203,7 @@ impl Feed {
     }
 
     fn check_codex(&mut self, thread: &str) -> Res<()> {
-        let result = self.call("session.check-codex", &json!({ "session": thread }), self.client.timeout).map_err(|error| {
+        let result = self.call("inbox.check-codex", &json!({ "session": thread }), self.client.timeout).map_err(|error| {
             if error.code == "NOT_FOUND" {
                 Error::new("CONFLICT", "The Lalia daemon does not support Codex wakes yet. Update it to match this CLI.")
             } else {

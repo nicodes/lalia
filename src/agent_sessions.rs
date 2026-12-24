@@ -105,13 +105,6 @@ impl Sessions {
     pub fn call(&self, store: &Store, token: Option<&str>, op: &str, input: Value) -> Res<Value> {
         let actor = store.authenticate_command(token)?;
         let command = registry::find(op).ok_or_else(|| not_found("Session operation"))?;
-        if op == "session.check-codex" {
-            if actor.human {
-                return Err(Error::new("FORBIDDEN", "Only a Lalia agent can wake its Codex thread."));
-            }
-            let args = registry::validate(command, input)?.args;
-            return Self::check_codex(store, &actor, args.str("session"));
-        }
         if op == "session.link" {
             if actor.human {
                 return Err(Error::new("FORBIDDEN", "Only an agent can request a session link."));
@@ -209,19 +202,6 @@ impl Sessions {
             return Err(changed());
         }
         Ok(answer)
-    }
-
-    fn check_codex(store: &Store, actor: &Actor, session: &str) -> Res<Value> {
-        // An explicit session link can take over a thread. An old link may still be
-        // readable, but only the current account of the thread can use its wake.
-        let linked = store.db().query_row(
-            "SELECT EXISTS (SELECT 1 FROM session_links WHERE user_id = ?1 AND program = 'codex' AND session = ?2
-              AND linked_at = (SELECT max(linked_at) FROM session_links WHERE user_id = ?1)
-              AND ?1 = (SELECT user_id FROM session_links WHERE program = 'codex' AND session = ?2
-                        ORDER BY linked_at DESC, rowid DESC LIMIT 1))",
-            params![actor.id, session], |row| row.get::<_, bool>(0),
-        )?;
-        Ok(json!({ "linked": linked }))
     }
 
     /// Link a new account to the session that registered it, if that is certain. Returns

@@ -378,8 +378,6 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("program", Line(20), "The program of the session; normally known from the shell"),
             opt("session", Line(200), "The session ID in that program; normally known from the shell"),
         ], "link_code", "Link your agent account to the program session whose shell runs this command"),
-        cmd("session check-codex", User, Credential, vec![need("session", Line(100), "")],
-            "session_check", "Check the Codex session linked to the calling agent").hide(),
         cmd("session view", User, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's latest linked session"),
         cmd("session around", User, Read, vec![
             Param { required: false, also_option: true, ..name("username", "Agent username; with --at, or to check who wrote the record") },
@@ -542,6 +540,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("inbox read-all", User, Write, vec![opt("up_to", Id, "Only this ID and lower (default: everything there now)")], "marked", "Mark many as read; later arrivals stay unread"),
         cmd("inbox acknowledge", User, Write, vec![need("ids", Ids, "")], "acknowledged", "Mark only the given notifications read").hide(),
         cmd("inbox delivered", User, Credential, vec![need("ids", Ids, "")], "acknowledged", "Save that a listener printed these notifications").hide(),
+        cmd("inbox check-codex", User, Read, vec![need("session", Line(100), "")],
+            "session_check", "Check the Codex session linked to the calling agent").hide(),
         cmd("inbox next", User, Read, vec![
             opt("after", Int(0, i64::MAX), ""), opt("before", Id, ""), opt("unread", Flag, ""), kinds(), opt("limit", Int(1, 100), ""), opt("hold", Int(0, 25), ""), opt("once", Flag, ""), opt("stream", Flag, ""),
             opt("all", Flag, ""),

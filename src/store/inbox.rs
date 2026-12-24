@@ -217,6 +217,19 @@ pub fn delivered(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked }))
 }
 
+pub fn check_codex(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    // An explicit session link can take over a thread. An old link may still be
+    // readable, but only the current account of the thread can use its wake.
+    let linked = ctx.tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_links WHERE user_id = ?1 AND program = 'codex' AND session = ?2
+          AND linked_at = (SELECT max(linked_at) FROM session_links WHERE user_id = ?1)
+          AND ?1 = (SELECT user_id FROM session_links WHERE program = 'codex' AND session = ?2
+                    ORDER BY linked_at DESC, rowid DESC LIMIT 1))",
+        params![ctx.me.id, args.str("session")], |row| row.get::<_, bool>(0),
+    )?;
+    Ok(json!({ "linked": linked }))
+}
+
 /// The newest unread items that somebody sent to this agent itself: who, where and, with `text`,
 /// how the first line begins.
 pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
