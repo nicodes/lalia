@@ -1,7 +1,7 @@
 /** Live updates. The daemon says what changed; views that show it fetch it again. */
 import { createEffect, createSignal, on, onCleanup } from "solid-js";
 import { createStore, reconcile, unwrap } from "solid-js/store";
-import { ApiError, token } from "./api";
+import { ApiError, currentSession, token } from "./api";
 
 export interface Change { type: string; id?: number; channel_id?: number; board_id?: number; reaction?: boolean; username?: string; /** For `direct`: the agent of the conversation that has something new, or that this person read or redacted. */ with?: string }
 type Listener = (change: Change) => void;
@@ -16,17 +16,22 @@ export function onChange(listener: Listener) {
   onCleanup(() => listeners.delete(listener));
 }
 
-const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const pause = (ms: number, stop: AbortSignal) => new Promise<void>((resolve) => {
+  const done = () => { clearTimeout(timer); stop.removeEventListener("abort", done); resolve(); };
+  const timer = setTimeout(done, ms);
+  if (stop.aborted) done();
+  else stop.addEventListener("abort", done, { once: true });
+});
 
-async function read(session: string, stop: AbortSignal) {
+async function read(session: string, stop: AbortSignal, emit: Listener) {
   // The daemon sends something at least every 15 seconds; longer silence is a dead line.
   const quiet = new AbortController();
   let timer = setTimeout(() => quiet.abort(), 10_000);
-  const response = await fetch("/api/events", { headers: { authorization: `Bearer ${session}` }, signal: AbortSignal.any([stop, quiet.signal]) });
-  if (!response.ok || !response.body) throw new Error(String(response.status));
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
   try {
+    const response = await fetch("/api/events", { headers: { authorization: `Bearer ${session}` }, signal: AbortSignal.any([stop, quiet.signal]) });
+    if (!response.ok || !response.body) throw new Error(String(response.status));
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
@@ -36,36 +41,111 @@ async function read(session: string, stop: AbortSignal) {
       buffer = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.startsWith("data: ")) continue;
-        const change = JSON.parse(line.slice(6)) as Change;
-        // "hello" opens every connection, so views also catch up on what they missed.
-        if (change.type === "hello") setConnected(true);
-        for (const listener of [...listeners]) listener(change);
+        emit(JSON.parse(line.slice(6)) as Change);
       }
     }
   } finally {
     clearTimeout(timer);
+    quiet.abort();
   }
 }
 
-/** Keep a connection open for as long as somebody is signed in. */
+async function connect(session: string, stop: AbortSignal, emit: Listener, lost: () => void) {
+  let wait = 300;
+  while (!stop.aborted && currentSession(session)) {
+    const opened = Date.now();
+    await read(session, stop, emit).catch(() => {});
+    if (stop.aborted || !currentSession(session)) return;
+    lost();
+    if (Date.now() - opened > 10_000) wait = 300;
+    await pause(wait, stop);
+    wait = Math.min(wait * 2, 4000);
+  }
+}
+
+type Relay = { kind: "join"; tab: string }
+  | { kind: "change"; change: Change; to?: string }
+  | { kind: "lost"; to?: string };
+
+/** One exclusive lock holds the stream. Tabs waiting for it receive the same changes. */
+async function share(session: string, stop: AbortSignal, emit: Listener, lost: () => void) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(session));
+  const name = `lalia.events.${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  const current = () => !stop.aborted && currentSession(session);
+  if (!current()) return;
+  const tab = crypto.randomUUID();
+  const relay = new BroadcastChannel(name);
+  const send = (message: Relay) => { if (current()) relay.postMessage(message); };
+  let owner = false;
+  let hello: Change | undefined;
+  let disconnected = false;
+  relay.onmessage = ({ data }: MessageEvent<Relay>) => {
+    if (!current() || !data) return;
+    if (data.kind === "join") {
+      if (owner && hello) send({ kind: "change", change: hello, to: data.tab });
+      else if (owner && disconnected) send({ kind: "lost", to: data.tab });
+      return;
+    }
+    if (owner || (data.to && data.to !== tab)) return;
+    if (data.kind === "change" && typeof data.change?.type === "string") emit(data.change);
+    else if (data.kind === "lost") lost();
+  };
+  try {
+    send({ kind: "join", tab });
+    await navigator.locks.request(name, { signal: stop }, async () => {
+      owner = true;
+      await connect(session, stop, (change) => {
+        if (!current()) return;
+        if (change.type === "hello") { hello = change; disconnected = false; }
+        send({ kind: "change", change });
+        emit(change);
+      }, () => {
+        hello = undefined;
+        if (!disconnected) send({ kind: "lost" });
+        disconnected = true;
+        lost();
+      });
+    });
+  } finally {
+    relay.close();
+  }
+}
+
+/** Keep signed-in tabs up to date, including when a page is restored from the browser cache. */
 export function stayConnected(onLost: () => void) {
   createEffect(on(token, (session) => {
+    setConnected(true);
     if (!session) return;
-    const stop = new AbortController();
-    onCleanup(() => stop.abort());
-    void (async () => {
-      let wait = 300;
-      while (!stop.signal.aborted) {
-        const opened = Date.now();
-        await read(session, stop.signal).catch(() => {});
-        if (stop.signal.aborted) return;
+    let page: AbortController | undefined;
+    const leave = () => page?.abort();
+    const enter = () => {
+      if (page && !page.signal.aborted) return;
+      const stop = (page = new AbortController()).signal;
+      const current = () => !stop.aborted && currentSession(session);
+      const emit = (change: Change) => {
+        if (!current()) return;
+        // "hello" opens every connection, so views also catch up on what they missed.
+        if (change.type === "hello") setConnected(true);
+        for (const listener of [...listeners]) listener(change);
+      };
+      const lost = () => {
+        if (!current()) return;
         setConnected(false);
         onLost();
-        if (Date.now() - opened > 10_000) wait = 300;
-        await pause(wait);
-        wait = Math.min(wait * 2, 4000);
-      }
-    })();
+      };
+      const direct = () => connect(session, stop, emit, lost);
+      if (navigator.locks && typeof BroadcastChannel === "function" && crypto.subtle) {
+        void share(session, stop, emit, lost).catch(() => current() ? direct() : undefined);
+      } else void direct();
+    };
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", enter);
+    onCleanup(() => {
+      leave();
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("pageshow", enter);
+    });
+    enter();
   }));
 }
 
