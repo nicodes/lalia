@@ -263,6 +263,43 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .field button { flex: none; }
 .field.closed { background: var(--wash); }
 .composer .problem { margin-bottom: 0.3rem; }
+.direct-question {
+  display: grid; gap: 0.7rem; max-width: 43rem; margin: 0.35rem 0 0.65rem; padding: clamp(0.7rem, 2vw, 1.05rem);
+  border: 1px solid var(--line); border-radius: 10px; background: var(--raised); overflow-wrap: anywhere;
+}
+.direct-question h2 { font-size: 0.9rem; }
+.direct-question form, .direct-question-result, .direct-question-summary, .direct-question-prompts { display: grid; gap: 0.85rem; }
+.direct-question-field { min-width: 0; margin: 0; padding: 0; border: 0; }
+.direct-question-field + .direct-question-field { padding-top: 0.25rem; }
+.direct-question-field legend { max-width: 100%; margin-bottom: 0.2rem; padding: 0; font-weight: 650; white-space: pre-wrap; }
+.direct-question-choices { display: grid; gap: 0.3rem; margin: 0.48rem 0; }
+.direct-question-choice {
+  grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0.55rem; min-height: 2.4rem; padding: 0.3rem 0.6rem;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); cursor: pointer;
+}
+.direct-question-choice input { inline-size: 1rem; block-size: 1rem; margin: 0; accent-color: var(--link); }
+.direct-question-choice:has(input:checked) { border-color: var(--link); background: var(--wash); }
+.direct-question-choice:has(input:focus-visible) { outline: 2px solid var(--link); outline-offset: 2px; }
+.direct-question-choice:has(input:focus-visible) input { outline: none; }
+.direct-question-clear { margin-bottom: 0.28rem; font-size: 0.85rem; }
+.direct-question-text { margin-top: 0.4rem; }
+.direct-question-text textarea { width: 100%; background: var(--paper); }
+.direct-question-submit { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.65rem; }
+.direct-question-submit [aria-disabled="true"] { opacity: 0.6; cursor: default; }
+.direct-question-submit .problem { flex-basis: 100%; }
+.direct-question-status, .direct-question-summary dt { font-weight: 650; }
+.direct-question-summary dt, .direct-question-prompts li { white-space: pre-wrap; }
+.direct-question-summary dd { color: var(--soft); }
+.direct-question-summary li { list-style: disc; margin-left: 1.15rem; }
+.direct-question-summary p { white-space: pre-wrap; }
+.direct-question-summary ul + p, .direct-question-result details .direct-question-summary { margin-top: 0.4rem; }
+.direct-question-result details { border-top: 1px solid var(--line); padding-top: 0.6rem; }
+.direct-question-result summary { width: fit-content; color: var(--link); cursor: pointer; }
+.direct-question-link { display: inline-block; margin-block: 0.3rem; color: var(--link); font-size: 0.9rem; text-decoration: underline; text-underline-offset: 2px; }
+@media (pointer: coarse) {
+  .direct-question-choice, .direct-question-submit button, .direct-question-clear { min-height: 44px; }
+  .direct-question-text textarea { font-size: 16px; }
+}
 
 /* Inbox */
 .inbox-bar { justify-content: space-between; }

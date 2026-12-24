@@ -35,7 +35,7 @@ export const confirmed = (draft: Draft, sent: Attempt): Draft => ({
 });
 
 /** The answer got lost, but the text is in the conversation. An edited text stays, because it says something else. */
-export function found(draft: Draft, messages: Pick<Direct, "id" | "from_person" | "body">[]): Draft | undefined {
+export function found(draft: Draft, messages: Pick<Direct, "id" | "from_person" | "body" | "question_answer">[]): Draft | undefined {
   const tried = draft.tried;
-  if (tried && tried.after !== null && messages.some((m) => m.from_person && m.id > tried.after! && m.body === tried.text)) return { text: draft.text === tried.text ? "" : draft.text };
+  if (tried && tried.after !== null && messages.some((m) => m.from_person && !m.question_answer && m.id > tried.after! && m.body === tried.text)) return { text: draft.text === tried.text ? "" : draft.text };
 }

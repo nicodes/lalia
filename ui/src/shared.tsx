@@ -228,9 +228,9 @@ export const Actions = (props: { path?: string; kind: "message" | "comment" | "d
 );
 
 /** Bring an item into view, give it the keyboard focus and mark it for a moment. */
-export function point(id: string) {
+export function point(id: string, block: ScrollLogicalPosition = "center") {
   const element = document.getElementById(id);
-  element?.scrollIntoView({ block: "center" });
+  element?.scrollIntoView({ block });
   element?.focus({ preventScroll: true });
   element?.classList.remove("flash");
   void element?.offsetWidth;

@@ -10,6 +10,7 @@ test("links to one item get a short name", () => {
   expect(at("http://127.0.0.1:7420/c/general?m=12")).toEqual({ path: "/c/general/12", label: "#general, message 12" });
   expect(at("http://127.0.0.1:7420/b/3?tags=ui")).toEqual({ path: "/b/3?tags=ui" });
   expect(at("http://127.0.0.1:7420/d/atlas")).toEqual({ path: "/d/atlas" });
+  expect(at("http://127.0.0.1:7420/d/atlas#direct-123")).toEqual({ path: "/d/atlas#direct-123" });
 });
 
 test("everything else stays a link to outside", () => {

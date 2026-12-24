@@ -48,6 +48,8 @@ test("a text whose answer got lost is found in the conversation", () => {
   // The same word from before, or from the agent, is not this one.
   expect(found(draft, [mine(9, "yes"), { id: 12, from_person: false, body: "yes" }, mine(13, "no")])).toBeUndefined();
   expect(found(draft, [mine(9, "yes"), mine(11, "yes")])).toEqual({ text: "" });
+  const question_answer = { id: 11, request_id: 10, request_url: "/d/guide-1#direct-10", answers: [] };
+  expect(found(draft, [{ ...mine(11, "yes"), question_answer }])).toBeUndefined();
   expect(found({ text: "yes, but later", tried }, [mine(11, "yes")])).toEqual({ text: "yes, but later" });
   expect(found({ text: "yes" }, [mine(11, "yes")])).toBeUndefined();
   // Without knowing what was there before, the same word can be an old one.

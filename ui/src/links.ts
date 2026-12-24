@@ -2,6 +2,11 @@
 export const toMessage = (channel: string, id: number) => `/c/${channel}/${id}`;
 export const toComment = (ticket: number, id: number) => `/t/${ticket}/${id}`;
 
+export function directId(hash: string) {
+  const id = Number(/^#direct-(\d+)$/.exec(hash)?.[1]);
+  if (Number.isSafeInteger(id) && id > 0) return id;
+}
+
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** What a link inside a text leads to, if it stays in this Lalia: its path here, and a short name for some. */
@@ -22,5 +27,6 @@ export function inside(href: string, origin: string): { path: string; label?: st
   if (more !== undefined || (id !== undefined && !/^\d+$/.test(id))) return { path };
   if (kind === "c" && /^[\w-]+$/.test(place!)) return { path: id ? toMessage(place!, +id) : path, label: `#${place}${id ? `, message ${id}` : ""}` };
   if (kind === "t" && /^\d+$/.test(place!)) return { path, label: `#${place}${id ? `, comment ${id}` : ""}` };
+  if (kind === "d" && directId(url.hash)) return { path: path + url.hash };
   return { path };
 }
