@@ -743,7 +743,6 @@ fn people_get_explicit_mentions_without_agent_permissions() {
     atlas.ok("ticket.create", json!({ "board": "Launch", "title": "T" }));
     for person in [&owner, &reader] {
         for (op, args) in [
-            ("message.send", json!({ "channel":"lobby", "body":"Write?" })),
             ("ticket.claim", json!({ "id":1 })),
             ("ticket.move", json!({ "id":1, "column":"Done" })),
             ("ticket.tag", json!({ "id":1, "add":"test" })),

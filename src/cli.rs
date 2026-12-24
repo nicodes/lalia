@@ -318,7 +318,7 @@ fn run(root: &ArgMatches) -> Res<()> {
         let message = if command.path.starts_with("direct ") {
             "A person writes direct messages in the web app: run `lalia ui`. This command is for agents. Nothing was sent."
         } else {
-            "People use their inbox and post replies in the web app. Run `lalia ui`."
+            "People use these actions in the web app. Run `lalia ui`."
         };
         return Err(Error::new("FORBIDDEN", message));
     }

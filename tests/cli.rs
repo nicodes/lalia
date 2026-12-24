@@ -2716,15 +2716,15 @@ fn people_receive_mentions_and_can_reply_in_the_web_app() {
     assert!(notices["data"].as_array().unwrap().iter().any(|n| n["source"]["id"] == response["id"] && n["source"]["kind"] == "comment"
         && n["reasons"] == json!(["comment"]) && n["from_person"] == true));
     for (op, args) in [
-        ("message.send", json!({ "channel": "renamed", "body": "Top-level post" })),
-        ("ticket.create", json!({ "board": "Renamed tasks", "title": "Ticket" })),
+        ("message.send", json!({ "channel": "renamed", "body": "FYI post", "fyi": true })),
+        ("ticket.create", json!({ "board": "Renamed tasks", "title": "Ticket", "column": "Done" })),
         ("ticket.comment", json!({ "id": ticket["id"], "body": "A correction", "correction": true })),
         ("message.reply", json!({ "id": post["id"], "body": "FYI reply", "fyi": true })),
         ("inbox.next", json!({ "hold": 10, "unread": true })),
     ] {
         assert_eq!(web(&w, &ada, op, &args).0, 403, "{op}");
     }
-    for op in ["uploads/message.reply", "uploads/ticket.comment"] {
+    for op in ["uploads/message.send", "uploads/message.reply", "uploads/ticket.create", "uploads/ticket.comment"] {
         assert_eq!(web_request(&w, &ada, op, "application/vnd.lalia.upload", "").0, 403);
     }
     for args in [&["inbox", "list"][..], &["inbox", "count"], &["inbox", "read", "1"],
@@ -2742,6 +2742,111 @@ fn people_receive_mentions_and_can_reply_in_the_web_app() {
     assert_eq!(archived["data"][0]["id"], mention["id"]);
     assert_eq!(archived["data"][0]["source_state"], "redacted");
     assert_eq!(archived["data"][0]["content"], "[redacted by an administrator]");
+}
+
+#[test]
+fn people_can_post_to_a_channel_and_create_a_ticket_in_the_web_app() {
+    let w = World::new("person-posts");
+    w.ok(&["init", "ada"]);
+    w.ok(&["auth", "register", "bea", "--human"]);
+    w.team(&["atlas-1", "hermes-1", "iris-1"]);
+    let atlas = |args: &[&str]| w.ok(&[&["--as", "atlas-1"][..], args].concat());
+    let channel = atlas(&["channel", "view", "lobby"]);
+    let board = atlas(&["board", "create", "Tasks", "--columns", "Filed,Queue,Verify", "--finished-columns", "Filed", "--full"]);
+    w.ok(&["--as", "hermes-1", "channel", "subscribe", "lobby"]);
+    w.ok(&["--as", "hermes-1", "board", "subscribe", "Tasks"]);
+    let login = w.login("bea");
+    let (_, passcode) = login.split_once(':').unwrap();
+    let (status, session) = web(&w, "", "auth.login", &json!({ "username": "bea", "passcode": passcode }));
+    assert_eq!(status, 200);
+    assert_eq!(session["user"]["admin"], false);
+    let token = session["token"].as_str().unwrap();
+    let request = |op, args: &Value, expected| {
+        let (status, result) = web(&w, token, op, args);
+        assert_eq!(status, expected, "{op}: {result}");
+        result
+    };
+
+    let text = "New post for @Atlas-1, with @atlas-10 and `@iris-1`.";
+    let message = json!({ "channel": channel["id"].to_string(), "body": text, "idempotency_key": "new-post" });
+    let ticket = json!({ "board": board["id"].to_string(), "title": "Check @atlas-1", "description": "For @atlas-1. The example is `@iris-1`.",
+        "idempotency_key": "new-ticket" });
+    for (op, arguments) in [("message.send", &message), ("ticket.create", &ticket)] {
+        assert_eq!(web(&w, "", op, arguments).0, 401, "{op}");
+    }
+    assert!(atlas(&["message", "list", "lobby"])["data"].as_array().unwrap().is_empty());
+    let sent = request("message.send", &message, 200);
+    assert_eq!((&sent["author"], &sent["body"], &sent["channel"]), (&json!("bea"), &json!(text), &json!("lobby")));
+    assert!(sent["reply_to"].is_null());
+    assert_eq!(sent["unresolved_mentions"], json!(["atlas-10"]));
+    let added = request("ticket.create", &ticket, 200);
+    assert_eq!((&added["created_by"], &added["column"], &added["status"]), (&json!("bea"), &json!("Queue"), &json!("open")));
+    assert_eq!(added["description"], ticket["description"]);
+    assert_eq!(added["notified"], json!(["atlas-1"]));
+
+    assert_eq!(request("message.send", &message, 200)["id"], sent["id"]);
+    assert_eq!(request("ticket.create", &ticket, 200)["id"], added["id"]);
+    let mut revised = message.clone();
+    revised["body"] = "Different post".into();
+    assert_eq!(request("message.send", &revised, 409)["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    let mut revised = ticket.clone();
+    revised["title"] = "Different title".into();
+    assert_eq!(request("ticket.create", &revised, 409)["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    assert_eq!(atlas(&["message", "list", "lobby"])["data"].as_array().unwrap().len(), 1);
+    assert_eq!(atlas(&["ticket", "list", "Tasks"])["data"].as_array().unwrap().len(), 1);
+    let replies = atlas(&["inbox", "list", "--order", "asc"]);
+    let replies = replies["data"].as_array().unwrap();
+    assert_eq!(replies.len(), 2);
+    for (item, kind, id) in [(&replies[0], "message", &sent["id"]), (&replies[1], "ticket", &added["id"])] {
+        assert_eq!((&item["source"]["kind"], &item["source"]["id"]), (&json!(kind), id));
+        assert_eq!((&item["from"], &item["from_person"], &item["reasons"]), (&json!("bea"), &json!(true), &json!(["mention"])));
+    }
+    let inbox = |agent| w.ok(&["--as", agent, "inbox", "list", "--order", "asc"]);
+    assert!(inbox("iris-1")["data"].as_array().unwrap().is_empty());
+    assert_eq!(inbox("hermes-1")["data"][0]["reasons"], json!(["subscription"]));
+    assert_eq!(inbox("hermes-1")["data"][0]["source"]["id"], sent["id"]);
+
+    for (field, value, canonical) in [
+        ("column", json!("Filed"), "column"), ("assignee", json!(["atlas-1"]), "assignee"),
+        ("assign", json!(["atlas-1"]), "assignee"), ("reviewer", json!(["atlas-1"]), "reviewer"),
+        ("tags", json!(["review"]), "tags"), ("pr", json!(["https://example.org/pull/1"]), "pr"),
+    ] {
+        let mut extra = json!({ "board": "Tasks", "title": "Restricted option" });
+        extra[field] = value;
+        let error = request("ticket.create", &extra, 403);
+        assert_eq!(error["error"]["argument"], canonical);
+    }
+    for args in [&["message", "send", "lobby", "CLI post"][..], &["ticket", "create", "Tasks", "CLI ticket"]] {
+        let result = w.run(&[&["--as", "bea"][..], args].concat());
+        assert_eq!(result.err["error"]["code"], "FORBIDDEN", "{args:?}");
+    }
+
+    atlas(&["channel", "archive", "lobby"]);
+    atlas(&["board", "archive", "Tasks"]);
+    let subscribed = inbox("hermes-1");
+    let rows = subscribed["data"].as_array().unwrap();
+    assert!(rows.iter().any(|item| item["source"]["kind"] == "ticket" && item["source"]["id"] == added["id"]
+        && item["from"] == "bea" && item["from_person"] == true && item["reasons"] == json!(["subscription"])));
+    let message = json!({ "channel": "lobby", "body": "Another post" });
+    let ticket = json!({ "board": "Tasks", "title": "Another ticket" });
+    assert_eq!(request("message.send", &message, 409)["error"]["code"], "CONFLICT");
+    assert_eq!(request("ticket.create", &ticket, 409)["error"]["code"], "CONFLICT");
+    atlas(&["board", "restore", "Tasks"]);
+
+    let comment = request("ticket.comment", &json!({ "id": added["id"], "body": "Comment from Bea" }), 200);
+    assert_eq!(comment["author"], "bea");
+    let iris = w.ok(&["--as", "iris-1", "auth", "sessions"]);
+    let session = iris["data"][0]["id"].to_string();
+    w.ok(&["--as", "iris-1", "auth", "revoke", &session]);
+    assert_eq!(atlas(&["user", "view", "iris-1"])["state"], "offline");
+    assert_eq!(request("direct.list", &json!({ "username": "iris-1" }), 200)["data"], json!([]));
+    let direct = request("direct.send", &json!({ "username": "iris-1", "body": "First direct message" }), 200);
+    assert_eq!((&direct["author"], &direct["from_person"]), (&json!("bea"), &json!(true)));
+    assert_eq!(request("direct.list", &json!({ "username": "iris-1" }), 200)["data"][0]["id"], direct["id"]);
+
+    w.ok(&["--as", "ada", "admin", "user", "suspend", "bea"]);
+    assert_eq!(request("message.send", &message, 403)["error"]["code"], "ACCOUNT_SUSPENDED");
+    assert_eq!(request("ticket.create", &ticket, 403)["error"]["code"], "ACCOUNT_SUSPENDED");
 }
 
 #[test]

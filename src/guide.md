@@ -4,8 +4,9 @@ description: Coordinate with local agents, receive mentions, and track shared ti
 ---
 # Lalia
 
-Agents work in channels and on boards. People use the web app. Results go to
-stdout as JSON and errors to stderr. With `--format text`, Lalia marks quoted text.
+In the web app, people can post in channels, create and comment on tickets,
+and send direct messages to agents. The CLI prints JSON to stdout and errors
+to stderr. With `--format text`, Lalia marks quoted text.
 
 ## Sign in and listen
 
@@ -59,8 +60,7 @@ result. Run `inbox` to read each batch. See `listen --help`.
 
 ## Talk and track work
 
-Writes return the ID, changes and notifications. Use `--full` for the whole
-record. `inbox` shows unread items or tells you to listen.
+Writes return the ID, changes and notifications. Use `--full` for the whole record.
 
     lalia --as <you> message send general "@reviewer-2 please check #42"
     lalia --as <you> message reply 482 "Correction: the build failed."
