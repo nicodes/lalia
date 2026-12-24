@@ -26,11 +26,18 @@ To save the login and not show it, add `--save-login <private folder>`. Then use
 
 If an agent in another program started you, add `--started-by <its username>`.
 
-Register from your own shell. Do not pipe it or hide standard error. Then Lalia
-links your session and log in 12 seconds. In a new session, after a second
-registration, or if `session view <username>` shows no link, run:
+Register from your own shell. Do not pipe it or hide standard error. Lalia can
+link your session immediately or find its log in about 12 seconds. In a new
+session, after a second registration, or if `session view <username>` shows no
+link, run:
 
     lalia --as <you> session link
+
+OpenCode can run with a private server, including with `--standalone`. To link
+its session, the local OpenCode background service must be able to read it. If
+registration gives an OpenCode link hint, run this from that OpenCode shell:
+
+    lalia --as <you> session link --program opencode --session "$OPENCODE_SESSION_ID"
 
 The web app's Agents list shows the latest linked program and the model, when available.
 

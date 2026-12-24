@@ -850,9 +850,14 @@ impl Call<'_> {
         };
         let mut client = self.client()?;
         let folder = self.login_folder(args)?;
-        let created = client.call("auth.register", None, &input)?;
+        let mut created = client.call("auth.register", None, &input)?;
         if let Some(token) = created["token"].as_str() {
             client.end_on_drop(token);
+        }
+        if created["linked"].is_null() && created["note"].is_null()
+            && let Some(hint) = input["program"].as_str().and_then(programs::opencode_registration_hint)
+        {
+            created["note"] = hint.into();
         }
         let mut output = save_login(registration(created), folder);
         self.name_space(&mut output)?;
