@@ -4,7 +4,7 @@ import { all, call, type Board, type Ticket, type TicketStatusFilter } from "./a
 import { live } from "./live";
 import { TagField, useTagFilter } from "./tags";
 import { Crews } from "./crew";
-import { ArchivedNote, Failure, Menu, TicketStatusLabel } from "./shared";
+import { ArchivedNote, Failure, Menu } from "./shared";
 import { shorts } from "./address";
 
 const linked = (prs: string[]) => `${prs.length === 1 ? "Pull request" : "Pull requests"} ${shorts(prs).join(", ")}`;
@@ -29,7 +29,7 @@ export function TicketCard(props: { ticket: Ticket; boardName?: string; tags?: R
     <li class="card">
       <A href={`/t/${ticket().id}`}>
         <Show when={props.boardName}><span class="card-board">{props.boardName}</span></Show>
-        <span class="number">#{ticket().id}</span> {ticket().title}<Show when={ticket().status === "closed"}> <TicketStatusLabel status="closed" /></Show>
+        <span class={`number ${ticket().status}`}>#{ticket().id}<span class="hidden">{ticket().status === "closed" ? " Closed" : " Open"}</span></span> {ticket().title}
       </A>
       <Show when={ticket().tags.length}>
         <p class="tags"><For each={ticket().tags}>{(tag) => (
