@@ -100,7 +100,7 @@ function Analytics(props: { allBoards?: boolean }) {
                 <div class="numbers" classList={{ old: !loaded.value() }} aria-busy={!loaded.value()}>
                   <Show when={!s().ticket_count}><p class="fine">{filtered() ? "No tickets match these filters." : props.allBoards ? "There are no tickets yet." : "This board has no tickets yet."}</p></Show>
                   <Show when={props.allBoards || s().ticket_count}>
-                    <Show when={s().ticket_count && (report()?.filters.agents || report()?.filters.models)}><p class="fine">All numbers are for the tickets that these {report()?.filters.agents ? "agents" : "models"} worked on. The times are for the whole ticket, also before it was assigned to them.</p></Show>
+                    <Show when={s().ticket_count && (report()?.filters.agents || report()?.filters.models)}><p class="fine">Ticket metrics cover tickets that these {report()?.filters.agents ? "agents" : "models"} worked on. The times cover the whole ticket, including time before assignment.</p></Show>
                     <ul class="tiles">
                       <Tile label="Created" count={s().summary.created} open={open} />
                       <Tile label="Closed" count={s().summary.finished} open={open} />
@@ -192,6 +192,7 @@ function Boards(props: { rows: BoardStatsRow[]; href: (id: number) => string; op
     <section>
       <h2>By board</h2>
       <Show when={props.rows.length} fallback={<p class="fine">There are no boards yet.</p>}>
+        <p class="fine">Times are medians, with the number of tickets beside them.</p>
         <div class="wide board-breakdown" role="region" aria-label="Board breakdown" tabIndex={0}>
           <table>
             <thead><tr>

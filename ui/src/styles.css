@@ -669,7 +669,8 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .analytics tbody th { font-weight: 550; }
 .analytics tbody th small { display: block; font-weight: 400; }
 .analytics tbody th a:hover { text-decoration: underline; }
-.analytics .board-breakdown tbody th { max-width: 13rem; white-space: normal; overflow-wrap: anywhere; }
+.analytics .board-breakdown thead th { white-space: nowrap; }
+.analytics .board-breakdown tbody th { min-width: 7rem; max-width: 13rem; white-space: normal; overflow-wrap: anywhere; }
 .analytics .drawn { width: 34%; min-width: 9rem; text-align: left; }
 .spread { position: relative; display: block; height: 10px; }
 .spread i { position: absolute; left: 0; }
