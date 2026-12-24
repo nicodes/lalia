@@ -687,9 +687,13 @@ figcaption { margin-bottom: 0.3rem; color: var(--soft); font-size: 0.85rem; }
 .shares { display: flex; gap: 2px; height: 10px; }
 .shares i { background: var(--chart); }
 .shares i:last-child { border-radius: 0 3px 3px 0; }
-:is(.shares i, .key).light { opacity: 0.4; }
 .analytics .tokens .drawn { width: 22%; }
 .analytics .tokens tbody th { max-width: min(22rem, 45vw); overflow: hidden; text-overflow: ellipsis; }
+.account-tokens .section-head button { flex: none; }
+.account-tokens table { table-layout: fixed; }
+.analytics .account-tokens tbody :is(th, td) { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.account-tokens td small { display: block; }
+.account-tokens > .link { justify-self: start; }
 .slowest { padding: 0.05rem 0.45rem; border-radius: 4px; background: var(--warn-wash); font-size: 0.78rem; font-weight: 500; }
 .number-link { padding: 0; border: 0; background: none; font: inherit; color: inherit; }
 .number-link:hover { color: var(--link); text-decoration: underline; }

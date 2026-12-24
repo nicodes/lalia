@@ -6,7 +6,7 @@ import { Spread, TimeChart } from "./charts";
 import { live } from "./live";
 import { attempt, Dialog, Failure, useSession } from "./shared";
 import { amount, analyticsHref, hourMarks, intervals, periods, span, tickets, type BoardStatsRow, type Count, type Duration, type Interval, type OpenTicket, type PeopleMetrics, type Stats } from "./stats";
-import { Tokens } from "./tokens";
+import { Tokens, UnattributedTokens } from "./tokens";
 import { TagField, useTagFilter } from "./tags";
 
 const PERIODS = [["", "All the time"], ["6h", "Last 6 hours"], ["24h", "Last 24 hours"], ["3", "Last 3 days"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]] as const;
@@ -17,7 +17,7 @@ const FEW = 5;
 type Open = (title: string, key: string) => void;
 type Operation = "board.stats" | "board.stats-all";
 interface Filters { board?: string; agents: string[] | null; models: string[] | null; tags: string[] | null; work_column?: string | null; review_column?: string | null }
-interface Report { stats: Stats; filters: Filters }
+interface Report { stats: Stats; filters: Filters; days: number }
 
 export const AnalyticsPage = () => <Analytics />;
 export const AllBoardsAnalyticsPage = () => <Analytics allBoards />;
@@ -45,7 +45,7 @@ function Analytics(props: { allBoards?: boolean }) {
     // An old address can ask for too many points, and the daemon may not know the zone. It says which it used.
     const other = (e: unknown) => { if (!(e instanceof ApiError) || e.code !== "INVALID_INPUT") throw e; };
     const stats = (query.each ? await ask(query.each, ZONE).catch(other) : undefined) ?? (await ask(null, ZONE).catch(other)) ?? await ask(null, null);
-    return { stats, filters: query.filters };
+    return { stats, filters: query.filters, days: query.days };
   }, (c) => (c.type === "ticket" || c.type === "board") && (props.allBoards || String(c.board_id) === boardId()));
   // The last numbers stay until the next ones are here, so that the page does not jump.
   const report = createMemo<Report | undefined>((before) => loaded.value() ?? (before?.filters.board === boardId() ? before : undefined));
@@ -129,7 +129,10 @@ function Analytics(props: { allBoards?: boolean }) {
                       <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
                     </Show>
                   </Show>
-                  <Show when={s().tokens}>{(t) => <Tokens tokens={t()} stats={s()} days={days()} agents={filters().agents} models={filters().models} tagged={!!filters().tags} by={search.tokens} onBy={(by) => setSearch({ tokens: by })} />}</Show>
+                  <Show when={s().tokens}>{(t) => <Tokens tokens={t()} stats={s()} by={search.tokens} onBy={(by) => setSearch({ tokens: by })} />}</Show>
+                  <Show when={!filters().tags && `${boardId() ?? "portfolio"}:${days()}`} keyed>
+                    {(_scope) => <UnattributedTokens stats={s()} days={days()} ready={report()?.days === days()} agents={filters().agents} models={filters().models} />}
+                  </Show>
                 </div>
               )}
             </Show>

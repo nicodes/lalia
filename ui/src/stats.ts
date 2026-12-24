@@ -10,6 +10,12 @@ export interface TokenStats {
 }
 /** What no report covers. `tokens` is null if Lalia cannot read the session, and `note` says why the number is too low. */
 export interface Unreported { username: string; model: string | null; state: "ok" | "unavailable"; tokens: Pick<TokenSum, "total" | "input" | "output" | "cached"> | null; note?: string | null }
+export interface Unattributed {
+  scope: "board_participants" | "portfolio_participants";
+  since: string | null;
+  until: string;
+  agents: Unreported[];
+}
 export interface Bucket { since: string; until: string; tokens?: number; created: Count; finished: Count | null; open: Count; rework_tickets?: Count; columns: { column_key: string; occupancy: Count }[] }
 export interface StatsColumn { key: string; id: number | null; board_id?: number; name: string; position: number | null; finished: boolean | null; aliases: string[]; time_in_column: Duration; waiting: Duration }
 export interface BoardStatsRow { id: number; name: string; archived_at: string | null; ticket_count: number; summary: Summary; tokens: TokenSum }
