@@ -22,7 +22,7 @@ export function AllBoardsPage() {
 
   return (
     <>
-      <header class="bar">
+      <header class="bar all-boards-bar">
         <h1>All boards tickets</h1>
         <p>Active and archived boards</p>
         <A class="bar-link" href="/analytics">All boards analytics</A>
