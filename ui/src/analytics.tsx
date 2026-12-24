@@ -1,11 +1,11 @@
-/** How the work on one board goes: the flow, the time in each column, and the agents side by side. */
-import { A, useParams, useSearchParams } from "@solidjs/router";
+/** How work goes on one board or across all boards. */
+import { A, useLocation, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { ApiError, call, type Board, type Ticket } from "./api";
 import { Spread, TimeChart } from "./charts";
 import { live } from "./live";
 import { attempt, Dialog, Failure, useSession } from "./shared";
-import { hourMarks, intervals, periods, span, tickets, type Count, type Duration, type Interval, type OpenTicket, type PeopleMetrics, type Stats } from "./stats";
+import { amount, analyticsHref, hourMarks, intervals, periods, span, tickets, type BoardStatsRow, type Count, type Duration, type Interval, type OpenTicket, type PeopleMetrics, type Stats } from "./stats";
 import { Tokens } from "./tokens";
 import { TagField, useTagFilter } from "./tags";
 
@@ -15,56 +15,80 @@ const ROWS = 10;
 /** With fewer tickets, "9 of 10" says nothing. */
 const FEW = 5;
 type Open = (title: string, key: string) => void;
+type Operation = "board.stats" | "board.stats-all";
+interface Filters { board?: string; agents: string[] | null; models: string[] | null; tags: string[] | null; work_column?: string | null; review_column?: string | null }
+interface Report { stats: Stats; filters: Filters }
 
-export function AnalyticsPage() {
+export const AnalyticsPage = () => <Analytics />;
+export const AllBoardsAnalyticsPage = () => <Analytics allBoards />;
+
+function Analytics(props: { allBoards?: boolean }) {
   const params = useParams<{ id: string }>();
+  const location = useLocation();
   const { users } = useSession();
   const [search, setSearch] = useSearchParams<{ days?: string; each?: string; agents?: string; models?: string; work?: string; review?: string; by?: string; tokens?: string }>();
   const tags = useTagFilter();
-  const board = live(() => params.id, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === params.id);
+  const boardId = () => props.allBoards ? undefined : params.id;
+  const operation = (): Operation => props.allBoards ? "board.stats-all" : "board.stats";
+  const board = live(boardId, (id) => call<Board>("board.view", { board: id }), (c) => c.type === "board" && String(c.board_id) === boardId());
   const listed = (text?: string) => (text ? text.split(",").filter(Boolean) : []);
-  const filters = createMemo(() => ({
-    board: params.id, agents: listed(search.agents).length ? listed(search.agents) : null, models: listed(search.models).length ? listed(search.models) : null,
-    tags: tags.chosen().length ? tags.chosen() : null, work_column: search.work || null, review_column: search.review || null,
+  const filters = createMemo<Filters>(() => ({
+    agents: listed(search.agents).length ? listed(search.agents) : null, models: listed(search.models).length ? listed(search.models) : null,
+    tags: tags.chosen().length ? tags.chosen() : null,
+    ...(props.allBoards ? {} : { board: boardId(), work_column: search.work || null, review_column: search.review || null }),
   }));
   /** The length of the period in days. */
   const days = () => (/^\d+h$/.test(search.days ?? "") ? parseInt(search.days!) / 24 : Number(search.days) || 0);
-  const count = async () => {
-    const since = days() ? new Date(Date.now() - days() * 86_400_000).toISOString() : null;
-    const ask = (interval: string | null, timezone: string | null) => call<Stats>("board.stats", { ...filters(), since, interval, timezone, full: true });
+  const loaded = live(() => ({ filters: filters(), days: days(), each: search.each }), async (query): Promise<Report> => {
+    const since = query.days ? new Date(Date.now() - query.days * 86_400_000).toISOString() : null;
+    const ask = (interval: string | null, timezone: string | null) => call<Stats>(operation(), { ...query.filters, since, interval, timezone, full: true });
     // An old address can ask for too many points, and the daemon may not know the zone. It says which it used.
     const other = (e: unknown) => { if (!(e instanceof ApiError) || e.code !== "INVALID_INPUT") throw e; };
-    return (search.each ? await ask(search.each, ZONE).catch(other) : undefined) ?? (await ask(null, ZONE).catch(other)) ?? ask(null, null);
-  };
-  const loaded = live(() => JSON.stringify({ ...filters(), days: days(), each: search.each }), count,
-    (c) => (c.type === "ticket" || c.type === "board") && String(c.board_id) === params.id);
+    const stats = (query.each ? await ask(query.each, ZONE).catch(other) : undefined) ?? (await ask(null, ZONE).catch(other)) ?? await ask(null, null);
+    return { stats, filters: query.filters };
+  }, (c) => (c.type === "ticket" || c.type === "board") && (props.allBoards || String(c.board_id) === boardId()));
   // The last numbers stay until the next ones are here, so that the page does not jump.
-  const stats = createMemo<Stats | undefined>((before) => loaded.value() ?? (before && String(before.board_id) === params.id ? before : undefined));
+  const report = createMemo<Report | undefined>((before) => loaded.value() ?? (before?.filters.board === boardId() ? before : undefined));
+  const stats = () => report()?.stats;
   // Hours go by also when nothing happens.
   const ticking = setInterval(() => document.visibilityState === "visible" && stats()?.bucket === "hour" && void loaded.refresh(), 60_000);
   onCleanup(() => clearInterval(ticking));
   const [behind, setBehind] = createSignal<{ title: string; key: string; scope: object }>();
   /** A key counts the points of one answer, so the question about it repeats what gave that answer. */
   const open: Open = (title, key) => {
-    const { since, until, bucket, timezone } = stats()!;
-    setBehind({ title, key, scope: { ...filters(), since, until, interval: bucket === "year" ? null : bucket, timezone } });
+    const answer = report();
+    if (!answer) return;
+    const { since, until, bucket, timezone } = answer.stats;
+    setBehind({ title, key, scope: { ...answer.filters, since, until, interval: bucket === "year" ? null : bucket, timezone, full: true } });
   };
   const agents = () => users().filter((u) => u.kind === "agent").map((u) => u.username).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const models = () => [...new Set(users().map((u) => u.model).filter(Boolean) as string[])].sort();
-  const column = (key: string) => stats()?.columns.find((c) => c.key === key)?.name ?? "";
+  const columnNames = createMemo(() => {
+    const boards = new Map(stats()?.boards?.map((b) => [b.id, b.name]));
+    return new Map(stats()?.columns.map((c) => {
+      const board = c.board_id === undefined ? undefined : boards.get(c.board_id);
+      return [c.key, board ? `${board} · ${c.name}` : c.name];
+    }));
+  });
+  const column = (key: string) => columnNames().get(key) ?? "";
   /** The choices in the address that name a column which is no longer there. */
   const gone = () => (board.value() ? (["work", "review"] as const).filter((name) => search[name] && !board.value()!.columns.some((c) => String(c.id) === search[name])) : []);
   const filtered = () => !!(days() || filters().agents || filters().models || filters().tags);
 
   return (
     <Show when={!board.error()} fallback={<Failure error={board.error()!} what="board" retry={board.refresh} />}>
-      <header class="bar"><h1><A href={`/b/${params.id}`}>{board.value()?.name}</A></h1><p>Analytics</p></header>
+      <header class="bar analytics-bar">
+        <h1><Show when={!props.allBoards} fallback="All boards"><A href={`/b/${boardId()}`}>{board.value()?.name}</A></Show></h1>
+        <p>Analytics</p>
+        <Show when={!props.allBoards}><A class="bar-link" href={analyticsHref("/analytics", location.search)}>All boards analytics</A></Show>
+      </header>
       <div class="scroll analytics">
+        <Show when={props.allBoards}><p class="fine archive-scope">Includes active and archived boards.</p></Show>
         <div class="create" role="group" aria-label="Filters">
           <select aria-label="Period" onChange={(e) => setSearch({ days: e.currentTarget.value || undefined, each: undefined })}><For each={PERIODS}>{([value, text]) => <option value={value} selected={value === (search.days ?? "")}>{text}</option>}</For></select>
           <Pick label="agents" all={agents()} chosen={listed(search.agents)} onChange={(names) => setSearch({ agents: names.join(",") || undefined })} />
           <Pick label="models" all={models()} chosen={listed(search.models)} onChange={(names) => setSearch({ models: names.join(",") || undefined })} />
-          <TagField label="Filter by tag" board={params.id} chosen={tags.chosen()} onChange={tags.choose} />
+          <TagField label="Filter by tag" board={boardId()} chosen={tags.chosen()} onChange={tags.choose} />
         </div>
         <Show when={!gone().length} fallback={<div class="notice">This address refers to a column that is no longer on the board. <button class="link" onClick={() => setSearch(Object.fromEntries(gone().map((name) => [name, undefined])))}>Show the numbers without it</button></div>}>
           <Show when={!loaded.error() || stats()} fallback={<Failure error={loaded.error()!} what="page" retry={loaded.refresh} />}>
@@ -72,9 +96,9 @@ export function AnalyticsPage() {
             <Show when={stats()} fallback={<p class="fine">Counting</p>}>
               {(s) => (
                 <div class="numbers" classList={{ old: !loaded.value() }} aria-busy={!loaded.value()}>
-                  <Show when={!s().ticket_count}><p class="fine">{filtered() ? "No tickets match these filters." : "This board has no tickets yet."}</p></Show>
-                  <Show when={s().ticket_count}>
-                    <Show when={filters().agents || filters().models}><p class="fine">All numbers are for the tickets that these {filters().agents ? "agents" : "models"} worked on. The times are for the whole ticket, also before it was assigned to them.</p></Show>
+                  <Show when={!s().ticket_count}><p class="fine">{filtered() ? "No tickets match these filters." : props.allBoards ? "There are no tickets yet." : "This board has no tickets yet."}</p></Show>
+                  <Show when={props.allBoards || s().ticket_count}>
+                    <Show when={s().ticket_count && (report()?.filters.agents || report()?.filters.models)}><p class="fine">All numbers are for the tickets that these {report()?.filters.agents ? "agents" : "models"} worked on. The times are for the whole ticket, also before it was assigned to them.</p></Show>
                     <ul class="tiles">
                       <Tile label="Created" count={s().summary.created} open={open} />
                       <Tile label="Closed" count={s().summary.finished} open={open} />
@@ -83,9 +107,12 @@ export function AnalyticsPage() {
                       <Tile label="From creation to closure" time={s().summary.creation_to_finished} open={open} />
                       <Tile label={`From ${s().work_column_id ? `the first ${board.value()?.columns.find((c) => c.id === s().work_column_id)?.name ?? "work column"}` : "the first assignment"} to closure`} time={s().summary.work_start_to_finished} open={open} />
                     </ul>
+                  </Show>
+                  <Show when={s().boards}>{(boards) => <Boards rows={boards()} href={(id) => analyticsHref(`/b/${id}/analytics`, location.search)} open={open} />}</Show>
 
+                  <Show when={s().ticket_count}>
                     <Flow stats={s()} column={column} open={open} onEach={(each) => setSearch({ each })} />
-                    <ColumnTimes stats={s()} open={open} />
+                    <ColumnTimes stats={s()} column={column} open={open} />
 
                     <section>
                       <h2>Open tickets</h2>
@@ -95,8 +122,10 @@ export function AnalyticsPage() {
                       </div>
                     </section>
 
-                    <People stats={s()} by={search.by} onBy={(by) => setSearch({ by })} open={open} columns={board.value()?.columns ?? []} work={search.work} review={search.review} onColumn={(name, id) => setSearch({ [name]: id || undefined })} />
-                    <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
+                    <Show when={!props.allBoards}>
+                      <People stats={s()} by={search.by} onBy={(by) => setSearch({ by })} open={open} columns={board.value()?.columns ?? []} work={search.work} review={search.review} onColumn={(name, id) => setSearch({ [name]: id || undefined })} />
+                      <Tags stats={s()} open={open} choose={(tag) => tags.choose([tag])} />
+                    </Show>
                   </Show>
                   <Show when={s().tokens}>{(t) => <Tokens tokens={t()} stats={s()} days={days()} agents={filters().agents} models={filters().models} tagged={!!filters().tags} by={search.tokens} onBy={(by) => setSearch({ tokens: by })} />}</Show>
                 </div>
@@ -105,7 +134,7 @@ export function AnalyticsPage() {
           </Show>
         </Show>
       </div>
-      <Show when={behind()}>{(b) => <Behind title={b().title} metric={b().key} scope={b().scope} onClose={() => setBehind(undefined)} />}</Show>
+      <Show when={behind()}>{(b) => <Behind title={b().title} metric={b().key} operation={operation()} scope={b().scope} onClose={() => setBehind(undefined)} />}</Show>
     </Show>
   );
 }
@@ -156,6 +185,39 @@ function Tile(props: { label: string; count?: Count | null; time?: Duration | nu
   return <li><Show when={key()} fallback={<div>{inside()}</div>}>{(k) => <button title="Show these tickets" onClick={() => props.open(props.label, k())}>{inside()}</button>}</Show></li>;
 }
 
+function Boards(props: { rows: BoardStatsRow[]; href: (id: number) => string; open: Open }) {
+  return (
+    <section>
+      <h2>By board</h2>
+      <Show when={props.rows.length} fallback={<p class="fine">There are no boards yet.</p>}>
+        <div class="wide board-breakdown" role="region" aria-label="Board breakdown" tabIndex={0}>
+          <table>
+            <thead><tr>
+              <th scope="col">Board</th><th scope="col">Created</th><th scope="col">Closed</th><th scope="col">Open now</th><th scope="col">Went back</th>
+              <th scope="col">Creation to closure</th><th scope="col">First assignment to closure</th><th scope="col">Reported tokens</th>
+            </tr></thead>
+            <tbody><For each={props.rows}>{(board) => (
+              <tr>
+                <th scope="row">
+                  <A href={props.href(board.id)}>{board.name}</A>
+                  <Show when={board.archived_at}><small>Archived</small></Show>
+                </th>
+                <td><Amount title={`Created, ${board.name}`} of={board.summary.created} open={props.open} /></td>
+                <td><Amount title={`Closed, ${board.name}`} of={board.summary.finished} open={props.open} /></td>
+                <td><Amount title={`Open now, ${board.name}`} of={board.summary.open} open={props.open} /></td>
+                <td><Amount title={`Went back, ${board.name}`} of={board.summary.rework_tickets} open={props.open} /></td>
+                <td><Median title={`Creation to closure, ${board.name}`} of={board.summary.creation_to_finished} open={props.open} /></td>
+                <td><Median title={`First assignment to closure, ${board.name}`} of={board.summary.work_start_to_finished} open={props.open} /></td>
+                <td title={board.tokens.total.toLocaleString()}>{amount(board.tokens.total)}</td>
+              </tr>
+            )}</For></tbody>
+          </table>
+        </div>
+      </Show>
+    </section>
+  );
+}
+
 function Flow(props: { stats: Stats; column: (key: string) => string; open: Open; onEach: (each?: Interval) => void }) {
   const [at, setAt] = createSignal<number>();
   const series = () => props.stats.series;
@@ -163,10 +225,12 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
   const marks = () => (props.stats.bucket === "hour" ? (most: number) => hourMarks(props.stats, most) : undefined);
   const choices = () => { const those: Stats["bucket"][] = intervals((Date.parse(props.stats.until) - Date.parse(props.stats.since)) / 1000); return those.includes(props.stats.bucket) ? those : [...those, props.stats.bucket]; };
   const each = () => props.stats.bucket;
-  const keys = createMemo(() => props.stats.columns.filter((c) => series().some((b) => b.columns.some((o) => o.column_key === c.key && o.occupancy.count))).map((c) => c.key));
-  const inside = (key: string) => series().map((b) => b.columns.find((o) => o.column_key === key)?.occupancy.count ?? 0);
-  const workflow = () => keys().filter((k) => !props.stats.columns.find((c) => c.key === k)!.finished);
-  const most = createMemo(() => Math.max(1, ...workflow().flatMap(inside)));
+  const rework = () => !!props.stats.boards;
+  const occupancy = createMemo(() => series().map((b) => new Map(b.columns.map((o) => [o.column_key, o.occupancy]))));
+  const inside = (key: string) => occupancy().map((b) => b.get(key)?.count ?? 0);
+  const used = createMemo(() => props.stats.columns.filter((c) => occupancy().some((b) => b.get(c.key)?.count)));
+  const workflow = () => used().filter((c) => !c.finished).map((c) => c.key);
+  const most = createMemo(() => workflow().reduce((max, key) => Math.max(max, ...inside(key)), 1));
   return (
     <section>
       <div class="section-head">
@@ -177,7 +241,7 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
       </div>
       <Show when={series().length > 1} fallback={<p class="fine">{series().length ? `All of this is from one ${each()}. A trend needs at least two.` : `Only ${tickets(props.stats.ticket_count)}. A trend needs at least ${tickets(props.stats.min_trend_tickets)}.`}</p>}>
         <div class="pair">
-          <figure>
+          <figure classList={{ "flow-activity": rework() }}>
             <figcaption>Tickets <i class="key" />created and <i class="key second" />closed each {each()}</figcaption>
             <TimeChart label={`Tickets created and closed each ${each()}`} periods={names()} marks={marks()} height={190} at={at()} onAt={setAt}
               series={[{ name: "created", as: "bars", values: series().map((b) => b.created.count) }, { name: "closed", as: "bars", second: true, values: series().map((b) => b.finished?.count ?? 0) }]} />
@@ -186,6 +250,13 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
             <figcaption>Open tickets at the end of each {each()}</figcaption>
             <TimeChart label={`Open tickets at the end of each ${each()}`} periods={names()} marks={marks()} height={190} at={at()} onAt={setAt} series={[{ name: "open", as: "area", values: series().map((b) => b.open.count) }]} />
           </figure>
+          <Show when={rework()}>
+            <figure>
+              <figcaption>Tickets that went back each {each()}</figcaption>
+              <TimeChart label={`Tickets that went back each ${each()}`} periods={names()} marks={marks()} height={190} at={at()} onAt={setAt}
+                series={[{ name: "went back", as: "bars", values: series().map((b) => b.rework_tickets?.count ?? 0) }]} />
+            </figure>
+          </Show>
         </div>
         <Show when={workflow().length}>
           <h3>Open tickets in each column at the end of each {each()}</h3>
@@ -196,14 +267,15 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
         <details class="quiet-fold">
           <summary>The same numbers as a table</summary>
           <div class="wide"><table>
-            <thead><tr><th scope="col">{each()[0]!.toUpperCase() + each().slice(1)}<Show when={props.stats.timezone !== ZONE}> ({props.stats.timezone})</Show></th><th scope="col">Created</th><th scope="col">Closed</th><th scope="col">Open</th><For each={keys()}>{(k) => <th scope="col">{props.column(k)}</th>}</For></tr></thead>
+            <thead><tr><th scope="col">{each()[0]!.toUpperCase() + each().slice(1)}<Show when={props.stats.timezone !== ZONE}> ({props.stats.timezone})</Show></th><th scope="col">Created</th><th scope="col">Closed</th><th scope="col">Open</th><Show when={rework()}><th scope="col">Went back</th></Show><For each={used()}>{(c) => <th scope="col">{props.column(c.key)}</th>}</For></tr></thead>
             <tbody><For each={series()}>{(b, i) => (
               <tr>
                 <th scope="row">{names()[i()]}</th>
                 <td><Amount title={`Created, ${names()[i()]}`} of={b.created} open={props.open} /></td>
                 <td><Amount title={`Closed, ${names()[i()]}`} of={b.finished} open={props.open} /></td>
                 <td><Amount title={`Open, ${names()[i()]}`} of={b.open} open={props.open} /></td>
-                <For each={keys()}>{(k) => <td><Amount title={`${props.column(k)}, ${names()[i()]}`} of={b.columns.find((o) => o.column_key === k)?.occupancy} open={props.open} /></td>}</For>
+                <Show when={rework()}><td><Amount title={`Went back, ${names()[i()]}`} of={b.rework_tickets} open={props.open} /></td></Show>
+                <For each={used()}>{(c) => <td><Amount title={`${props.column(c.key)}, ${names()[i()]}`} of={occupancy()[i()]?.get(c.key)} open={props.open} /></td>}</For>
               </tr>
             )}</For></tbody>
           </table></div>
@@ -213,7 +285,7 @@ function Flow(props: { stats: Stats; column: (key: string) => string; open: Open
   );
 }
 
-function ColumnTimes(props: { stats: Stats; open: Open }) {
+function ColumnTimes(props: { stats: Stats; column: (key: string) => string; open: Open }) {
   // Legacy closure columns are only for historical occupancy.
   const shown = () => props.stats.columns.filter((c) => !c.finished && (c.time_in_column.samples || c.waiting.samples || c.id !== null));
   const scale = createMemo(() => Math.max(1, ...shown().map((c) => c.time_in_column.p90_seconds ?? 0)));
@@ -225,16 +297,16 @@ function ColumnTimes(props: { stats: Stats; open: Open }) {
         <thead><tr><th scope="col">Column</th><th scope="col" class="drawn"><i class="key" />Median <i class="key reach" />9 of 10</th><th scope="col">Median</th><th scope="col">9 of 10 within</th><th scope="col">Longest</th><th scope="col">Tickets</th><th scope="col">Open now</th><th scope="col">So far, median</th></tr></thead>
         <tbody><For each={shown()}>{(c) => (
           <tr>
-            <th scope="row">{c.name}<Show when={c.key === props.stats.bottleneck_column_key}> <span class="slowest" title="It has the highest median of the columns with at least 5 tickets">slowest</span></Show><Show when={c.aliases.length}><small>before: {c.aliases.join(", ")}</small></Show><Show when={c.id === null}><small>not on the board now</small></Show></th>
+            <th scope="row">{props.column(c.key)}<Show when={c.key === props.stats.bottleneck_column_key}> <span class="slowest" title="It has the highest median of the columns with at least 5 tickets">slowest</span></Show><Show when={c.aliases.length}><small>before: {c.aliases.join(", ")}</small></Show><Show when={c.id === null}><small>not on the board now</small></Show></th>
             <td class="drawn"><Spread median={c.time_in_column.median_seconds} most={c.time_in_column.p90_seconds} scale={scale()} /></td>
             <td>{span(c.time_in_column.median_seconds)}</td><td>{span(c.time_in_column.p90_seconds)}</td><td>{span(c.time_in_column.max_seconds)}</td>
-            <td><Amount title={`Left ${c.name}`} of={{ count: c.time_in_column.tickets, tickets: c.time_in_column.tickets, key: c.time_in_column.key }} open={props.open} /></td>
-            <td><Amount title={`In ${c.name} now`} of={{ count: c.waiting.tickets, tickets: c.waiting.tickets, key: c.waiting.key }} open={props.open} /></td>
+            <td><Amount title={`Left ${props.column(c.key)}`} of={{ count: c.time_in_column.tickets, tickets: c.time_in_column.tickets, key: c.time_in_column.key }} open={props.open} /></td>
+            <td><Amount title={`In ${props.column(c.key)} now`} of={{ count: c.waiting.tickets, tickets: c.waiting.tickets, key: c.waiting.key }} open={props.open} /></td>
             <td>{span(c.waiting.median_seconds)}</td>
           </tr>
         )}</For></tbody>
       </table></div>
-      <Show when={props.stats.unmapped_columns.length}><p class="fine">These historical columns have their own rows. {props.stats.unmapped_columns.join(", ")}.</p></Show>
+      <Show when={!props.stats.boards && props.stats.unmapped_columns.length}><p class="fine">These historical columns have their own rows. {props.stats.unmapped_columns.join(", ")}.</p></Show>
     </section>
   );
 }
@@ -345,14 +417,14 @@ function Tags(props: { stats: Stats; open: Open; choose: (tag: string) => void }
 }
 
 /** The tickets behind one number, asked for with the same filters and the same end. */
-function Behind(props: { title: string; metric: string; scope: object; onClose: () => void }): JSX.Element {
+function Behind(props: { title: string; metric: string; operation: Operation; scope: object; onClose: () => void }): JSX.Element {
   const [ids, setIds] = createSignal<number[]>([]);
   const [next, setNext] = createSignal<number | null>(null);
   const [reading, setReading] = createSignal(false);
   const read = async (after: number | null) => {
     setReading(true);
     try {
-      const page = await call<{ data: number[]; next_after_id: number | null }>("board.stats", { ...props.scope, drilldown: props.metric, after_id: after, limit: 25 });
+      const page = await call<{ data: number[]; next_after_id: number | null }>(props.operation, { ...props.scope, drilldown: props.metric, after_id: after, limit: 25 });
       setIds((now) => [...now, ...page.data]);
       setNext(page.next_after_id);
       return true;

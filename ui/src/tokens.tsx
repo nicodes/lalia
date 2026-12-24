@@ -46,6 +46,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
   const names = createMemo(() => periods(props.stats));
   const each = () => props.stats.bucket;
   const spent = () => props.stats.series.map((b) => b.tokens ?? 0);
+  const showUnreported = () => props.stats.board_id !== null && !props.tagged;
 
   // Lalia reads the logs for this, which can take a while. So it is asked for apart, and only after a report or for another period.
   const [unreported, setUnreported] = createSignal<Unreported[]>();
@@ -60,9 +61,9 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
     } catch { if (mine === turn) { setUnreported(undefined); setFailed(true); } }
   };
   createEffect(on(() => `${props.stats.board_id} ${props.days}`, () => setUnreported(undefined)));
-  createEffect(on(() => [props.stats.board_id, props.days, props.tagged, JSON.stringify(props.tokens.sum)].join(" "), () => { if (!props.tagged) void count(); }));
-  /** Nobody knows the tag of work that no report covers. */
-  const missing = createMemo(() => (props.tagged ? undefined : unreported()?.filter((u) => (!props.agents || props.agents.includes(u.username)) && (!props.models || props.models.includes(u.model ?? "")))));
+  createEffect(on(() => [props.stats.board_id, props.days, props.tagged, JSON.stringify(props.tokens.sum)].join(" "), () => { if (showUnreported()) void count(); }));
+  /** Unreported work is known only for a single board, without a tag filter. */
+  const missing = createMemo(() => (showUnreported() ? unreported()?.filter((u) => (!props.agents || props.agents.includes(u.username)) && (!props.models || props.models.includes(u.model ?? ""))) : undefined));
   const unread = () => missing()?.filter((u) => u.state === "unavailable").length ?? 0;
   /** Nobody can be read, so the number is not 0 but not known. */
   const blind = () => unread() > 0 && unread() === missing()!.length;
@@ -110,7 +111,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
         <Tile label="Without a ticket" n={props.tokens.no_ticket.total} />
         <Tile label="Divided between tickets" n={props.tokens.sum.divided} />
         <Tile label="Self-reported" n={props.tokens.sum.self_reported}>numbers that Lalia did not count</Tile>
-        <Show when={!props.tagged}>
+        <Show when={showUnreported()}>
           <Tile label="Not reported" n={uncovered()}>
             <Show when={!failed()} fallback={<>It did not load. <button class="link" onClick={() => void count()}>Try again</button></>}>
               <Show when={missing()} fallback="Counting"><Show when={unread() || low()}>{blind() ? "Lalia cannot read these sessions" : low() ? "at least, because Lalia cannot read some sessions" : `without ${unread()} ${unread() === 1 ? "agent" : "agents"} that Lalia cannot read`}</Show></Show>
@@ -129,7 +130,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
       <Show when={about()}>{(text) => <p class="fine">{text()}</p>}</Show>
       <Show when={!empty() || rows().length}><div class="wide"><table>
         <thead><tr>
-          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col"><Show when={by() === "agents" && !props.tagged}><i class="key" /></Show>Tokens</th><Show when={by() === "agents" && !props.tagged}><th scope="col"><i class="key light" />Not reported</th></Show><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
+          <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col"><Show when={by() === "agents" && showUnreported()}><i class="key" /></Show>Tokens</th><Show when={by() === "agents" && showUnreported()}><th scope="col"><i class="key light" />Not reported</th></Show><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
           <Show when={by() === "models"}><th scope="col">Closed tickets</th><th scope="col">Median for each</th></Show>
           <th scope="col">Divided</th><th scope="col">Self-reported</th>
         </tr></thead>
@@ -137,7 +138,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
           <tr>
             <th scope="row">{r.name}<Show when={r.note}><small>{r.note}</small></Show></th>
             <td class="drawn"><span class="shares"><Show when={(r.tokens?.total ?? 0) > 0}><i style={{ width: part(r.tokens?.total) }} /></Show><Show when={r.missing?.tokens?.total}>{(n) => <i class="light" style={{ width: part(n()) }} />}</Show></span></td>
-            <td><Amount n={r.tokens?.total} /></td><Show when={by() === "agents" && !props.tagged}><td>{missed(r.missing)}</td></Show><td><Amount n={r.tokens?.input} /></td><td><Amount n={r.tokens?.output} /></td><td><Amount n={r.tokens?.cached} /></td>
+            <td><Amount n={r.tokens?.total} /></td><Show when={by() === "agents" && showUnreported()}><td>{missed(r.missing)}</td></Show><td><Amount n={r.tokens?.input} /></td><td><Amount n={r.tokens?.output} /></td><td><Amount n={r.tokens?.cached} /></td>
             <Show when={by() === "models"}><td>{r.finished}</td><td><Amount n={r.median} /></td></Show>
             <td><Amount n={r.tokens?.divided} /></td><td><Amount n={r.tokens?.self_reported} /></td>
           </tr>
