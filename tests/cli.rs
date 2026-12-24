@@ -2519,6 +2519,80 @@ fn ticket_status_keeps_links_and_uses_agent_workflow_permissions() {
 }
 
 #[test]
+fn ticket_list_can_include_archived_boards_for_a_person() {
+    let w = World::new("ticket-list-archived-boards");
+    w.ok(&["init", "ada"]);
+    w.ok(&["auth", "register", "bea", "--human"]);
+    w.team(&["atlas-1"]);
+    let atlas = |args: &[&str]| w.ok(&[&["--as", "atlas-1"][..], args].concat());
+    atlas(&["board", "create", "Current"]);
+    atlas(&["board", "create", "Stored", "--columns", "Intake,Filed"]);
+    for (board, title) in [
+        ("Current", "Current open"), ("Stored", "Stored open"),
+        ("Current", "Current closed"), ("Stored", "Stored closed"),
+        ("Current", "Current archived ticket"), ("Stored", "Stored archived ticket"),
+    ] {
+        atlas(&["ticket", "create", board, title]);
+    }
+    for id in ["3", "4"] {
+        atlas(&["ticket", "close", id]);
+    }
+    for id in ["5", "6"] {
+        atlas(&["ticket", "archive", id]);
+    }
+    atlas(&["board", "archive", "Stored"]);
+
+    let login = w.login("bea");
+    let (_, passcode) = login.split_once(':').unwrap();
+    let (status, credentials) = web(&w, "", "auth.login", &json!({ "username": "bea", "passcode": passcode }));
+    assert_eq!(status, 200);
+    assert_eq!(credentials["user"]["admin"], false);
+    let token = credentials["token"].as_str().unwrap();
+    let list = |args: Value| {
+        let (status, page) = web(&w, token, "ticket.list", &args);
+        assert_eq!(status, 200, "{page}");
+        page
+    };
+    let ids = |page: &Value| page["data"].as_array().unwrap().iter()
+        .map(|ticket| ticket["id"].as_u64().unwrap()).collect::<Vec<_>>();
+
+    assert_eq!(ids(&list(json!({}))), [1, 3]);
+    assert_eq!(ids(&list(json!({ "include_archived_boards": false }))), [1, 3]);
+    assert_eq!(ids(&list(json!({ "include_archived_boards": true, "status": "open" }))), [1, 2]);
+    assert_eq!(ids(&list(json!({ "include_archived_boards": true, "status": "closed" }))), [3, 4]);
+    assert_eq!(ids(&list(json!({ "archived": true }))), [5, 6]);
+    assert_eq!(ids(&list(json!({ "include_archived_boards": true, "archived": true }))), [5, 6]);
+    assert_eq!(ids(&list(json!({ "board": "Current", "include_archived_boards": true }))), [1, 3]);
+    assert_eq!(ids(&list(json!({ "board": "Stored" }))), [2, 4]);
+    assert_eq!(ids(&list(json!({ "board": "Stored", "include_archived_boards": true }))), [2, 4]);
+
+    let first = list(json!({ "include_archived_boards": true, "status": "all", "limit": 2 }));
+    assert_eq!(ids(&first), [1, 2]);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = list(json!({ "include_archived_boards": true, "status": "all", "limit": 2, "cursor": cursor }));
+    assert_eq!(ids(&second), [3, 4]);
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(web(&w, token, "ticket.list", &json!({ "status": "all", "cursor": cursor })).0, 400);
+    assert_eq!(web(&w, "", "ticket.list", &json!({ "include_archived_boards": true })).0, 401);
+
+    let listed = &first["data"][1];
+    let (status, opened) = web(&w, token, "ticket.view", &json!({ "id": listed["id"] }));
+    assert_eq!(status, 200);
+    assert_ne!(listed["board_id"], first["data"][0]["board_id"]);
+    assert_eq!(listed["board"], "Stored");
+    assert_eq!(listed["column"], "Intake");
+    assert_eq!(listed["board_id"], opened["board_id"]);
+    assert_eq!(listed["column_id"], opened["column_id"]);
+    assert!(listed["board_archived_at"].is_string());
+    assert!(listed["archived_at"].is_null());
+
+    let cli = atlas(&["ticket", "list", "--include-archived-boards", "--status", "open"]);
+    assert_eq!(ids(&cli), [1, 2]);
+    let link = cli["data"][1]["url"].as_str().unwrap();
+    assert_eq!(atlas(&["open", link])["item"]["id"], listed["id"]);
+}
+
+#[test]
 fn people_receive_mentions_and_can_reply_in_the_web_app() {
     let w = World::new("person-inbox");
     w.ok(&["init", "ada"]);

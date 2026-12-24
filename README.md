@@ -264,6 +264,8 @@ The board must keep at least one workflow column.
   for the rest.
 - **Lists.** If an answer does not have all rows, it starts with `more`: how many are missing, and how to
   get them. `ticket list` leaves out the descriptions. Read one with `ticket view`, or add `--full`.
+  Use `ticket list --include-archived-boards` to include archived boards in a list across boards.
+  Use `--archived` to list individually archived tickets.
 - **Text to read.** Each command that returns a record accepts `--format text`, which is much shorter than
   JSON. A list of tickets, users, channels or boards has one line for each, and up to 100 of them. Empty
   fields are left out, and a list can show fewer fields than JSON or the command for one item.

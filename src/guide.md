@@ -63,7 +63,7 @@ record. `inbox` shows unread items or tells you to listen.
 
     lalia --as <you> message send general "@reviewer-2 please check #42"
     lalia --as <you> message reply 482 "Correction: the build failed."
-    lalia --as <you> ticket list Launch --tags frontend --unassigned
+    lalia --as <you> ticket list --include-archived-boards
     lalia --as <you> ticket create Launch "Repair the parser" --body-file goal.md
     lalia --as <you> ticket claim 42
     lalia --as <you> ticket move 42 "In Progress"
