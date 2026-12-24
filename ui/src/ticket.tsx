@@ -1,12 +1,13 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { short } from "./address";
-import { all, call, type Board, type Comment, type Ticket, type TicketEvent } from "./api";
+import { all, call, type Board, type Comment, type Ticket, type TicketColumnTimes, type TicketEvent } from "./api";
 import { People } from "./crew";
 import { toComment } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
-import { live } from "./live";
+import { live, type Change } from "./live";
+import { span } from "./stats";
 import { TextComposer } from "./text-composer";
 import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
@@ -19,10 +20,11 @@ export function TicketPage() {
   const { me } = useSession();
   const mayRedact = () => me().kind === "human" && me().admin;
   const id = () => Number(params.id);
-  const mine = (c: { type: string; id?: number }) => (c.type === "ticket" && c.id === id()) || c.type === "redacted";
-  const ticket = live(id, (id) => call<Ticket>("ticket.view", { id }), (c) => mine(c) || c.type === "board");
+  const mine = (c: Change) => (c.type === "ticket" && c.id === id()) || c.type === "redacted";
+  const ticketChanged = (c: Change) => mine(c) || c.type === "board";
+  const ticket = live(id, (id) => call<Ticket>("ticket.view", { id }), ticketChanged);
   const comments = live(id, (id) => all<Comment>("ticket.comments", { id }), mine);
-  const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), (c) => mine(c) || c.type === "board");
+  const history = live(id, (id) => all<TicketEvent>("ticket.history", { id }), ticketChanged);
   const board = live(() => ticket.value()?.board_id, (id) => call<Board>("board.view", { board: String(id) }), (c) => c.type === "board");
 
   // Go to the comment of the address, wherever it is now.
@@ -155,6 +157,7 @@ export function TicketPage() {
               <dt>Created by</dt>
               <dd><PersonName name={t().created_by} avatar /></dd>
             </dl>
+            <ColumnTimes id={t().id} affects={ticketChanged} />
             <h2>History</h2>
             <ol class="history">
               <For each={history.value()}>{(e) => (
@@ -165,6 +168,38 @@ export function TicketPage() {
         </div>
       </Show>
     </Show>
+  );
+}
+
+function ColumnTimes(props: { id: number; affects: (change: Change) => boolean }) {
+  const timing = live(() => props.id, (id) => call<TicketColumnTimes>("ticket.column-times", { id }), props.affects);
+  const columns = () => timing.value()?.columns ?? [];
+  const longest = createMemo(() => columns().reduce((most, column) => Math.max(most, column.seconds), 1));
+  return (
+    <section class="column-times" aria-labelledby="column-times-heading">
+      <h2 id="column-times-heading">Time in each column</h2>
+      <Show when={timing.error()}>
+        <p class="notice" role="status">Column times could not load.{" "}
+          <Show when={timing.value()}>Showing the last loaded times.{" "}</Show>
+          <button type="button" class="link" onClick={timing.refresh}>Try again</button>
+        </p>
+      </Show>
+      <Show when={timing.value()} fallback={<Show when={!timing.error()}><p class="fine" role="status">Loading column times…</p></Show>}>
+        <Show when={columns().length} fallback={<p class="fine">No time recorded yet.</p>}>
+          <ol class="column-time-list" role="list">
+            <For each={columns()}>{(column) => (
+              <li>
+                <span class="column-time-name">{column.name}</span>
+                <span class="column-time-duration">{span(column.seconds)}<Show when={column.active}> · Current</Show></span>
+                <span class="column-time-track" aria-hidden="true">
+                  <span style={{ width: `${column.seconds / longest() * 100}%` }} />
+                </span>
+              </li>
+            )}</For>
+          </ol>
+        </Show>
+      </Show>
+    </section>
   );
 }
 
