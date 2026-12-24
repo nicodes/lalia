@@ -4,24 +4,23 @@ import { attempt, confirmed, load, save, type Draft } from "./drafts";
 
 const LOST = "Lalia did not confirm the send. Your text is still here to try again.";
 
-export function TextComposer<T>(props: {
-  draftKey: string;
-  label: string;
-  action: string;
+/** Keep a draft and its retry key until Lalia confirms the write. */
+export function createPostDraft<T>(id: string, props: {
   send: (text: string, key: string) => Promise<T>;
   onSent: (sent: T) => void;
-  onCancel?: () => void;
+  valid?: (text: string) => boolean;
+  lost?: string;
 }) {
-  const id = props.draftKey;
   const [draft, setDraft] = createSignal(load(localStorage, id));
   const [busy, setBusy] = createSignal(false);
   const [problem, setProblem] = createSignal("");
   const change = (next: Draft) => { setDraft(next); save(localStorage, id, next); };
   let present = true;
-  let field!: HTMLTextAreaElement;
   onCleanup(() => { present = false; });
-  onMount(() => { if (props.onCancel) field.focus(); });
-  const ready = () => !busy() && !!draft().text.trim();
+  const text = () => draft().text;
+  const edit = (text: string) => { change({ ...draft(), text }); setProblem(""); };
+  const ready = () => !busy() && (props.valid ? props.valid(text()) : !!text().trim());
+  const lost = props.lost ?? LOST;
 
   const send = async () => {
     if (!ready()) return;
@@ -34,7 +33,7 @@ export function TextComposer<T>(props: {
       const sent = await Promise.race([
         props.send(tried.text, tried.key),
         new Promise<never>((_, fail) => {
-          timer = setTimeout(() => fail(new ApiError("CONNECTION_FAILED", LOST)), 15_000);
+          timer = setTimeout(() => fail(new ApiError("CONNECTION_FAILED", lost)), 15_000);
         }),
       ]);
       const kept = load(localStorage, id);
@@ -44,19 +43,33 @@ export function TextComposer<T>(props: {
         props.onSent(sent);
       }
     } catch (e) {
-      setProblem(e instanceof ApiError && e.code === "CONNECTION_FAILED" ? LOST : e instanceof Error ? e.message : String(e));
+      setProblem(e instanceof ApiError && e.code === "CONNECTION_FAILED" ? lost : e instanceof Error ? e.message : String(e));
     } finally {
       clearTimeout(timer);
       setBusy(false);
     }
   };
+  return { text, edit, ready, send, busy, problem };
+}
+
+export function TextComposer<T>(props: {
+  draftKey: string;
+  label: string;
+  action: string;
+  send: (text: string, key: string) => Promise<T>;
+  onSent: (sent: T) => void;
+  onCancel?: () => void;
+}) {
+  const { text, edit, ready, send, busy, problem } = createPostDraft(props.draftKey, props);
+  let field!: HTMLTextAreaElement;
+  onMount(() => { if (props.onCancel) field.focus(); });
 
   return (
     <form class="text-composer" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <label>
         {props.label}
-        <textarea ref={field} rows={3} value={draft().text} readOnly={busy()}
-          onInput={(e) => { change({ ...draft(), text: e.currentTarget.value }); setProblem(""); }}
+        <textarea ref={field} rows={3} value={text()} readOnly={busy()}
+          onInput={(e) => edit(e.currentTarget.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); void send(); } }} />
       </label>
       <Show when={problem()}>{(error) => <p class="problem" role="alert">{error()}</p>}</Show>
