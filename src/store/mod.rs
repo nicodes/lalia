@@ -45,7 +45,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 31;
+const SCHEMA_VERSION: i64 = 32;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -285,6 +285,10 @@ fn handler(op: &str) -> Option<Handler> {
         "direct.list" => direct::list,
         "direct.chats" => direct::chats,
         "direct.read" => direct::read,
+        "direct.ask" => direct::questions::ask,
+        "direct.question" => direct::questions::view,
+        "direct.submit" => direct::questions::submit,
+        "direct.cancel" => direct::questions::cancel,
         "feedback.send" => feedback::send,
         "feedback.list" => feedback::list,
         "tokens.report" => tokens::report,
@@ -404,6 +408,9 @@ impl Store {
         }
         if version < 31 {
             ticket_status::migrate(&tx)?;
+        }
+        if version < 32 {
+            tx.execute_batch(include_str!("migrations/0032_direct_questions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -928,6 +935,11 @@ impl Ctx<'_> {
                 return Err(Error::new("IDEMPOTENCY_CONFLICT", format!("The key `{key}` was already used for a different `{op}` request. Use a new key.")));
             }
             let mut value: Value = serde_json::from_str(&result).map_err(internal)?;
+            if op == "direct.ask" {
+                // The live request can have a new answer, or its text may have been redacted.
+                let id = value["id"].as_i64().ok_or_else(|| internal("A question retry has no ID."))?;
+                return Ok((direct::questions::get(self, id)?.json()?, true));
+            }
             if value.get("content").is_some() {
                 match op {
                     "inbox.read" => value = json!({ "ids": [value["id"]], "marked": 0 }),
@@ -939,7 +951,8 @@ impl Ctx<'_> {
             return Ok((value, true));
         }
         let result = self.execute(args, run)?;
-        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, attachments::retry_snapshot(&result), self.now])?;
+        let snapshot = if op == "direct.ask" { json!({ "id": result["id"] }).to_string() } else { attachments::retry_snapshot(&result) };
+        self.tx.execute("INSERT INTO idempotency VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![self.me.id, op, key, request, snapshot, self.now])?;
         Ok((result, false))
     }
 

@@ -91,6 +91,11 @@ fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     if r.get(9)? {
         record["from_person"] = true.into();
     }
+    if record["source"]["kind"] == "direct" && record["from_person"] == true
+        && let Some(answer) = direct::questions::answer(ctx, record["source"]["id"].as_i64().unwrap_or_default())?
+    {
+        record["question_answer"] = answer;
+    }
     // Worked out now, so a correction after the notification counts too.
     let given = record["reasons"].as_array().into_iter().flatten().any(|reason| reason == "assignment" || reason == "review");
     let ticket = match record["source"]["kind"].as_str() {

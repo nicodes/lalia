@@ -315,7 +315,7 @@ fn run(root: &ArgMatches) -> Res<()> {
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
     if command.needs_web_app() && identity.human {
-        let message = if command.path == "direct send" {
+        let message = if command.path.starts_with("direct ") {
             "A person writes direct messages in the web app: run `lalia ui`. This command is for agents. Nothing was sent."
         } else {
             "People use their inbox and post replies in the web app. Run `lalia ui`."
@@ -479,8 +479,13 @@ impl Call<'_> {
                 if p.positional && p.kind == Kind::Text && let Some(name) = option_name(text) {
                     return Err(if sends_feedback() { feedback_usage() } else { no_option(&format!("--{name}")) });
                 }
-                let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
-                add(p.name, number.map_or(json!(text), Value::from))?;
+                let value = if matches!(p.kind, Kind::JsonList(..)) {
+                    serde_json::from_str(text).map_err(|e| invalid(format!("`{}` needs a JSON array: {e}.", p.name)))?
+                } else {
+                    let number = matches!(p.kind, Kind::Id | Kind::Int(..)).then(|| text.parse::<i64>().ok()).flatten();
+                    number.map_or(json!(text), Value::from)
+                };
+                add(p.name, value)?;
             }
         }
         if let (Some(path), Some(p)) = (self.has("body-file"), self.command.text_param()) {
@@ -618,6 +623,10 @@ impl Call<'_> {
     }
 
     fn expansion(&self, item: &mut Value, kind: &str) {
+        if kind == "notification" && let Some(id) = item["question_answer"]["request_id"].as_i64() {
+            item["command"] = format!("lalia direct question {id}").into();
+            return;
+        }
         if kind == "notification" && item["source"]["kind"] == "direct" {
             item["answer"] = format!("lalia direct send {} \"<text>\"", item["from"].as_str().unwrap_or_default()).into();
         }
