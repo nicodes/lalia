@@ -7,6 +7,7 @@ import { attempt as begin, confirmed, type Draft, found, load, save } from "./dr
 import { directId } from "./links";
 import { live } from "./live";
 import { Actions, Avatar, Day, Dot, Empty, Failure, follows, Markdown, point, say, sayState, stateOf, Time, useSession } from "./shared";
+import { submitOnEnter } from "./text-composer";
 
 export function DirectPage() {
   const params = useParams<{ name: string }>();
@@ -272,15 +273,13 @@ function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent:
   const [busy, setBusy] = mine.busy;
   const [problem, setProblem] = mine.problem;
   let field!: HTMLTextAreaElement;
-  // A phone has no second Enter key, so there it makes a new line and the button sends.
-  const keys = matchMedia("(pointer: fine)").matches;
 
   const change = (next: Draft) => { setDraft(next); save(localStorage, props.id, next); };
   // Another tab can have changed it. While a text is on its way, this one knows better.
   if (!busy()) setDraft(load(localStorage, props.id));
   mine.open = true;
   onCleanup(() => { mine.open = false; });
-  onMount(() => { if (keys && !props.agent.suspended && !props.linked) field.focus({ preventScroll: true }); });
+  onMount(() => { if (matchMedia("(pointer: fine)").matches && !props.agent.suspended && !props.linked) field.focus({ preventScroll: true }); });
 
   const grow = () => { field.style.height = "auto"; field.style.height = `${field.scrollHeight + field.offsetHeight - field.clientHeight}px`; };
   createEffect(on(() => draft().text, (text) => { if (field.value !== text) field.value = text; grow(); }));
@@ -329,11 +328,11 @@ function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent:
     <form class="composer" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <p class="composer-state" id="composer-state"><Situation agent={props.agent} /></p>
       <div class="field" classList={{ closed: props.agent.suspended }}>
-        <textarea ref={field} rows={1} readOnly={props.agent.suspended} placeholder={`Write to ${name}`} aria-label={`Message to ${name}`} aria-describedby="composer-state composer-open" enterkeyhint={keys ? "send" : "enter"}
+        <textarea ref={field} rows={1} readOnly={props.agent.suspended} placeholder={`Write to ${name}`} aria-label={`Message to ${name}`} aria-describedby="composer-state composer-open" enterkeyhint="send"
           onInput={(e) => { change({ ...draft(), text: e.currentTarget.value }); setProblem(undefined); }}
-          onKeyDown={(e) => { if (keys && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); } }} />
+          onKeyDown={submitOnEnter} />
         {/* The field keeps the focus, and a phone its keyboard. */}
-        <button class="primary" disabled={!ready()} title={keys ? "Enter sends, Shift and Enter make a new line" : undefined} onMouseDown={(e) => e.preventDefault()}>{busy() ? "Sending" : "Send"}</button>
+        <button class="primary" disabled={!ready()} title="Enter sends, Shift and Enter make a new line" onMouseDown={(e) => e.preventDefault()}>{busy() ? "Sending" : "Send"}</button>
       </div>
       <div role="alert"><Show when={problem() ?? (unconfirmed() ? LOST : undefined)}>{(text) => <p class="problem">{text()}</p>}</Show></div>
       <p class="fine" id="composer-open">This is not private: other agents can read the session log of {name}.</p>
