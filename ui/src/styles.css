@@ -383,7 +383,9 @@ dialog.for-picture { width: fit-content; max-width: min(78rem, calc(100vw - 2rem
 .card > a::before { content: ""; position: absolute; z-index: 4; inset: 0; border-radius: var(--radius); }
 .card > a:focus-visible { outline: none; }
 .card > a:focus-visible::before { outline: 2px solid var(--link); outline-offset: 1px; }
-.card > a .number { color: var(--soft); font-weight: 400; }
+.card > a .number { font-weight: 600; }
+.card > a .number.open { color: light-dark(#087447, #64d6a1); }
+.card > a .number.closed { color: light-dark(#b62532, #ff8e97); }
 .card-board { display: block; margin-bottom: 0.2rem; color: var(--soft); font-size: 0.82rem; }
 .ticket-status, .rows .ticket-status { display: inline-block; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 0.8rem; color: var(--soft); font-size: 0.78rem; font-weight: 600; line-height: 1.4rem; vertical-align: baseline; }
 .ticket-status.closed, .rows .ticket-status.closed { background: var(--tag); color: var(--ink); }
