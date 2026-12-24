@@ -329,22 +329,32 @@ mod tests {
         let first = call("ticket.create", json!({ "board": "First", "title": "Alpha", "assignee": "single,multi" }))["id"].clone();
         let second = call("ticket.create", json!({ "board": "Second", "title": "Beta", "assignee": "multi" }))["id"].clone();
 
-        w.answer("single", "single-report", 2, [10, 0, 100, 10], 1);
-        w.answer("multi", "multi-report", 3, [16, 0, 40, 4], 1);
-        w.link(single, "single", 1);
-        w.link(multi, "multi", 2);
-        w.report(&single_login, json!({ "tickets": [first] })).unwrap();
-        w.report(&multi_login, json!({ "tickets": [first, second], "shares": "75,25" })).unwrap();
+        for (user, name, minute) in [(single, "single", 1), (multi, "multi", 2), (outside, "outside", 1)] {
+            fs::File::create(w.log(name)).unwrap();
+            w.link(user, name, minute);
+        }
+        // Seed cached answers. Claude treats records older than a newly created log as copies.
+        let answer = |user, id: &str, minute, input, output, cached| {
+            let span = spans(&w.store.db(), user).unwrap().remove(0);
+            let mut cache = w.sessions.counted.lock().unwrap();
+            let count = cache.entry((span.program, span.session)).or_default();
+            count.has_numbers = true;
+            count.answers.insert(id.to_owned(), (w.at(minute), Tokens { input, output, cached }));
+        };
+
+        answer(single, "single-report", 2, 10, 10, 100);
+        answer(multi, "multi-report", 3, 16, 4, 40);
+        assert_eq!(w.report(&single_login, json!({ "tickets": [first] })).unwrap()["tokens"]["total"], 20);
+        assert_eq!(w.report(&multi_login, json!({ "tickets": [first, second], "shares": "75,25" })).unwrap()["tokens"]["total"], 20);
         w.report(&multi_login, json!({ "board": "Second", "input": 2 })).unwrap();
 
-        w.answer("single", "single-open", 5, [1, 0, 0, 2], 1);
-        w.answer("multi", "multi-open", 5, [20, 0, 200, 10], 1);
-        w.answer("multi", "multi-later", 6, [30, 0, 300, 10], 1);
-        w.answer("missing", "older", 0, [5, 0, 0, 0], 1);
+        answer(single, "single-open", 5, 1, 2, 0);
+        answer(multi, "multi-open", 5, 20, 10, 200);
+        answer(multi, "multi-later", 6, 30, 10, 300);
+        answer(outside, "outside-open", 5, 40, 1, 0);
+        fs::File::create(w.log("missing")).unwrap();
         w.link(multi, "missing", 0);
         fs::rename(w.log("missing"), w.home.join("moved-log")).unwrap();
-        w.answer("outside", "outside-open", 5, [40, 0, 0, 1], 1);
-        w.link(outside, "outside", 1);
 
         let stats = |op, input| w.sessions.stats_with_unreported(&w.store, Some(&login), op, input).unwrap();
         let a = stats("board.stats", json!({ "board": "First", "unreported": true }));
