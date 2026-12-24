@@ -97,7 +97,9 @@ fn inbox(out: &mut String, inbox: &Value) {
             if inbox["listening"] == true { "" } else { ", and you are not listening" });
         for newest in list(&inbox["newest"]) {
             let place = if newest["channel"].is_string() { format!("#{}", word(&newest["channel"])) }
-                else if newest["direct"] == true { "direct message".into() } else { format!("ticket {}", newest["ticket_id"]) };
+                else if newest["direct"] == true { "direct message".into() }
+                else if newest["agent"].is_string() { format!("agent {}", word(&newest["agent"])) }
+                else { format!("ticket {}", newest["ticket_id"]) };
             let text = newest["text"].as_str().map_or(String::new(), |text| format!(": {}", quoted(text)));
             let _ = writeln!(out, "unread {} · {} · {place}{text}", newest["id"], sender(newest, "from"));
         }
@@ -189,6 +191,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
                 Some("comment") => format!("comment {} on ticket {}", source["id"], source["ticket_id"]),
                 Some("ticket") => format!("ticket {}", source["id"]),
                 Some("direct") => format!("message {}", source["id"]),
+                Some("agent") => format!("agent {}", word(&source["agent"])),
                 _ => format!("message {} in #{}", source["id"], word(&source["channel"])),
             };
             let mut parts = vec![format!("notification {}", item["id"]), words(&item["reasons"]), place, sender(item, "from"), time(&item["created_at"])];

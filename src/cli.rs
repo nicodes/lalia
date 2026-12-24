@@ -1185,6 +1185,7 @@ fn group_notifications(data: Vec<Value>) -> Vec<Value> {
             Some("ticket") => ("ticket_id", source["id"].clone()),
             Some("comment") => ("ticket_id", source["ticket_id"].clone()),
             Some("direct") => ("direct", notification["from"].clone()),
+            Some("agent") => ("agent", source["agent"].clone()),
             _ => ("channel", current_channel.unwrap_or_else(|| source["channel"].clone())),
         };
         let position = *positions.entry((field, key.clone())).or_insert_with(|| {

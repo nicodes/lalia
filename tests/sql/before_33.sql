@@ -1,0 +1,11 @@
+DROP TRIGGER missed_mention_absence_resolved;
+DROP TRIGGER missed_mention_read;
+DROP TRIGGER missed_mention_delivered;
+DROP TRIGGER missed_mention_message_gone;
+DROP TRIGGER missed_mention_comment_gone;
+DROP TRIGGER missed_mention_ticket_inactive;
+DROP TRIGGER missed_mention_board_archived;
+DROP TRIGGER missed_mention_channel_archived;
+DROP TRIGGER missed_mention_agent_suspended;
+DROP TABLE missed_mention_alerts;
+DROP TABLE missed_mentions;

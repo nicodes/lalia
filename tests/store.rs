@@ -47,6 +47,9 @@ impl World {
     /// Before an upgrade, a test restores the old schema. Handle fields common to all later formats here.
     fn reopen(self) -> Self {
         let version: i64 = self.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        if version < 33 {
+            self.sql(include_str!("sql/before_33.sql"));
+        }
         if version < 31 {
             self.sql(include_str!("sql/before_31.sql"));
         }

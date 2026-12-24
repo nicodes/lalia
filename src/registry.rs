@@ -10,7 +10,7 @@ use crate::error::{CODES, Error, Res, invalid};
 
 pub const MAX_TEXT: usize = 64 * 1024;
 pub(crate) const CLI_PAGE_BYTES: i64 = 12 * 1024;
-pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription", "direct", "login"];
+pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "review", "comment", "archive", "here", "subscription", "direct", "login", "missed_mention"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -317,9 +317,9 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
     let channel = || name("channel", "Channel name or ID");
     let board = || name("board", "Board name or ID");
     let id = |help| pos("id", Id, help);
-    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct, login");
+    let kinds = || opt("type", Choices(NOTIFICATION_TYPES), "Comma-separated: mention, reply, assignment, review, comment, archive, here, subscription, direct, login, missed_mention");
     let listener = || vec![kinds(),
-        opt("direct", Flag, "Let only an item for you end the wait, or be written at once: a mention, @here, a reply, an assignment, a review request, a direct message or a warning about a wrong login. Other items come with it"),
+        opt("direct", Flag, "Let an item for you end the wait or print at once. Mentions, @here, replies, assignments, review requests, direct messages, login warnings and missed-mention notices qualify. Other items come with them"),
         opt("collect", Int(0, 300), "After an item arrives, wait this many seconds for more (default 0)")];
     let archived = || opt("archived", Flag, "Only archived items");
     let author = || opt("author", Line(33), "Only from this username");
@@ -597,7 +597,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("read", Ids, "Mark only these previously handled notification IDs as read (comma-separated)"),
             opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not"),
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"),
-        ], listener()].concat(), "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket, channel or person. An item that you do not mark as read comes again after 15 minutes"),
+        ], listener()].concat(), "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by source. An item that you do not mark as read comes again after 15 minutes"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
             opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), status_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
@@ -751,15 +751,15 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?")]),
-    ("source", &[("kind", "message|ticket|comment|direct"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
-        ("subscription_overflow", "boolean~"), ("correction", "boolean~")]),
-    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct|login]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
+    ("source", &[("kind", "message|ticket|comment|direct|agent"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
+        ("subscription_overflow", "boolean~"), ("correction", "boolean~"), ("agent", "string~")]),
+    ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct|login|missed_mention]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("question_answer", "question_answer~"), ("remaining", "integer~"), ("fyi", "boolean~"),
         ("read_corrections", "string~"), ("change_count", "integer~"), ("changed", "string~"), ("changes_left", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer"), ("wakes", "integer~"), ("unhandled", "[integer]~")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~"), ("unhandled", "[integer]~")]),
-    ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("direct", "string~"), ("notifications", "[notification]")]),
+    ("notification_group", &[("ticket_id", "integer~"), ("channel", "string~"), ("direct", "string~"), ("agent", "string~"), ("notifications", "[notification]")]),
     ("acknowledged", &[("marked", "integer")]),
     ("read_result", &[("marked", "integer"), ("ids", "[integer]")]),
     ("notification_state", &[("id", "integer"), ("read_at", "time?")]),
@@ -793,7 +793,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("ui", &[("url", "string"), ("opened", "boolean")]),
     ("version", &[("version", "string"), ("schema", "string"), ("stable", "boolean")]),
     ("inbox_notice", &[("user", "string"), ("unread", "integer"), ("listening", "boolean"), ("newest", "[unread_item]~")]),
-    ("unread_item", &[("id", "integer"), ("from", "string"), ("from_person", "boolean~"), ("direct", "boolean~"), ("ticket_id", "integer~"), ("channel", "string~"), ("text", "string~")]),
+    ("unread_item", &[("id", "integer"), ("from", "string"), ("from_person", "boolean~"), ("direct", "boolean~"), ("ticket_id", "integer~"), ("channel", "string~"), ("agent", "string~"), ("text", "string~")]),
 ];
 
 /// Check a value against a declared type. Used in debug builds and tests to stop drift.

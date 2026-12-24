@@ -14,6 +14,7 @@ mod here;
 mod inbox;
 mod logins;
 mod messages;
+mod missed_mentions;
 mod subscriptions;
 pub(crate) mod presence;
 mod reactions;
@@ -45,7 +46,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 32;
+const SCHEMA_VERSION: i64 = 33;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -113,7 +114,7 @@ pub struct Actor {
 #[derive(Clone, Default, PartialEq)]
 pub struct Listener {
     /// The notification types that it accepts; none means all.
-    pub types: Option<String>,
+    pub types: Option<Vec<String>>,
     /// It gives an item for information only together with another item.
     pub defers: bool,
     /// So it does with each item that is not for this agent itself.
@@ -130,7 +131,7 @@ enum Reach {
 
 impl Listener {
     fn reach(&self, reasons: &[String], fyi: bool) -> Reach {
-        if self.types.as_ref().is_some_and(|types| !reasons.iter().any(|reason| types.contains(reason.as_str()))) {
+        if self.types.as_ref().is_some_and(|types| !reasons.iter().any(|reason| types.contains(reason))) {
             Reach::Never
         } else if self.defers && (fyi || self.direct && !reasons.iter().any(|reason| inbox::DIRECT.contains(&reason.as_str()))) {
             Reach::Later
@@ -167,6 +168,16 @@ struct Presence {
     sessions: HashMap<i64, Live>,
     programs: HashMap<i64, Observation>,
     announced: HashMap<i64, Reading>,
+}
+
+impl Presence {
+    fn reach(&self, user: i64, reasons: &[String], fyi: bool, online: bool, online_for: Duration) -> Reach {
+        self.sessions.values().filter(|session| session.user == user).flat_map(|session| {
+            let handling = session.handling.iter().filter(|(since, _)| since.elapsed() < online_for)
+                .map(|(_, listener)| listener.reach(reasons, fyi).min(Reach::Later));
+            session.listeners.iter().filter(|_| online).map(|listener| listener.reach(reasons, fyi)).chain(handling)
+        }).max().unwrap_or(Reach::Never)
+    }
 }
 
 pub struct Store {
@@ -412,6 +423,9 @@ impl Store {
         }
         if version < 32 {
             tx.execute_batch(include_str!("migrations/0032_direct_questions.sql"))?;
+        }
+        if version < 33 {
+            tx.execute_batch(include_str!("migrations/0033_missed_mentions.sql"))?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));
@@ -696,11 +710,7 @@ impl Store {
 
     /// When an open `wait` or `listen` of this agent, or its next `wait`, gives it a notification with these reasons.
     fn reach(&self, user: i64, reasons: &[String], fyi: bool, online: bool) -> Reach {
-        self.live().sessions.values().filter(|l| l.user == user).flat_map(|l| {
-            let next = l.handling.iter().filter(|(since, _)| since.elapsed() < self.online_for)
-                .map(|(_, listener)| listener.reach(reasons, fyi).min(Reach::Later));
-            l.listeners.iter().filter(|_| online).map(|listener| listener.reach(reasons, fyi)).chain(next)
-        }).max().unwrap_or(Reach::Never)
+        self.live().reach(user, reasons, fyi, online, self.online_for)
     }
 
     fn session_listening(&self, session: i64) -> bool {
@@ -728,7 +738,9 @@ impl Store {
                 online.push(name.clone());
             }
             let sent: Option<(String, bool)> = tx.query_row(
-                "SELECT reasons, json_extract(source, '$.fyi') IS NOT NULL FROM notifications WHERE user_id = ?1 AND from_id = ?2 AND source_id IN (?3, ?4) ORDER BY id DESC LIMIT 1",
+                "SELECT reasons, json_extract(source, '$.fyi') IS NOT NULL FROM notifications
+                 WHERE user_id = ?1 AND from_id = ?2 AND source_kind <> 'agent' AND source_id IN (?3, ?4)
+                 ORDER BY id DESC LIMIT 1",
                 params![id, me.id, result["id"].as_i64(), result["comment_id"].as_i64()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (reasons, fyi) = sent.unwrap_or_default();
             let reasons: Vec<String> = serde_json::from_str(&reasons).unwrap_or_default();
@@ -1253,10 +1265,13 @@ impl Ctx<'_> {
     }
 
     /// Store a notification and publish the event used by agent listeners.
-    fn notify(&mut self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<()> {
+    fn notify(&mut self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<i64> {
         let id = self.store_notification(user, reasons, source, content)?;
+        if !self.fyi && source["fyi"] != true && reasons.contains(&"mention") {
+            missed_mentions::stage(self.tx, id, user, source)?;
+        }
         self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
-        Ok(())
+        Ok(id)
     }
 
     fn store_notification(&self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<i64> {

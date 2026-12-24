@@ -116,8 +116,14 @@ pub fn serve(home: &Home, port: Option<u16>) -> Res<()> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 store.check_online();
                 let store = store.clone();
-                if let Err(error) = blocking(move || store.flush_subscriptions(chrono::Utc::now())).await {
-                    eprintln!("subscription delivery failed: {}", error.code);
+                if let Err(error) = blocking(move || {
+                    let now = chrono::Utc::now();
+                    if let Err(error) = store.flush_subscriptions(now) {
+                        eprintln!("subscription delivery failed: {}", error.code);
+                    }
+                    store.flush_missed_mentions(now)
+                }).await {
+                    eprintln!("missed mention check failed: {}", error.code);
                 }
             }
         });
@@ -475,7 +481,8 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
         })
     };
     let mut listening: Option<Listening> = None;
-    let kind = Listener { types: (!input["type"].is_null()).then(|| input["type"].to_string()), defers: input["fresh"] == true, direct: input["direct"] == true };
+    let types = input["type"].as_array().map(|types| types.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    let kind = Listener { types, defers: input["fresh"] == true, direct: input["direct"] == true };
     // Until then, more items may arrive.
     let mut collected = None;
     loop {
