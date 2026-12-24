@@ -254,9 +254,13 @@ fn cmd(path: &'static str, auth: Auth, effect: Effect, params: Vec<Param>, retur
     command
 }
 
+fn page_limit() -> Param {
+    opt("limit", Kind::Int(1, 100), "Maximum records per page (1 to 100)")
+}
+
 fn paged(mut own: Vec<Param>) -> Vec<Param> {
     own.extend([
-        opt("limit", Kind::Int(1, 100), "Maximum records per page"),
+        page_limit(),
         opt("cursor", Kind::Line(400), "Opaque next_cursor from the previous page"),
         opt("order", Kind::Choice(&["asc", "desc"]), "Sort by the listed key, ascending or descending"),
     ]);
@@ -532,7 +536,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
             status_filter(),
-            opt("limit", Int(1, 100), "Maximum records per page"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
+            page_limit(), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
         ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
         // Tokens
         cmd("tokens report", User, Write, vec![
