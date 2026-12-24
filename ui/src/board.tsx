@@ -26,7 +26,12 @@ export function ShowClosed(props: { checked: boolean; onChange: (checked: boolea
 export function TicketCard(props: { ticket: Ticket; boardName?: string; tags?: ReturnType<typeof useTagFilter> }) {
   const ticket = () => props.ticket;
   return (
-    <li class="card">
+    <li class="card" onFocusIn={(event) => {
+      // The browser can leave part of a card outside the board when the link takes focus.
+      if (event.target.matches(":focus-visible")) {
+        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }}>
       <A href={`/t/${ticket().id}`}>
         <Show when={props.boardName}><span class="card-board">{props.boardName}</span></Show>
         <span class={`number ${ticket().status}`}>#{ticket().id}<span class="hidden">{ticket().status === "closed" ? " Closed" : " Open"}</span></span> {ticket().title}
