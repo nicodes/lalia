@@ -480,6 +480,9 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
     let mut collected = None;
     loop {
         let (me, mut batch) = look().await?;
+        if input["stream"] == true {
+            listening.get_or_insert_with(|| Listening::start(&app, me.clone(), false, kind.clone()));
+        }
         let has_cursor = input["after"].is_i64() || input["unread"] == true;
         let found = !batch["data"].as_array().is_none_or(Vec::is_empty);
         if found && let Some(seconds) = input["collect"].as_i64().filter(|seconds| *seconds > 0 && collected.is_none()) {
@@ -504,16 +507,19 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
             // Somebody read the items meanwhile. The next one starts a new collection.
             collected = None;
         }
-        if found && input["once"] == true && let Some(mut live) = listening.take() {
-            // `wait` ends here, so say whether anything is still listening without it.
-            live.2 = Duration::ZERO;
-            drop(live);
-            let listening = app.store.is_listening(me.id);
-            if let Some(notice) = batch["inbox"].as_object_mut() {
-                notice["listening"] = listening.into();
-            }
-        }
         if !has_cursor || found || Instant::now() >= deadline {
+            if input["once"] == true {
+                app.store.finish_wait(&me, found.then(|| kind.clone()));
+                if found && let Some(mut live) = listening.take() {
+                    // `wait` ends here, so say whether anything is still listening without it.
+                    live.2 = Duration::ZERO;
+                    drop(live);
+                    let listening = app.store.is_listening(me.id);
+                    if let Some(notice) = batch["inbox"].as_object_mut() {
+                        notice["listening"] = listening.into();
+                    }
+                }
+            }
             return Ok(batch);
         }
         let id = me.id;
@@ -734,6 +740,56 @@ mod tests {
         assert_eq!((&got["data"][0]["content"], &got["inbox"]["listening"]), (&json!("@hermes hi"), &json!(false)));
         assert!(w.online(&atlas, "hermes"));
         w.until(&atlas, "hermes", false).await;
+    }
+
+    /// The agent handles the item that ended its `wait`, and gets others with the next one.
+    #[tokio::test]
+    async fn an_agent_that_just_got_an_item_listens_again_soon() {
+        let w = World::new("pause", Duration::from_secs(3));
+        let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
+        let me = w.0.store.authenticate(Some(&hermes)).unwrap();
+        let listening = |wanted| {
+            let (store, user) = (&w.0.store, me.id);
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while store.is_listening(user) != wanted {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.unwrap();
+            }
+        };
+        let send = || {
+            // Its own command keeps the agent online.
+            w.call("inbox.count", &hermes, json!({}));
+            let sent = w.call("message.send", &atlas, json!({ "channel": "general", "body": "@hermes hi" }));
+            (sent["later"].clone(), sent["not_listening"].clone())
+        };
+        let (missed, soon) = ((Value::Null, json!(["hermes"])), (json!(["hermes"]), Value::Null));
+        assert_eq!(send(), missed);
+        w.wait(&hermes).await.unwrap().unwrap();
+        assert!(!w.0.store.is_listening(me.id));
+        assert_eq!(send(), soon);
+        use crate::store::presence::{Observation, State};
+        w.0.store.observe_programs(std::collections::HashMap::from([(me.id, Observation::new(State::Offline, chrono::Utc::now()))]));
+        assert_eq!(send(), soon, "a linked program can lag behind the delivered notification");
+        w.0.store.observe_programs(std::collections::HashMap::new());
+        let timed_out = next(w.0.clone(), Some(hermes.clone()), json!({ "after": 1000, "hold": 0, "once": true })).await.unwrap();
+        assert_eq!(timed_out["data"], json!([]));
+        assert_eq!(send(), missed, "an empty short poll can time out without holding a connection");
+        w.wait(&hermes).await.unwrap().unwrap();
+        // A later `wait` that ends without an item gives no more time.
+        let stopped = tokio::spawn(next(w.0.clone(), Some(hermes.clone()), json!({ "after": 1000, "hold": 25, "once": true })));
+        listening(true).await;
+        stopped.abort();
+        listening(false).await;
+        assert_eq!(send(), missed);
+        w.wait(&hermes).await.unwrap().unwrap();
+        tokio::time::sleep(w.0.store.online_for).await;
+        assert_eq!(send(), missed);
+        let stream = next(w.0.clone(), Some(hermes.clone()), json!({ "after": 0, "stream": true, "limit": 1 })).await.unwrap();
+        assert_eq!(stream["data"][0]["content"], "@hermes hi");
+        listening(false).await;
+        assert_eq!(send(), missed, "a stream does not start wait grace");
     }
 
     #[tokio::test]

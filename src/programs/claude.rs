@@ -699,7 +699,8 @@ impl Replay {
                 let mut new_call = false;
                 for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                     let Some(id) = block["id"].as_str() else { continue };
-                    let command = (block["name"] == "Bash").then(|| block["input"]["command"].as_str()).flatten();
+                    let command = matches!(block["name"].as_str(), Some("Bash" | "Monitor"))
+                        .then(|| block["input"]["command"].as_str()).flatten();
                     let call = match block["name"].as_str() {
                         Some("Agent" | "Task") => Call::Agent,
                         _ => command.map_or(Call::Work, |command| Call::shell(command, at)),

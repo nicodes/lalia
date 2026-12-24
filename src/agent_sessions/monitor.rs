@@ -488,6 +488,40 @@ mod tests {
         assert_eq!(w.view(&observer, "atlas")["state"], "idle");
     }
 
+    /// `Monitor` runs a command and wakes the agent for each line. Its notice of a line has no status.
+    #[test]
+    fn an_agent_that_listens_in_monitor_is_idle_between_the_items() {
+        let mut w = World::new();
+        let atlas = w.store.register("atlas", false).unwrap();
+        let observer = w.store.register("observer", false).unwrap();
+        let at = w.now - Duration::minutes(5);
+        w.owner("busy", true);
+        w.append(None, tool(at, "watch", "Monitor", json!({ "command": "lalia --as atlas listen --format text", "description": "Lalia", "timeout_ms": 1_800_000 })));
+        w.link(&atlas, None, at);
+        w.store.connect(&w.store.authenticate(Some(&atlas.token)).unwrap(), false);
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
+        w.append(None, result(at, "watch", json!({ "taskId": "b1", "timeoutMs": 1_800_000, "persistent": false })));
+        let end = json!({ "type": "system", "subtype": "turn_duration", "timestamp": stamp(at) });
+        w.append(None, end.clone());
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
+        let notice = |event: &str| format!("<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event: \"Lalia\"</summary>\n<event>{event}</event>\n</task-notification>");
+        let arrived = notice("notification 1");
+        w.append(None, json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp(at), "content": arrived }));
+        w.append(None, json!({ "type": "attachment", "timestamp": stamp(at), "attachment":
+            { "type": "queued_command", "commandMode": "task-notification", "prompt": arrived } }));
+        w.append(None, tool(at, "build", "Bash", json!({ "command": "do-work" })));
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "working");
+        w.append(None, result(at, "build", json!({})));
+        w.append(None, end);
+        w.append(None, json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": stamp(at),
+            "content": notice("[Monitor expired after 30m]") }));
+        w.refresh();
+        assert_eq!(w.view(&observer, "atlas")["state"], "idle");
+    }
+
     #[test]
     fn task_stop_removes_only_successfully_stopped_work() {
         let mut w = World::new();

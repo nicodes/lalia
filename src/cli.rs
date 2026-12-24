@@ -19,6 +19,9 @@ mod login_file;
 mod text;
 
 const WAIT_BYTES: usize = 8 * 1024;
+/// Claude Code cuts what a command writes within 200 ms after 3,000 characters.
+const LISTEN_BYTES: usize = 2900;
+const LISTEN_PAUSE: Duration = Duration::from_millis(300);
 
 /// Say the words of a command as the registry does: `inbox` alone is the list, and `show` is `view`.
 /// `words` starts with the first word that is not a shared option.
@@ -652,6 +655,7 @@ impl Call<'_> {
             let keep = |v: &mut Value| {
                 if let Some(map) = v.as_object_mut() {
                     map.retain(|k, value| fields.contains(&k.as_str()) || k == "inbox"
+                        || (self.command.path == "listen" && k == "id")
                         || (self.command.path == "auth register" && k == "notice")
                         || (matches!(self.command.path, "init" | "auth register" | "auth migrate" | "auth rotate")
                             && matches!(k.as_str(), "login" | "login_file" | "passcode") && value.is_string()));
@@ -673,6 +677,25 @@ impl Call<'_> {
     }
 
     fn render(&self, result: &Value, full: bool) -> String {
+        if self.command.path == "listen" {
+            if self.format == Format::Text {
+                return text::listen_batch(result);
+            }
+            // The JSON stream keeps one notification per line, in notification ID order.
+            let mut items = result["groups"].as_array().into_iter().flatten()
+                .flat_map(|group| group["notifications"].as_array().into_iter().flatten()).collect::<Vec<_>>();
+            items.sort_unstable_by_key(|item| item["id"].as_i64());
+            let mut remaining = result["remaining"].as_i64().unwrap_or_default() + items.len() as i64;
+            return items.into_iter().map(|item| {
+                remaining -= 1;
+                let mut item = item.clone();
+                item["remaining"] = remaining.into();
+                match self.format {
+                    Format::Pretty => format!("{item:#}"),
+                    _ => item.to_string(),
+                }
+            }).collect::<Vec<_>>().join("\n");
+        }
         match self.format {
             Format::Json => result.to_string(),
             Format::Pretty => format!("{result:#}"),
@@ -697,7 +720,6 @@ impl Call<'_> {
                 return Ok(());
             }
             "serve" => return crate::daemon::serve(&Home::from_env()?, args.opt_int("port").map(|p| p as u16)),
-            "listen" => return self.listen(&args),
             "version" => json!({ "version": crate::VERSION, "schema": crate::VERSION, "stable": false }),
             "file save" => {
                 let mut client = self.client()?;
@@ -747,7 +769,7 @@ impl Call<'_> {
             "auth register" => self.register(&args)?,
             "auth migrate" => self.migrate(&args)?,
             "auth rotate" => self.rotate()?,
-            "wait" => return self.wait(&args),
+            "wait" | "listen" => return self.wait(&args),
             other => return Err(internal(format!("`{other}` is not implemented"))),
         };
         let mut done = done;
@@ -918,25 +940,35 @@ impl Call<'_> {
 
     // Delivery
 
+    /// `wait` ends after the first batch, `listen` goes on.
     fn wait(&self, args: &Args) -> Res<()> {
+        let listens = self.command.path == "listen";
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
         let mut feed = Feed::open(self, args, deadline)?;
         let marked = args.0.get("read").map(|ids| {
             feed.client.call_running("inbox.acknowledge", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout)
                 .map(|reply| reply["marked"].clone()).map_err(|e| feed.identity.explain(e))
         }).transpose()?;
+        let snapshot = args.flag("include_unread");
+        let replay = args.opt_int("after").is_some() || snapshot;
         let mut query = match args.opt_int("after") {
             Some(after) => {
                 feed.after = after;
                 json!({ "after": after })
             }
+            None if snapshot => json!({ "unread": true }),
             None => json!({ "unread": true, "fresh": true, "direct": args.flag("direct"), "collect": args.opt_int("collect").unwrap_or(0) }),
         };
-        query["whole"] = true.into();
-        query["once"] = true.into();
+        query["whole"] = (!listens || !replay).into();
+        if listens {
+            query["stream"] = true.into();
+        } else {
+            query["once"] = true.into();
+        }
         // Older daemons treat `all` as unbounded. Use the paged request.
         query["limit"] = 50.into();
         let mut hold = 0;
+        let mut snapshot_end = None;
         loop {
             query["hold"] = hold.into();
             if let Some(left) = deadline.filter(|_| query["fresh"] == true).map(|d| d.saturating_duration_since(Instant::now())) {
@@ -945,7 +977,7 @@ impl Call<'_> {
             let mut found = match feed.ask(query.clone(), hold) {
                 Ok(found) => found,
                 // A daemon that is older than this command: every unread item ends the wait.
-                Err(e) if e.extra.contains_key("accepts") && query["whole"] == true => {
+                Err(e) if e.extra.contains_key("accepts") && query["whole"] == true && !listens => {
                     for name in ["whole", "fresh", "direct", "collect", "within", "started"] {
                         query.as_object_mut().expect("the query is an object").remove(name);
                     }
@@ -956,20 +988,60 @@ impl Call<'_> {
                     None => e,
                 }),
             };
-            if query["fresh"] == true && query["started"].is_null() {
-                query["started"] = found["now"].clone();
+            if query["fresh"] == true {
+                if listens {
+                    query["seen"] = found["high_water"].clone();
+                } else if query["started"].is_null() {
+                    query["started"] = found["now"].clone();
+                }
+            }
+            if listens {
+                found["inbox"].take();
             }
             let remaining = found["remaining"].as_i64().unwrap_or_default();
+            if snapshot && query["unread"] == true {
+                let end = found["high_water"].as_i64().unwrap_or_default();
+                snapshot_end = Some(end);
+                query["before"] = end.saturating_add(1).into();
+                query["unread_at"] = found["now"].clone();
+                query.as_object_mut().unwrap().remove("unread");
+            }
             let data = found["data"].as_array_mut().ok_or_else(|| internal("The inbox batch has no notification array."))?;
             if !data.is_empty() {
                 let items = std::mem::take(data);
-                let (ids, mut answer) = self.wait_batch(items, remaining, args.opt_int("after").is_some(), marked, &mut found);
+                let (ids, mut answer) = self.wait_batch(items, remaining, replay, marked.clone(), &mut found);
+                if listens {
+                    if replay {
+                        query["after"] = answer["next_after"].clone();
+                    } else if answer["remaining"] == 0 {
+                        query.as_object_mut().unwrap().remove("through");
+                    } else if found["wakes"].as_u64().unwrap_or(0) > 0 {
+                        // Finish delivering the items that came with this wake, even if
+                        // only deferred items remain after the first batch.
+                        query["through"] = found["high_water"].clone();
+                    }
+                }
                 self.print(&mut answer, false)?;
+                if listens {
+                    if !replay {
+                        feed.call("inbox.delivered", &json!({ "ids": ids }), feed.client.timeout)?;
+                    }
+                    if self.format == Format::Text {
+                        std::thread::sleep(LISTEN_PAUSE);
+                    }
+                    continue;
+                }
                 if query["fresh"] == true {
                     // Only now does the agent have them. If this fails, they come again.
                     let _ = feed.client.call_running("inbox.delivered", Some(&feed.identity.token), &json!({ "ids": ids }), feed.client.timeout);
                 }
                 return Ok(());
+            }
+            if let Some(end) = snapshot_end.take() {
+                let query = query.as_object_mut().unwrap();
+                query.remove("before");
+                query.remove("unread_at");
+                query.insert("after".into(), end.into());
             }
             hold = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
                 Some(left) if left.is_zero() => return Err(match marked {
@@ -988,6 +1060,8 @@ impl Call<'_> {
     }
 
     fn wait_batch(&self, mut items: Vec<Value>, mut remaining: i64, replay: bool, marked: Option<Value>, found: &mut Value) -> (Vec<Value>, Value) {
+        let watched = self.command.path == "listen" && self.format == Format::Text;
+        let space = if watched { LISTEN_BYTES } else { WAIT_BYTES };
         let inbox = found["inbox"].take();
         for item in &mut items {
             self.expansion(item, "notification");
@@ -1009,7 +1083,7 @@ impl Call<'_> {
             if found["unhandled"].as_array().is_some_and(|ids| !ids.is_empty()) {
                 answer["unhandled"] = found["unhandled"].clone();
             }
-            if self.render(&answer, false).len() < WAIT_BYTES {
+            if self.render(&answer, false).len() < space {
                 return (ids, answer);
             }
             if std::mem::take(&mut whole) {
@@ -1025,58 +1099,18 @@ impl Call<'_> {
                 // budget even when there is just one 2,000-character notice.
                 let characters = items[0]["content"].as_str().unwrap_or_default().chars().count();
                 if characters == 0 {
+                    if watched && items[0].get("files").is_some() {
+                        items[0].as_object_mut().unwrap().remove("files");
+                        items[0]["truncated"] = true.into();
+                        self.expansion(&mut items[0], "notification");
+                        continue;
+                    }
                     return (ids, answer);
                 }
                 shorten_notice(&mut items[0], characters / 2);
                 self.expansion(&mut items[0], "notification");
             }
         }
-    }
-
-    fn listen(&self, args: &Args) -> Res<()> {
-        let mut feed = Feed::open(self, args, None)?;
-        match args.opt_int("after") {
-            Some(after) => feed.after = after,
-            None => {
-                let mut high_water = None;
-                let mut query = json!({ "unread": true, "limit": 100 });
-                while args.flag("include_unread") {
-                    let batch = feed.ask(query.clone(), 0)?;
-                    let start = *high_water.get_or_insert(batch["high_water"].as_i64().unwrap_or_default());
-                    let Some(last) = self.emit(&batch) else { break };
-                    if query["unread"] == true {
-                        // Later pages show what was unread at this moment, even if another
-                        // session reads it meanwhile, and stop where the live feed begins.
-                        query = json!({ "unread_at": batch["now"], "limit": 100, "before": start + 1 });
-                    }
-                    query["after"] = last.into();
-                }
-                feed.after = match high_water {
-                    Some(id) => id,
-                    None => feed.ask(json!({}), 0)?["high_water"].as_i64().unwrap_or_default(),
-                };
-            }
-        }
-        loop {
-            let batch = feed.next(100, 25)?;
-            if let Some(id) = self.emit(&batch) {
-                feed.after = id;
-            }
-        }
-    }
-
-    /// Print a batch and return the last ID in it.
-    fn emit(&self, batch: &Value) -> Option<i64> {
-        let items = batch["data"].as_array()?;
-        let remaining = batch["remaining"].as_u64().unwrap_or_default();
-        for (index, item) in items.iter().enumerate() {
-            let mut item = item.clone();
-            shorten_notice(&mut item, crate::store::STREAM_PREVIEW);
-            self.expansion(&mut item, "notification");
-            item["remaining"] = (remaining + (items.len() - index - 1) as u64).into();
-            line(&item.to_string());
-        }
-        items.last()?["id"].as_i64()
     }
 }
 
@@ -1126,22 +1160,22 @@ impl Feed {
         Error::new("TIMEOUT", "Nothing arrived in time.").with("after", self.after)
     }
 
-    fn next(&mut self, limit: i64, hold: u64) -> Res<Value> {
-        self.ask(json!({ "after": self.after, "limit": limit, "hold": hold }), hold)
-    }
-
-    /// Ask until there is an answer, reconnecting for as long as it takes or until the
-    /// deadline. Even a deadline that is already due allows one short attempt.
     fn ask(&mut self, mut query: Value, hold: u64) -> Res<Value> {
         query["type"] = self.types.clone().unwrap_or(Value::Null);
         query["byte_limit"] = json!(WAIT_BYTES);
+        let patience = Duration::from_secs(hold + query["collect"].as_u64().unwrap_or(0)) + self.client.timeout;
+        self.call("inbox.next", &query, patience)
+    }
+
+    /// Call until there is an answer, reconnecting for as long as it takes or until the
+    /// deadline. Even a deadline that is already due allows one short attempt.
+    fn call(&mut self, op: &str, args: &Value, patience: Duration) -> Res<Value> {
         let mut pause = Duration::from_millis(100);
         loop {
-            let patience = Duration::from_secs(hold + query["collect"].as_u64().unwrap_or(0)) + self.client.timeout;
-            match self.client.call_running("inbox.next", Some(&self.identity.token), &query, patience) {
-                Ok(batch) => {
+            match self.client.call_running(op, Some(&self.identity.token), args, patience) {
+                Ok(answer) => {
                     self.connected = true;
-                    return Ok(batch);
+                    return Ok(answer);
                 }
                 Err(e) if e.code == "CONNECTION_FAILED" || (self.connected && matches!(e.code, "INTERNAL" | "STORAGE_FULL")) => {
                     let left = self.deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
@@ -1335,7 +1369,8 @@ fn stdin() -> Res<String> {
 /// Print one line at once. If nobody is reading any more, there is nothing left to do.
 fn line(text: &str) {
     let mut out = io::stdout().lock();
-    if writeln!(out, "{text}").and_then(|_| out.flush()).is_err() {
+    // In one piece: a program can wake its agent for each write.
+    if out.write_all(format!("{text}\n").as_bytes()).and_then(|_| out.flush()).is_err() {
         std::process::exit(0);
     }
 }

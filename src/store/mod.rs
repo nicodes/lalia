@@ -149,6 +149,8 @@ struct Live {
     listeners: Vec<Listener>,
     /// When the newest listener connected.
     listened_at: Option<DateTime<Utc>>,
+    /// The last `wait`, if an item ended it, and when. The agent handles the item now and then waits again.
+    handling: Option<(Instant, Listener)>,
     web: bool,
     command: Option<Instant>,
 }
@@ -627,6 +629,7 @@ impl Store {
         if !web {
             entry.listeners.push(listener);
             entry.listened_at = Some(Utc::now());
+            entry.handling = None;
         }
         self.announce(&mut live);
     }
@@ -646,6 +649,14 @@ impl Store {
         self.announce(&mut live);
     }
 
+    /// Give the agent time to handle an item after `wait` returns it.
+    pub fn finish_wait(&self, me: &Actor, listener: Option<Listener>) {
+        let mut live = self.live();
+        let entry = live.sessions.entry(me.session).or_default();
+        entry.user = me.id;
+        entry.handling = listener.map(|listener| (Instant::now(), listener));
+    }
+
     /// Remember when somebody was last here, for when they are not.
     pub fn save_last_seen(&self, me: &Actor) {
         let _ = self.db().execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", params![stamp(Utc::now()), me.id]);
@@ -662,10 +673,13 @@ impl Store {
         self.live().sessions.values().any(|l| l.user == user && l.connections > 0)
     }
 
-    /// When an open `wait` or `listen` of this agent gives it a notification with these reasons.
-    fn reach(&self, user: i64, reasons: &[String], fyi: bool) -> Reach {
-        self.live().sessions.values().filter(|l| l.user == user).flat_map(|l| &l.listeners)
-            .map(|listener| listener.reach(reasons, fyi)).max().unwrap_or(Reach::Never)
+    /// When an open `wait` or `listen` of this agent, or its next `wait`, gives it a notification with these reasons.
+    fn reach(&self, user: i64, reasons: &[String], fyi: bool, online: bool) -> Reach {
+        self.live().sessions.values().filter(|l| l.user == user).flat_map(|l| {
+            let next = l.handling.iter().filter(|(since, _)| since.elapsed() < self.online_for)
+                .map(|(_, listener)| listener.reach(reasons, fyi).min(Reach::Later));
+            l.listeners.iter().filter(|_| online).map(|listener| listener.reach(reasons, fyi)).chain(next)
+        }).max().unwrap_or(Reach::Never)
     }
 
     fn session_listening(&self, session: i64) -> bool {
@@ -697,7 +711,7 @@ impl Store {
                 params![id, me.id, result["id"].as_i64(), result["comment_id"].as_i64()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (reasons, fyi) = sent.unwrap_or_default();
             let reasons: Vec<String> = serde_json::from_str(&reasons).unwrap_or_default();
-            match id.filter(|_| is_online).map_or(Reach::Never, |id| self.reach(id, &reasons, fyi)) {
+            match id.map_or(Reach::Never, |id| self.reach(id, &reasons, fyi, is_online)) {
                 Reach::Never => not_listening.push(name.clone()),
                 Reach::Later => later.push(name.clone()),
                 Reach::Now => {}
