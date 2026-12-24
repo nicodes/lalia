@@ -134,7 +134,7 @@ impl Command {
     /// What this write can change in a record. The short answer has these fields even if they are empty now.
     pub fn changed_fields(&self) -> &'static [&'static str] {
         match self.path {
-            "ticket create" => &["board", "column", "assignees", "status"],
+            "ticket create" => &["board", "column", "assignees"],
             "ticket move" => &["column", "position", "status"],
             "ticket close" | "ticket reopen" => &["status", "closed_at"],
             "ticket claim" | "ticket join" | "ticket release" | "ticket assign" | "admin release" => &["assignees"],
@@ -437,7 +437,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("overwrite", Flag, "Replace a file at this path")], "file_saved", "Save a file to a local path"),
         // Boards
         cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done"),
-            opt("finished_columns", Csv, "Legacy closure destination names; workflow columns are the default")], "board", "Create a board"),
+            opt("finished_columns", Csv, "Names of legacy closure destinations")], "board", "Create a board"),
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board subscribe", User, Write, vec![board()], "subscription_state", "Get notified for each new ticket on a board, and for new comments and changes to all its tickets. Quick changes arrive together. To leave out one ticket, use `ticket unsubscribe`"),
@@ -462,7 +462,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it"),
             opt("finished", Bool, "Mark an empty column as a legacy closure destination")], "column", "Change a column (board creator or administrator)"),
         cmd("column move", User, Write, vec![id("Column ID"), need("position", Int(0, 1000), "0 is leftmost")], "column", "Reorder a column (board creator or administrator)"),
-        cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Workflow column name or ID on the same board; required when tickets remain")], "board", "Remove a column and keep at least one workflow column (board creator or administrator)"),
+        cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Workflow column name or ID on this board. Required when tickets remain")], "board", "Remove a column and keep at least one workflow column (board creator or administrator)"),
         // Tickets
         cmd("ticket create", User, Write, vec![
             board(), Param { also_option: true, ..pos("title", Line(200), "Short summary; --title also works") }, opt("description", Text, "Markdown"),

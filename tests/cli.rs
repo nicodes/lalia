@@ -1194,7 +1194,8 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
     assert_eq!(create["id"], 1);
     assert_eq!(names(&create), ["id", "url", "board", "column", "assignees", "created_at", "notified", "inbox"]);
     let moved = w.ok(&["--as", "atlas-1", "ticket", "move", "1", "Done"]);
-    assert_eq!(names(&moved), ["id", "url", "column", "position", "updated_at", "inbox"]);
+    assert_eq!(names(&moved), ["id", "url", "column", "position", "status", "updated_at", "inbox"]);
+    assert_eq!(moved["status"], "open");
     w.ok(&["--as", "atlas-1", "ticket", "claim", "1"]);
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "release", "1"])["assignees"], json!([]), "a change to nothing is shown");
     assert_eq!(w.ok(&["--as", "atlas-1", "ticket", "view", "1", "--full"])["description"], long);
