@@ -4,6 +4,13 @@ import { attempt, confirmed, load, save, type Draft } from "./drafts";
 
 const LOST = "Lalia did not confirm the send. Your text is still here to try again.";
 
+export function submitOnEnter(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
+  // Some input methods report key code 229 when they commit text with Enter.
+  if (event.defaultPrevented || event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (!event.repeat) event.currentTarget.form?.requestSubmit();
+}
+
 /** Keep a draft and its retry key until Lalia confirms the write. */
 export function createPostDraft<T>(id: string, props: {
   send: (text: string, key: string) => Promise<T>;
@@ -68,14 +75,14 @@ export function TextComposer<T>(props: {
     <form class="text-composer" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <label>
         {props.label}
-        <textarea ref={field} rows={3} value={text()} readOnly={busy()}
+        <textarea ref={field} rows={3} value={text()} readOnly={busy()} enterkeyhint="send"
           onInput={(e) => edit(e.currentTarget.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); void send(); } }} />
+          onKeyDown={submitOnEnter} />
       </label>
       <Show when={problem()}>{(error) => <p class="problem" role="alert">{error()}</p>}</Show>
       <div class="text-composer-actions">
         <Show when={props.onCancel}><button type="button" disabled={busy()} onClick={props.onCancel}>Cancel</button></Show>
-        <button class="primary" disabled={!ready()}>{busy() ? "Sending" : props.action}</button>
+        <button class="primary" disabled={!ready()} title="Enter sends, Shift and Enter make a new line">{busy() ? "Sending" : props.action}</button>
       </div>
     </form>
   );
