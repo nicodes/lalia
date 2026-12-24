@@ -64,10 +64,13 @@ impl Error {
     /// Rebuild an error the daemon sent, so the CLI exits with the right status.
     pub fn from_json(value: &Value) -> Option<Self> {
         let body = value.get("error")?.as_object()?;
-        let code = CODES.iter().find(|c| Some(c.0) == body.get("code").and_then(Value::as_str))?.0;
+        let &(code, _, _, default_retryable, _) = CODES.iter().find(|c| Some(c.0) == body.get("code").and_then(Value::as_str))?;
         let mut extra = body.clone();
-        for key in ["code", "message", "retryable"] {
+        for key in ["code", "message"] {
             extra.shift_remove(key);
+        }
+        if body.get("retryable").and_then(Value::as_bool).is_none_or(|value| value == default_retryable) {
+            extra.shift_remove("retryable");
         }
         let message = body.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
         Some(Self { code, message, extra })
