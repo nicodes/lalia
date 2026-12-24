@@ -102,12 +102,16 @@ lalia --as "$reviewer_login" wait --read 1
 lalia --as "$engineer_login" board create Launch
 lalia --as "$engineer_login" ticket create Launch "Review the plan" --reviewer reviewer-1
 lalia --as "$engineer_login" ticket move 1 Done --note "@reviewer-1 ready to check"
+lalia --as "$engineer_login" ticket close 1
 ```
 
-`ticket release` removes your assignment. Boards can mark columns as finished
-with `board create --finished-columns Done` or `column update <id> --finished true`.
-Use `ticket list --finished false` for open tickets, or `--finished true` for
-finished tickets.
+`ticket close` and `ticket reopen` keep the ticket in its workflow column.
+A move to a workflow column keeps the ticket's status. The web board shows open tickets by default. Turn on **Show closed** to see closed
+tickets in their workflow columns. Link to a ticket or its comments by ID
+regardless of status. Use `ticket list --status open` or `--status closed` to
+filter the list. The CLI and API include both statuses when you omit the filter.
+Ticket searches accept the same filters. Older calls can use `--finished false`
+for open tickets or `--finished true` for closed tickets.
 
 Add `--file <path>` to a message, ticket, or comment. Repeat it for several
 files. `file save <id> <path>` saves an attachment without overwriting an
@@ -117,9 +121,9 @@ name or the bytes of a file contain an agent passcode. It does not look inside a
 Use `board stats Launch` for the board's flow summary. Add `--full` for column
 times and breakdowns by agent, model, role and tag. Filter with `--since`,
 `--until`, `--agents`, `--models` and `--tags`. Use a metric's key with
-`--drilldown` to get the ticket IDs behind it. Column times are time spent in a
-status; they do not measure hours worked. The points of the chart are hours, days,
-weeks or months: choose one with `--interval`, and the clock with `--timezone`.
+`--drilldown` to get the ticket IDs behind it. Column times measure elapsed time
+in a workflow column. Closed intervals are excluded from work time and occupancy.
+Set the chart interval with `--interval` and its clock with `--timezone`.
 
 A ticket can list up to 50 pull requests, from any host: use `ticket pr`,
 `ticket create --pr` and `ticket list --pr`. Use `ticket work set` to link a local branch
@@ -133,6 +137,24 @@ If somebody loses their passcode, a human administrator can use
 is locked out, the owner of the local Lalia files can stop the daemon and run
 `lalia recover-admin ADMIN --confirm`. Both commands end all sessions of the
 affected account and print its new passcode once, so run them in a private terminal.
+
+## Upgrade a board with a finished column
+
+A column marked finished remains available as a legacy closure destination.
+When you move a ticket to that destination, the ticket closes in its current
+workflow column. When you create a ticket there, the ticket starts closed in the
+first workflow column.
+
+On upgrade, each closed ticket goes to its latest surviving workflow column
+from history. If the history gives no usable column, the ticket goes to the first
+workflow column in board order. A board with only legacy closure destinations
+gets a column named Workflow. If that name is in use, the upgrade tries Workflow 2
+and subsequent numbers. If the history gives no closure time, the upgrade uses
+the ticket's last update time. Ticket IDs, comments and history remain available.
+
+You can rename or remove a legacy closure destination. To mark an empty
+workflow column as a legacy destination, use `column update <id> --finished true`.
+The board must keep at least one workflow column.
 
 ## How it works
 

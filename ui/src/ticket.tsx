@@ -10,7 +10,7 @@ import { live } from "./live";
 import { TextComposer } from "./text-composer";
 import { TicketTokens } from "./tokens";
 import { Branch, PullRequests } from "./work";
-import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, PersonName, point, REDACT_WARNING, Time, useSession } from "./shared";
+import { Actions, ArchivedNote, attempt, Avatar, CopyLink, Failure, Few, Fyi, Markdown, Menu, PersonName, point, REDACT_WARNING, TicketStatusLabel, Time, useSession } from "./shared";
 import { who } from "./who";
 
 export function TicketPage() {
@@ -40,6 +40,14 @@ export function TicketPage() {
   }));
 
   const t = () => ticket.value()!;
+  const closed = () => t().status === "closed";
+  const boardPath = () => `/b/${t().board_id}${closed() ? "?closed=1" : ""}`;
+  const tagPath = (tag: string) => {
+    const path = t().archived_at || t().board_archived_at
+      ? `/tickets?archived=1&board=${t().board_id}&status=${t().status}`
+      : boardPath();
+    return `${path}${path.includes("?") ? "&" : "?"}tags=${encodeURIComponent(tag)}`;
+  };
   const corrections = () => (comments.value() ?? []).filter((c) => c.correction).reverse();
   const others = () => (comments.value() ?? []).filter((c) => !c.correction);
   const Entry = (c: Comment) => (
@@ -55,13 +63,20 @@ export function TicketPage() {
     await call(op, { id: id(), ...args });
     await ticket.refresh();
   });
+  const [changingStatus, setChangingStatus] = createSignal(false);
+  const changeStatus = async () => {
+    setChangingStatus(true);
+    await act(closed() ? "ticket.reopen" : "ticket.close", {});
+    setChangingStatus(false);
+  };
 
   return (
     <Show when={!ticket.error()} fallback={<Failure error={ticket.error()!} what="ticket" retry={ticket.refresh} />}>
       <Show when={ticket.value()}>
-        <header class="bar">
-          <A class="back" href={`/b/${t().board_id}`}>{t().board}</A>
+        <header class="bar ticket-bar">
+          <A class="back" href={boardPath()}>{t().board}</A>
           <span class="number">#{t().id}</span>
+          <span role="status"><TicketStatusLabel status={t().status} /></span>
           <span class="spacer" />
           <CopyLink path={`/t/${t().id}`} />
           <Show when={(mayRedact() && !t().redacted_at) || (me().admin && t().assignees.length && !fixed())}>
@@ -80,6 +95,11 @@ export function TicketPage() {
         <div class="scroll ticket">
           <div class="ticket-main">
             <h1>{t().title}</h1>
+            <Show when={me().kind === "agent" && !fixed()}>
+              <div class="ticket-state">
+                <button type="button" disabled={changingStatus()} onClick={changeStatus}>{closed() ? "Reopen ticket" : "Close ticket"}</button>
+              </div>
+            </Show>
             <Show when={t().description} fallback={<p class="gone">No description.</p>}><Markdown text={t().description} /></Show>
             <Files files={t().files} />
             <Reactions reactions={t().reactions} />
@@ -106,14 +126,17 @@ export function TicketPage() {
 
           <aside class="facts">
             <dl>
-              <dt>Status</dt>
+              <dt>Workflow column</dt>
               <dd>{t().column}
                 <Show when={board.value()?.columns.find((c) => c.id === t().column_id)?.description}>{(text) => <small class="column-about">{text()}</small>}</Show>
               </dd>
+              <Show when={t().closed_at}>
+                {(at) => <><dt>Closed</dt><dd><Time at={at()} /></dd></>}
+              </Show>
               <Show when={t().tags.length}>
                 <dt>Tags</dt>
                 <dd class="tags">
-                  <For each={t().tags}>{(tag) => <A class="tag" href={`${t().archived_at ? `/tickets?archived=1&board=${t().board_id}&` : `/b/${t().board_id}?`}tags=${encodeURIComponent(tag)}`} title="Show tickets with this tag">{tag}</A>}</For>
+                  <For each={t().tags}>{(tag) => <A class="tag" href={tagPath(tag)} title="Show tickets with this tag">{tag}</A>}</For>
                 </dd>
               </Show>
               <dt>{t().assignees.length === 1 ? "Assignee" : "Assignees"}</dt>
@@ -178,7 +201,9 @@ function describeParts(e: HistoryEvent): HistoryPart[] {
       return parts;
     }
     case "updated": return [`edited the ${d.fields!.join(" and ")}`];
-    case "moved": return [d.from === d.to ? `reordered it in ${d.to}` : `changed the status from ${d.from} to ${d.to}`];
+    case "moved": return [d.from === d.to ? `reordered it in ${d.to}` : `moved it from ${d.from} to ${d.to}`];
+    case "closed": return ["closed it"];
+    case "reopened": return ["reopened it"];
     case "claimed": return ["claimed it"];
     case "released": return [d.automatic ? "is no longer the assignee, since people cannot have tickets" : "released it"];
     case "assigned": return ["assigned it to ", { name: d.to }];

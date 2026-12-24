@@ -33,9 +33,10 @@ pub fn list(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         Some(board) => format!("AND t.board_id = {}", ctx.container("boards", board)?),
         None => String::new(),
     };
+    let status = ticket_status::filter(args).unwrap_or("1");
     let select = format!("SELECT tag, ticket_count FROM (
         SELECT tag, count(*) AS ticket_count FROM ticket_tags tt JOIN tickets t ON t.id = tt.ticket_id JOIN boards b ON b.id = t.board_id
-        WHERE t.archived_at IS NULL AND b.archived_at IS NULL {scope} GROUP BY tag)");
+        WHERE t.archived_at IS NULL AND b.archived_at IS NULL AND {status} {scope} GROUP BY tag)");
     ctx.page_by::<String>(args, &select, "tag", Filter::default(), false, |_, r| {
         Ok(json!({ "tag": r.get::<_, String>(0)?, "ticket_count": r.get::<_, i64>(1)? }))
     })

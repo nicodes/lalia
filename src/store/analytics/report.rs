@@ -96,10 +96,10 @@ impl Summary {
         if period.contains(facts.created) {
             self.created.count(facts.id, drilldown, false);
         }
-        if let Some(finish) = &facts.finish && period.contains(finish.at) {
+        if let Some(&closed_at) = facts.closures.first() {
             self.finished.count(facts.id, drilldown, false);
-            self.cycle.sample(facts.id, drilldown, (finish.at - facts.created).num_milliseconds());
-            if let Some(ms) = finish.work_ms {
+            self.cycle.sample(facts.id, drilldown, (closed_at - facts.created).num_milliseconds());
+            if let Some(ms) = facts.work_to_close_ms {
                 self.work.sample(facts.id, drilldown, ms);
             }
         }
@@ -111,12 +111,12 @@ impl Summary {
         }
     }
 
-    fn json(&mut self, finished: bool) -> Value {
+    fn json(&mut self) -> Value {
         json!({
             "created": self.created.count_json(), "open": self.open.count_json(), "rework_tickets": self.rework.count_json(),
-            "finished": finished.then(|| self.finished.count_json()),
-            "creation_to_finished": finished.then(|| self.cycle.duration_json().0),
-            "work_start_to_finished": finished.then(|| self.work.duration_json().0),
+            "finished": self.finished.count_json(),
+            "creation_to_finished": self.cycle.duration_json().0,
+            "work_start_to_finished": self.work.duration_json().0,
         })
     }
 }
@@ -156,12 +156,12 @@ impl PeopleMetrics {
         }
     }
 
-    fn json(&mut self, finished: bool, review: bool) -> Value {
+    fn json(&mut self, review: bool) -> Value {
         json!({
-            "finished": finished.then(|| self.finished.count_json()), "open": self.open.count_json(),
+            "finished": self.finished.count_json(), "open": self.open.count_json(),
             "rework_tickets": self.rework.count_json(), "comments": self.comments.count_json(),
             "assignment_to_review": review.then(|| self.to_review.duration_json().0),
-            "assignment_to_finished": finished.then(|| self.to_finished.duration_json().0),
+            "assignment_to_finished": self.to_finished.duration_json().0,
             "review_request_to_response": self.response.duration_json().0,
         })
     }
@@ -222,14 +222,14 @@ impl<'a> Report<'a> {
 
     pub fn add(&mut self, facts: Facts) {
         self.count += 1;
-        let open = facts.waiting.as_ref().is_some_and(|waiting| !self.columns.finished(waiting.column));
+        let open = facts.waiting.as_ref().is_some_and(|waiting| waiting.open);
         let period = &self.options.period;
         let drilldown = &mut self.drilldown;
         self.summary.add(&facts, period, open, drilldown);
         if !self.options.detailed {
             return;
         }
-        self.series.add(&facts, self.columns, period, drilldown);
+        self.series.add(&facts, period, drilldown);
         for (index, ms) in &facts.visits {
             self.visits[*index].sample(facts.id, drilldown, *ms);
         }
@@ -270,18 +270,17 @@ impl<'a> Report<'a> {
     }
 
     pub fn finish(mut self, board_id: i64, board: String) -> Res<Value> {
-        let finished = self.columns.has_finished();
         let order = self.column_order();
         let unmapped: BTreeSet<_> = self.columns.list.iter().filter(|column| column.id.is_none()).map(|column| &column.name).collect();
         let mut result = json!({
             "board_id": board_id, "board": board, "since": stamp(self.options.period.since), "until": stamp(self.options.period.until),
-            "has_finished_columns": finished, "min_trend_tickets": MIN_TREND_TICKETS,
+            "has_finished_columns": self.columns.has_finished(), "min_trend_tickets": MIN_TREND_TICKETS,
             "work_start": if self.options.work.is_some() { "column_entry" } else { "first_assignment" },
             "work_column_id": self.options.work, "review_column_id": self.options.review,
-            "ticket_count": self.count, "unmapped_columns": unmapped, "summary": self.summary.json(finished),
+            "ticket_count": self.count, "unmapped_columns": unmapped, "summary": self.summary.json(),
         });
         if self.options.detailed {
-            self.details(&mut result, &order, finished);
+            self.details(&mut result, &order);
         }
         if let Some(key) = self.drilldown.key {
             if !has_metric(&result, key) {
@@ -308,7 +307,7 @@ impl<'a> Report<'a> {
         order
     }
 
-    fn details(&mut self, result: &mut Value, order: &[ColumnIndex], finished: bool) {
+    fn details(&mut self, result: &mut Value, order: &[ColumnIndex]) {
         let mut bottleneck: Option<(f64, &str)> = None;
         result["columns"] = order.iter().map(|&index| {
             let column = &self.columns.list[index];
@@ -326,7 +325,7 @@ impl<'a> Report<'a> {
         result["bottleneck_column_key"] = json!(bottleneck.map(|(_, key)| key));
         result["bucket"] = json!(self.series.unit);
         result["timezone"] = json!(self.options.timezone.name());
-        result["series"] = if self.count >= MIN_TREND_TICKETS { self.series.json(order, self.columns, finished) } else { json!([]) };
+        result["series"] = if self.count >= MIN_TREND_TICKETS { self.series.json(order, self.columns) } else { json!([]) };
         let until = self.options.period.until;
         self.open.sort_by_key(|ticket| (ticket.created, ticket.id));
         result["oldest_open"] = self.open.iter().take(10).map(|ticket| ticket.json(self.columns, until)).collect::<Vec<_>>().into();
@@ -335,22 +334,22 @@ impl<'a> Report<'a> {
         let review = self.options.review.is_some();
         result["agents"] = self.agents.iter_mut().map(|(name, metrics)| {
             let person = self.people.get(name).expect("participation only includes known agents");
-            json!({ "username": name, "model": person.model, "role": person.role, "metrics": metrics.json(finished, review) })
+            json!({ "username": name, "model": person.model, "role": person.role, "metrics": metrics.json(review) })
         }).collect::<Vec<_>>().into();
-        result["models"] = groups_json(&mut self.models, finished, review);
-        result["roles"] = groups_json(&mut self.roles, finished, review);
+        result["models"] = groups_json(&mut self.models, review);
+        result["roles"] = groups_json(&mut self.roles, review);
         result["tags"] = self.tags.iter_mut().map(|(name, tag)| {
             let columns: Vec<_> = order.iter().filter_map(|index| {
                 let measure = tag.columns.get_mut(index)?;
                 Some(json!({ "column_key": self.columns.list[*index].key, "time_in_column": measure.duration_json().0 }))
             }).collect();
-            json!({ "name": name, "summary": tag.summary.json(finished), "columns": columns })
+            json!({ "name": name, "summary": tag.summary.json(), "columns": columns })
         }).collect::<Vec<_>>().into();
     }
 }
 
-fn groups_json(groups: &mut BTreeMap<String, PeopleMetrics>, finished: bool, review: bool) -> Value {
-    groups.iter_mut().map(|(name, metrics)| json!({ "name": name, "metrics": metrics.json(finished, review) })).collect::<Vec<_>>().into()
+fn groups_json(groups: &mut BTreeMap<String, PeopleMetrics>, review: bool) -> Value {
+    groups.iter_mut().map(|(name, metrics)| json!({ "name": name, "metrics": metrics.json(review) })).collect::<Vec<_>>().into()
 }
 
 fn has_metric(value: &Value, key: &str) -> bool {
@@ -414,35 +413,35 @@ impl Series {
         Ok(Self { unit, buckets })
     }
 
-    fn add(&mut self, facts: &Facts, columns: &Columns, period: &Period, drilldown: &mut Drilldown) {
+    fn add(&mut self, facts: &Facts, period: &Period, drilldown: &mut Drilldown) {
         if period.contains(facts.created) {
             let index = self.buckets.partition_point(|bucket| bucket.until <= facts.created);
             self.buckets[index].created.count(facts.id, drilldown, false);
         }
-        if let Some(finish) = &facts.finish && period.contains(finish.at) {
-            let index = self.buckets.partition_point(|bucket| bucket.until <= finish.at);
+        for at in &facts.closures {
+            let index = self.buckets.partition_point(|bucket| bucket.until <= *at);
             self.buckets[index].finished.count(facts.id, drilldown, false);
         }
-        for (column, start, end) in &facts.intervals {
-            let first = self.buckets.partition_point(|bucket| bucket.until <= *start);
-            let last = self.buckets.partition_point(|bucket| bucket.until <= *end);
+        for interval in &facts.intervals {
+            let first = self.buckets.partition_point(|bucket| bucket.until <= interval.start);
+            let last = self.buckets.partition_point(|bucket| bucket.until <= interval.end);
             for bucket in &mut self.buckets[first..last] {
-                bucket.occupancy[*column].count(facts.id, drilldown, false);
-                if !columns.finished(*column) {
+                bucket.occupancy[interval.column].count(facts.id, drilldown, false);
+                if interval.open {
                     bucket.open.count(facts.id, drilldown, false);
                 }
             }
         }
     }
 
-    fn json(&self, order: &[ColumnIndex], columns: &Columns, finished: bool) -> Value {
+    fn json(&self, order: &[ColumnIndex], columns: &Columns) -> Value {
         self.buckets.iter().map(|bucket| {
             let occupancy: Vec<_> = order.iter().map(|&index| json!({
                 "column_key": columns.list[index].key, "occupancy": bucket.occupancy[index].count_json(),
             })).collect();
             json!({
                 "since": stamp(bucket.since), "until": stamp(bucket.until), "created": bucket.created.count_json(),
-                "finished": finished.then(|| bucket.finished.count_json()), "open": bucket.open.count_json(), "columns": occupancy,
+                "finished": bucket.finished.count_json(), "open": bucket.open.count_json(), "columns": occupancy,
             })
         }).collect::<Vec<_>>().into()
     }

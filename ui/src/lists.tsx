@@ -1,11 +1,11 @@
 import { A, useSearchParams } from "@solidjs/router";
 import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
-import { all, call, type Board, type Hit, type Page, type Ticket } from "./api";
+import { all, call, type Board, type Hit, type Page, type Ticket, type TicketStatusFilter } from "./api";
 import { Crews } from "./crew";
 import { toComment, toMessage } from "./links";
 import { live } from "./live";
 import { allTags, TagField, useTagFilter } from "./tags";
-import { Empty, Failure, Time, useSession } from "./shared";
+import { Empty, Failure, TicketStatusLabel, Time, useSession } from "./shared";
 
 const ListPage = (props: { title: string; about: string; children: JSX.Element }) => (
   <>
@@ -24,24 +24,37 @@ export async function some<T>(pages: number, op: string, args: object): Promise<
   return page;
 }
 
+const ticketStatus = (value?: string): TicketStatusFilter => value === "closed" || value === "all" ? value : "open";
+
+function StatusFilter(props: { value: TicketStatusFilter; onChange: (status: TicketStatusFilter) => void }) {
+  return (
+    <select aria-label="Ticket status" value={props.value} onChange={(e) => props.onChange(ticketStatus(e.currentTarget.value))}>
+      <option value="open">Open tickets</option>
+      <option value="closed">Closed tickets</option>
+      <option value="all">All ticket statuses</option>
+    </select>
+  );
+}
+
 /** Tickets on every board, narrowed by tags, board and assignee. */
 export function TicketsPage() {
   const { users } = useSession();
-  const [params, setParams] = useSearchParams<{ board?: string; assignee?: string; reviewer?: string; open?: string; archived?: string }>();
+  const [params, setParams] = useSearchParams<{ board?: string; assignee?: string; reviewer?: string; open?: string; status?: string; archived?: string }>();
+  const status = () => ticketStatus(params.status);
   const filter = useTagFilter();
   const [pages, setPages] = createSignal(1);
   const boards = live(() => 1, async () => (await Promise.all([false, true].map((archived) => all<Board>("board.list", { archived })))).flat(), (c) => c.type === "board");
-  const tags = allTags(() => params.board);
-  const tickets = live(() => JSON.stringify({ board: params.board, assignee: params.assignee, reviewer: params.reviewer, open: params.open, archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
+  const tags = allTags(() => params.board, status);
+  const tickets = live(() => JSON.stringify({ board: params.board, assignee: params.assignee, reviewer: params.reviewer, status: status(), archived: params.archived, tags: filter.chosen(), pages: pages() }), () =>
     some<Ticket>(pages(), "ticket.list", {
       board: params.board ?? null, tags: filter.chosen().length ? filter.chosen() : null,
-      assignee: params.assignee && params.assignee !== "-" ? params.assignee : null, reviewer: params.reviewer ?? null, unassigned: params.assignee === "-" || null, archived: !!params.archived, finished: params.open ? false : null,
+      assignee: params.assignee && params.assignee !== "-" ? params.assignee : null, reviewer: params.reviewer ?? null, unassigned: params.assignee === "-" || null, archived: !!params.archived, status: status(),
     }), (c) => c.type === "ticket" || c.type === "board" || c.type === "redacted");
-  createEffect(on([() => params.board, () => params.assignee, () => params.reviewer, () => params.open, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
+  createEffect(on([() => params.board, () => params.assignee, () => params.reviewer, status, () => params.archived, () => filter.chosen().join()], () => setPages(1), { defer: true }));
   return (
     <ListPage title="Tickets" about="On every board, by tag.">
       <div class="create">
-        <TagField label="Filter by tag" board={params.board} chosen={filter.chosen()} onChange={filter.choose} />
+        <TagField label="Filter by tag" board={params.board} status={status()} chosen={filter.chosen()} onChange={filter.choose} />
         <select aria-label="Board" onChange={(e) => setParams({ board: e.currentTarget.value || undefined })}>
           <option value="">All boards</option><For each={boards.value()}>{(b) => <option value={b.id} selected={String(b.id) === params.board}>{b.name}{b.archived_at ? " (archived)" : ""}</option>}</For>
         </select>
@@ -53,11 +66,8 @@ export function TicketsPage() {
           <option value="">Any reviewer</option>
           <For each={users().filter((u) => u.kind === "agent")}>{(u) => <option value={u.username} selected={u.username === params.reviewer}>Reviewed by {u.username}</option>}</For>
         </select>
-        <div class="switch" role="group" aria-label="Show">
-          <button aria-pressed={!params.archived && !params.open} onClick={() => setParams({ archived: undefined, open: undefined })}>Current</button>
-          <button aria-pressed={!!params.open} title="Without the finished tickets" onClick={() => setParams({ archived: undefined, open: "1" })}>Open</button>
-          <button aria-pressed={!!params.archived} onClick={() => setParams({ archived: "1", open: undefined })}>Archived</button>
-        </div>
+        <StatusFilter value={status()} onChange={(value) => setParams({ status: value === "open" ? undefined : value, open: undefined })} />
+        <label class="check-filter"><input type="checkbox" checked={!!params.archived} onChange={(e) => setParams({ archived: e.currentTarget.checked ? "1" : undefined })} />Archived only</label>
       </div>
       <Show when={!filter.chosen().length && !params.archived && tags.value()?.length}>
         <section class="tags-in-use" aria-label="Tags in use">
@@ -72,7 +82,7 @@ export function TicketsPage() {
               <For each={page().data} fallback={<Empty title={params.archived ? "No archived tickets here" : "No tickets match"} />}>
                 {(t) => (
                   <li class="ticket-row">
-                    <A class="ticket-link" href={`/t/${t.id}`}><b><span class="number">#{t.id}</span> {t.title}</b></A>
+                    <A class="ticket-link" href={`/t/${t.id}`}><b><span class="number">#{t.id}</span> {t.title}</b> <TicketStatusLabel status={t.status} /></A>
                     <span class="tags"><For each={t.tags}>{(tag) => <span class="tag">{tag}</span>}</For></span>
                     <small>{t.board}, {t.column}</small>
                     <Crews ticket={t} />
@@ -89,16 +99,17 @@ export function TicketsPage() {
 }
 
 export function SearchPage() {
-  const [params, setParams] = useSearchParams<{ q?: string }>();
+  const [params, setParams] = useSearchParams<{ q?: string; status?: string }>();
   const [pages, setPages] = createSignal(1);
-  const hits = live(() => (params.q ? { q: params.q, pages: pages() } : undefined), async ({ q, pages }) => {
-    return some<Hit>(pages, "search", { query: q });
-  }, (c) => ["redacted", "channels", "board", "ticket"].includes(c.type));
+  const hits = live(() => (params.q ? { q: params.q, status: ticketStatus(params.status), pages: pages() } : undefined),
+    ({ q, status, pages }) => some<Hit>(pages, "search", { query: q, status }),
+    (c) => ["redacted", "channels", "board", "ticket"].includes(c.type));
   return (
     <ListPage title="Search" about="Messages, tickets and comments as they are now.">
       <form class="create" role="search" onSubmit={(e) => { e.preventDefault(); setPages(1); setParams({ q: String(new FormData(e.currentTarget).get("q")).trim() || undefined }); }}>
         <input type="search" name="q" aria-label="Search for" placeholder="Words that must all appear" value={params.q ?? ""} />
-        <button class="primary">Search</button>
+        <StatusFilter value={ticketStatus(params.status)} onChange={(status) => { setPages(1); setParams({ status: status === "open" ? undefined : status }); }} />
+        <button type="submit" class="primary">Search</button>
       </form>
       <Show when={!hits.error()} fallback={<Failure error={hits.error()!} what="search" retry={hits.refresh} />}>
         <Show when={params.q ? hits.value() : undefined}>
@@ -107,7 +118,7 @@ export function SearchPage() {
               <For each={page().data} fallback={<Empty title={`Nothing contains “${params.q}”`} />}>
                 {(h) => (
                   <li><A href={h.kind === "message" ? toMessage(h.channel!, h.id) : h.kind === "comment" ? toComment(h.ticket_id!, h.id) : `/t/${h.ticket_id}`}>
-                    <b>{h.kind === "message" ? `#${h.channel}` : `${h.kind === "comment" ? "Comment on" : "Ticket"} #${h.ticket_id}`}</b><span>{h.preview}</span><small>{h.archived ? "Archived. " : ""}{h.author}, <Time at={h.created_at} /></small>
+                    <b>{h.kind === "message" ? `#${h.channel}` : `${h.kind === "comment" ? "Comment on" : "Ticket"} #${h.ticket_id}`}<Show when={h.status}>{(status) => <> <TicketStatusLabel status={status()} /></>}</Show></b><span>{h.preview}</span><small>{h.archived ? "Archived. " : ""}{h.author}, <Time at={h.created_at} /></small>
                   </A></li>
                 )}
               </For>

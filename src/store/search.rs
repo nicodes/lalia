@@ -2,14 +2,13 @@ use super::*;
 
 const HIT: &str = "SELECT d.id, d.kind, d.item_id, u.name, documents_fts.content, d.created_at,
     c.name, t.id, (c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR b.archived_at IS NOT NULL),
-    snippet(documents_fts, 0, char(30), char(31), ' … ', 20)
+    snippet(documents_fts, 0, char(30), char(31), ' … ', 20), t.closed_at IS NOT NULL
     FROM documents d JOIN documents_fts ON documents_fts.rowid = d.id JOIN users u ON u.id = d.author_id
     LEFT JOIN messages m ON d.kind = 'message' AND m.id = d.item_id
     LEFT JOIN channels c ON c.id = m.channel_id
     LEFT JOIN comments k ON d.kind = 'comment' AND k.id = d.item_id
     LEFT JOIN tickets t ON t.id = CASE d.kind WHEN 'ticket' THEN d.item_id WHEN 'comment' THEN k.ticket_id END
-    LEFT JOIN boards b ON b.id = t.board_id
-    LEFT JOIN columns tc ON tc.id = t.column_id";
+    LEFT JOIN boards b ON b.id = t.board_id";
 
 fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
     let mut filter = Filter::default();
@@ -38,8 +37,8 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
         filter.and("(d.kind = 'message' OR t.id = ?)", ticket);
     }
     ticket_people::filter(ctx, args, &mut filter, true)?;
-    if let Some(finished) = args.opt_bool("finished") {
-        filter.and("(d.kind = 'message' OR tc.finished = ?)", finished);
+    if let Some(status) = ticket_status::filter(args) {
+        filter.raw(format!("(d.kind = 'message' OR {status})"));
     }
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("(d.kind = 'message' OR EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?))", tag.to_owned());
@@ -56,8 +55,9 @@ fn search(ctx: &mut Ctx, args: &Args, kinds: &[&str]) -> Res<Value> {
         let (text, truncated) = if full { (content, false) } else {
             excerpt(&r.get::<_, String>(9)?, &content)
         };
+        let status = if kind == "message" { None } else { Some(ticket_status::name(r.get(10)?)) };
         Ok(json!({
-            "kind": kind, "id": id, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
+            "kind": kind, "status": status, "id": id, "author": r.get::<_, String>(3)?, "preview": text, "truncated": truncated,
             "channel": r.get::<_, Option<String>>(6)?, "ticket_id": r.get::<_, Option<i64>>(7)?, "created_at": r.get::<_, String>(5)?,
             "archived": r.get::<_, bool>(8)?,
             "files": attachments::list(ctx, &kind, id)?,

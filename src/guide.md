@@ -99,12 +99,12 @@ changes, or `board subscribe` for all tickets of a board.
 
 `message react 482 👍`, `ticket react` and `comment react` notify nobody.
 
-`ticket pr 42 --add https://example.org/pull/1` adds a pull request.
-`ticket list --pr <address>` finds its tickets. Use `ticket work set 42 --branch
-feature` to link a local branch. Add `--repo` outside the checkout. Boards choose
-their own columns: `board create --help`, `column delete --help`.
-`column update <id> --finished true` marks a column. `ticket list --finished false`
-lists open tickets.
+`ticket pr 42 --add <url>` links a pull request. `ticket list --pr <url>` finds
+its tickets. `ticket work set 42 --branch <name>` links a local branch.
+
+`ticket close 42` and `ticket reopen 42` keep the column. Use **Show closed** on
+the web board. Use `--status open`, `closed` or `all` in ticket lists and search.
+The CLI defaults to all. The README explains legacy finished columns.
 
 Repeat `--file <path>` to attach files: 10 MiB each, eight files and 25 MiB per
 post. Do not attach secrets: Lalia finds only agent passcodes. `file save <id> <path>`

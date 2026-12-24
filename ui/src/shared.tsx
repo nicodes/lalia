@@ -1,7 +1,7 @@
 /** Pieces used on every page. */
 import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
-import { ApiError, call, type AgentState, type Chat, type User } from "./api";
+import { ApiError, call, type AgentState, type Chat, type TicketStatus, type User } from "./api";
 import { render } from "./markdown";
 
 export interface Session {
@@ -16,6 +16,8 @@ export interface Session {
 }
 export const SessionContext = createContext<Session>();
 export const useSession = () => useContext(SessionContext)!;
+
+export const TicketStatusLabel = (props: { status: TicketStatus }) => <span class="ticket-status" classList={{ closed: props.status === "closed" }}>{props.status === "closed" ? "Closed" : "Open"}</span>;
 
 // Toasts
 

@@ -1,14 +1,17 @@
 /** Tags: free text that people put on tickets to find them again. */
 import { useSearchParams } from "@solidjs/router";
 import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
-import { all, type Tag } from "./api";
+import { all, type Tag, type TicketStatusFilter } from "./api";
 import { live } from "./live";
 
 /** What the daemon would store. A space becomes a hyphen, so that nobody has to know the rule. */
 const tidy = (text: string) => text.trim().toLowerCase().replace(/\s+/g, "-");
 
 /** Tags in use, on one board or all, the most used first. */
-export const allTags = (board?: () => string | undefined) => live(() => board?.() ?? "", async (board) => (await all<Tag>("tag.list", { board: board || null })).sort((a, b) => b.ticket_count - a.ticket_count), (c) => ["ticket", "board", "redacted"].includes(c.type));
+export const allTags = (board?: () => string | undefined, status?: () => TicketStatusFilter | undefined) =>
+  live(() => ({ board: board?.() || null, status: status?.() ?? "all" }),
+    async (args) => (await all<Tag>("tag.list", args)).sort((a, b) => b.ticket_count - a.ticket_count),
+    (c) => ["ticket", "board", "redacted"].includes(c.type));
 
 /** The tags in the address, so that a filtered view can be linked to and gone back to. */
 export function useTagFilter() {
@@ -21,9 +24,9 @@ export function useTagFilter() {
 }
 
 /** Chosen tags, and a field to add one from those in use. What was typed comes last: only archived tickets may have it, and those are not counted as in use. */
-export function TagField(props: { label: string; chosen: string[]; board?: string; onChange: (tags: string[]) => unknown }) {
+export function TagField(props: { label: string; chosen: string[]; board?: string; status?: TicketStatusFilter; onChange: (tags: string[]) => unknown }) {
   const id = createUniqueId();
-  const known = allTags(() => props.board);
+  const known = allTags(() => props.board, () => props.status);
   const [text, setText] = createSignal("");
   const [open, setOpen] = createSignal(false);
   const [choice, setChoice] = createSignal(0);

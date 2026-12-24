@@ -95,8 +95,9 @@ pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
             Tz::from_str_insensitive(name).map_err(|_| invalid(format!("There is no time zone `{name}`. Use a name such as America/Los_Angeles or UTC.")).with("argument", "timezone"))
         })?,
     };
+    let status = history::StatusHistory::load(ctx)?;
     let tickets = history::load_tickets(ctx, board_id, &options)?;
-    let columns = history::Columns::load(ctx, board_id, &tickets)?;
+    let columns = history::Columns::load(ctx, board_id, &tickets, &status)?;
     let people = if options.detailed || options.filter.by_person() { history::People::load(ctx)? } else { history::People::default() };
     let mut report = report::Report::new(&options, &columns, &people, drilldown, args.opt_int("after_id"), args.opt_int("limit"))?;
     let spends = options.detailed && drilldown.is_none();
@@ -105,8 +106,8 @@ pub(super) fn stats(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         if spends {
             spent.tags.insert(ticket.id, ticket.tags(options.period.until));
         }
-        if let Some(facts) = history::replay(ticket, &options, &columns, &people) {
-            if facts.finish.as_ref().is_some_and(|finish| options.period.contains(finish.at)) {
+        if let Some(facts) = history::replay(ticket, &options, &columns, &people, &status) {
+            if !facts.closures.is_empty() {
                 spent.finished.insert(facts.id);
             }
             report.add(facts);

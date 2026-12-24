@@ -47,6 +47,20 @@ impl Board {
         self.store.call("board.stats", Some(&self.token), args).unwrap()
     }
 
+    fn change_at(&self, op: &str, args: Value, at: &str) -> Value {
+        let id = args["id"].as_i64().unwrap();
+        let result = self.store.call(op, Some(&self.token), args).unwrap();
+        self.store.db().execute("UPDATE ticket_events SET created_at = ?1 WHERE
+            id = (SELECT max(id) FROM ticket_events WHERE ticket_id = ?2)", params![at, id]).unwrap();
+        result
+    }
+
+    fn mark_legacy_history(&self, db: &Connection) {
+        db.execute_batch("UPDATE meta SET value = (SELECT max(id) FROM ticket_events)
+            WHERE key = 'ticket_status_legacy_event_id';
+            INSERT INTO legacy_finished_columns SELECT id, board_id, name FROM columns WHERE finished;").unwrap();
+    }
+
     fn fill(&self, count: i64) {
         let mut db = self.store.db();
         let tx = db.transaction().unwrap();
@@ -96,6 +110,7 @@ impl Board {
         tx.execute("DELETE FROM model_history WHERE user_id = ?1", [self.actor]).unwrap();
         tx.execute("INSERT INTO model_history (user_id, previous_model, model, changed_at) VALUES (?1, 'old-model', 'new-model', '2025-01-05T12:00:00.000Z')",
             [self.actor]).unwrap();
+        self.mark_legacy_history(&tx);
         tx.commit().unwrap();
     }
 
@@ -268,14 +283,14 @@ fn no_finished_column_and_empty_board() {
     assert_eq!(empty["ticket_count"], 0);
     assert_eq!(empty["series"], json!([]));
     assert!(!empty["has_finished_columns"].as_bool().unwrap());
-    assert!(empty["summary"]["finished"].is_null());
+    count(&empty["summary"]["finished"], 0, 0);
     assert!(empty["columns"][0]["waiting"]["median_seconds"].is_null());
     board.fill(6);
     let no_finish = board.stats(json!({ "full": true }));
     count(&no_finish["summary"]["open"], 6, 6);
-    assert!(no_finish["summary"]["creation_to_finished"].is_null());
-    assert!(no_finish["summary"]["work_start_to_finished"].is_null());
-    assert!(no_finish["series"][7]["finished"].is_null());
+    assert_eq!(no_finish["summary"]["creation_to_finished"]["samples"], 0);
+    assert_eq!(no_finish["summary"]["work_start_to_finished"]["samples"], 0);
+    count(&no_finish["series"][7]["finished"], 0, 0);
     assert!(no_finish["agents"][0]["metrics"]["assignment_to_review"].is_null());
 }
 
@@ -296,6 +311,7 @@ fn ambiguous_old_names_stay_separate_and_new_ids_survive_name_reuse() {
     board.event(&db, 5, &at(1), "created", json!({ "column": "Queue" }));
     board.move_ticket(&db, 5, 3, "Queue", "Old");
     board.move_ticket(&db, 5, 4, "Old", "Old"); // Reorder in the last column.
+    board.mark_legacy_history(&db);
     drop(db);
     let stats = board.stats(json!({ "full": true }));
     assert_eq!(stats["unmapped_columns"], json!(["Old"]));
@@ -311,6 +327,118 @@ fn ambiguous_old_names_stay_separate_and_new_ids_survive_name_reuse() {
     duration(&before_later_move["columns"][4]["waiting"], 1, 1, 1.0, 1.0, 1.0);
     let open = board.stats(json!({ "drilldown": stats["summary"]["open"]["key"] }));
     assert_eq!(open["data"], json!([2, 3, 4]));
+}
+
+#[test]
+fn close_reopen_and_move_without_a_finished_column() {
+    let board = Board::new(false);
+    let [queue, work, review, _] = board.columns[..] else { unreachable!() };
+    {
+        let db = board.store.db();
+        board.ticket(&db, 1, work, 1);
+        board.event(&db, 1, &at(1), "created", json!({ "column": "Work", "column_id": work, "assignees": [AMBER] }));
+        db.execute("INSERT INTO ticket_tags VALUES (1, 'fast')", []).unwrap();
+        for id in 2..=5 {
+            board.ticket(&db, id, queue, 1);
+        }
+    }
+    let id = json!({ "id": 1 });
+    board.change_at("ticket.close", id.clone(), &at(3));
+    let moved = board.change_at("ticket.move", json!({ "id": 1, "column": "Review" }), &at(4));
+    assert_eq!(moved["status"], "closed");
+    assert_eq!(moved["column_id"], review);
+    board.change_at("ticket.reopen", id.clone(), &at(5));
+    board.change_at("ticket.close", id.clone(), "2025-01-06T06:00:00.000Z");
+    board.change_at("ticket.reopen", id.clone(), "2025-01-06T12:00:00.000Z");
+    board.change_at("ticket.close", id, "2025-01-06T18:00:00.000Z");
+
+    let before = board.stats(json!({ "until": at(3) }));
+    count(&before["summary"]["open"], 5, 5);
+    count(&before["summary"]["finished"], 0, 0);
+    let closed = board.stats(json!({ "until": at(5), "full": true }));
+    assert_eq!(closed["has_finished_columns"], false);
+    count(&closed["summary"]["open"], 4, 4);
+    count(&closed["summary"]["finished"], 1, 1);
+    count(&closed["series"][3]["columns"][2]["occupancy"], 0, 0);
+    assert_eq!(closed["columns"][2]["waiting"]["samples"], 0);
+    assert_eq!(closed["oldest_open"].as_array().unwrap().len(), 4);
+
+    let reopened = board.stats(json!({ "until": at(6), "full": true }));
+    count(&reopened["summary"]["open"], 5, 5);
+    count(&reopened["series"][4]["columns"][2]["occupancy"], 1, 1);
+    duration(&reopened["columns"][2]["waiting"], 1, 1, 1.0, 1.0, 1.0);
+
+    let all = board.stats(json!({ "full": true, "interval": "day" }));
+    count(&all["summary"]["finished"], 1, 1);
+    duration(&all["summary"]["creation_to_finished"], 1, 1, 2.0, 2.0, 2.0);
+    duration(&all["columns"][1]["time_in_column"], 1, 1, 2.0, 2.0, 2.0);
+    duration(&all["columns"][2]["time_in_column"], 1, 1, 1.5, 1.5, 1.5);
+    count(&all["series"][2]["finished"], 1, 1);
+    count(&all["series"][5]["finished"], 1, 1);
+    count(&all["series"][5]["columns"][2]["occupancy"], 0, 0);
+    assert_eq!(board.stats(json!({ "interval": "day", "drilldown": all["series"][5]["finished"]["key"] }))["data"], json!([1]));
+
+    let late = board.stats(json!({ "since": at(5), "full": true }));
+    count(&late["summary"]["finished"], 1, 1);
+    duration(&late["summary"]["creation_to_finished"], 1, 1, 5.25, 5.25, 5.25);
+    duration(&late["summary"]["work_start_to_finished"], 1, 1, 3.25, 3.25, 3.25);
+    duration(&late["agents"][0]["metrics"]["assignment_to_finished"], 1, 1, 3.25, 3.25, 3.25);
+    count(&late["tags"][0]["summary"]["finished"], 1, 1);
+    assert_eq!(board.stats(json!({ "since": at(5), "drilldown": "board:finished" }))["data"], json!([1]));
+}
+
+#[test]
+fn migrated_closures_survive_remap_and_reused_column_names() {
+    let path = std::env::temp_dir().join(format!("lalia-analytics-upgrade-{}.sqlite", secret()));
+    let mut board = Board::open(&path, true);
+    let [queue, work, _, shipped] = board.columns[..] else { unreachable!() };
+    {
+        let db = board.store.db();
+        db.execute_batch(include_str!("../../../tests/sql/before_31.sql")).unwrap();
+        db.pragma_update(None, "user_version", 30).unwrap();
+        board.ticket(&db, 1, shipped, 1);
+        board.event(&db, 1, &at(1), "created", json!({ "column": "Work" }));
+        board.move_ticket(&db, 1, 3, "Work", "Shipped");
+        board.ticket(&db, 2, shipped, 1);
+        board.event(&db, 2, &at(1), "created", json!({ "column": "Queue", "column_id": queue }));
+        db.execute("UPDATE tickets SET updated_at = ?1 WHERE id = 2", [at(4)]).unwrap();
+        board.ticket(&db, 3, queue, 1);
+        board.event(&db, 3, &at(1), "created", json!({ "column": "Queue" }));
+        board.move_ticket(&db, 3, 2, "Queue", "Shipped");
+        board.move_ticket(&db, 3, 5, "Shipped", "Queue");
+        for id in 4..=5 {
+            board.ticket(&db, id, work, 1);
+        }
+    }
+    drop(board.store);
+    board.store = Store::open(&path).unwrap();
+    // Keep the actual migration snapshots and place the cutover on a fixed day.
+    board.store.db().execute("UPDATE meta SET value = ?1 WHERE key = 'ticket_status_cutover_at'", [at(6)]).unwrap();
+    let deleted = board.store.call("column.delete", Some(&board.token), json!({ "id": shipped }));
+    deleted.unwrap();
+    board.store.call("column.create", Some(&board.token), json!({ "board": "Workshop", "name": "Shipped", "finished": true })).unwrap();
+    board.change_at("ticket.reopen", json!({ "id": 1 }), &at(7));
+    board.change_at("ticket.close", json!({ "id": 1 }), &at(8));
+
+    let historical = board.stats(json!({ "full": true, "until": at(6), "interval": "day" }));
+    count(&historical["summary"]["finished"], 3, 3);
+    count(&historical["summary"]["open"], 3, 3);
+    let old_key = format!("column:{shipped}");
+    let by_column = |day: usize| {
+        historical["series"][day]["columns"].as_array().unwrap().iter().find(|col| col["column_key"] == old_key).unwrap()
+    };
+    count(&by_column(2)["occupancy"], 2, 2);
+    count(&by_column(3)["occupancy"], 3, 3);
+    assert_eq!(board.stats(json!({ "until": at(6), "interval": "day", "drilldown": by_column(3)["occupancy"]["key"] }))["data"], json!([1, 2, 3]));
+    let migrated = board.stats(json!({ "full": true, "interval": "day" }));
+    count(&migrated["series"][5]["open"], 3, 3);
+    count(&migrated["series"][6]["open"], 4, 4);
+    count(&migrated["series"][7]["open"], 3, 3);
+    count(&migrated["series"][7]["finished"], 1, 1);
+    let after = board.stats(json!({ "since": at(6), "drilldown": "board:finished" }));
+    assert_eq!(after["data"], json!([1]));
+    drop(board);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

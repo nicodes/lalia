@@ -91,6 +91,7 @@ fn makes(group: &str, verb: &str, source: &Source) -> bool {
         Source::Comment(_) => group == "ticket" && matches!(verb, "comment" | "move" | "assign" | "review"),
         Source::Ticket { event, .. } => match (group, event.as_str(), verb) {
             ("ticket", "created", "create") | ("ticket", "updated", "update") | ("ticket", "moved", "move") |
+            ("ticket", "closed", "close" | "move" | "create") | ("ticket", "reopened", "reopen") |
             ("ticket", "claimed", "claim") | ("ticket", "assigned", "assign") | ("ticket", "released", "release") |
             ("ticket", "tagged", "tag") | ("ticket", "prs_changed", "pr" | "create") | ("ticket", "archived", "archive") | ("ticket", "restored", "restore") |
             ("ticket", "work_set" | "work_cleared", "work") |
@@ -167,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_membership_history_and_review_notes() {
+    fn matches_ticket_history_and_review_notes() {
         let event = |name: &str| Source::Ticket { id: 42, event: name.to_owned() };
         assert!(matching_call("lalia --as atlas ticket review 42 --add hermes", "atlas", &event("reviewers_changed")));
         assert!(matching_call("lalia --as atlas ticket review 42 --add hermes --note Ready", "atlas", &Source::Comment(1)));
@@ -178,6 +179,29 @@ mod tests {
         assert!(matching_call("lalia --as atlas ticket create Tasks --title T --pr https://example.org/pull/1", "atlas", &event("prs_changed")));
         assert!(matching_call("lalia --login-file ~/.atlas/login ticket claim 42", "atlas", &event("claimed")));
         assert!(!matching_call("lalia --as atlas ticket assign 42 hermes", "atlas", &event("reviewers_changed")));
+        assert!(matching_call("lalia --as atlas ticket close 42", "atlas", &event("closed")));
+        assert!(matching_call("lalia --as atlas ticket move 42 Filed", "atlas", &event("closed")));
+        assert!(matching_call("lalia --as atlas ticket create Tasks --title T --column Filed", "atlas", &event("closed")));
+        assert!(matching_call("lalia --as atlas ticket reopen 42", "atlas", &event("reopened")));
+        assert!(!matching_call("lalia --as atlas ticket move 42 Queue", "atlas", &event("reopened")));
+    }
+
+    #[test]
+    fn matches_ticket_status_event_results() {
+        use serde_json::json;
+
+        let at = "2026-01-02T12:00:00.000Z";
+        let moment = Moment { user: 1, username: "atlas".into(), at: at.parse().unwrap(), source: None };
+        let closed = Source::Ticket { id: 42, event: "closed".into() };
+        let reopened = Source::Ticket { id: 42, event: "reopened".into() };
+        let result = |status| json!({"id": 42, "status": status, "updated_at": at});
+        assert!(answers(&result("closed"), &moment, &closed));
+        assert!(answers(&result("open"), &moment, &reopened));
+        assert!(!answers(&result("open"), &moment, &closed));
+        assert!(!answers(&result("closed"), &moment, &reopened));
+        let created = json!({"id": 42, "board": "Tasks", "column": "Queue", "created_at": at});
+        assert!(answers(&created, &moment, &closed));
+        assert!(!answers(&created, &moment, &reopened));
     }
 }
 
@@ -194,7 +218,18 @@ fn answers(result: &Value, moment: &Moment, source: &Source) -> bool {
             }
             ("id", *id, Some("author"), "created_at")
         }
-        Source::Ticket { id, event } => ("id", *id, None, if event == "created" { "created_at" } else { "updated_at" }),
+        Source::Ticket { id, event } => {
+            let time = match (event.as_str(), result.get("status")) {
+                ("closed", Some(status)) if status != "closed" => return false,
+                ("reopened", Some(status)) if status != "open" => return false,
+                ("created", _) => "created_at",
+                // Creating at a legacy destination also closes the ticket at its creation time.
+                // The short create result includes the board and creation time.
+                ("closed", None) if result["updated_at"].is_null() && result["board"].is_string() => "created_at",
+                _ => "updated_at",
+            };
+            ("id", *id, None, time)
+        }
     };
     result[field].as_i64() == Some(id)
         && author.is_none_or(|field| result[field] == moment.username)

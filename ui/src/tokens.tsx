@@ -96,7 +96,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
   const about = () => ({
     tickets: props.tokens.tickets.length >= MOST ? `The ${MOST} tickets with the most tokens.` : "",
     agents: "", tags: "A ticket with two tags is in both rows.",
-    models: props.stats.has_finished_columns ? "The median is for finished tickets, and has only the tokens of this model." : "",
+    models: "The median counts this model’s tokens for each closed ticket.",
   })[by()];
   const missed = (u?: Unreported) => (u?.state === "unavailable" ? <span class="none" title="Lalia cannot read this session">not known</span> : <><Show when={u?.note}>{(note) => <small title={note()}>at least </small>}</Show><Amount n={u?.tokens?.total} /></>);
 
@@ -130,7 +130,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
       <Show when={!empty() || rows().length}><div class="wide"><table>
         <thead><tr>
           <th scope="col">{ONE[by()]}</th><th scope="col" class="drawn" aria-label="Share" /><th scope="col"><Show when={by() === "agents" && !props.tagged}><i class="key" /></Show>Tokens</th><Show when={by() === "agents" && !props.tagged}><th scope="col"><i class="key light" />Not reported</th></Show><th scope="col">Input</th><th scope="col">Output</th><th scope="col">From the cache</th>
-          <Show when={by() === "models" && props.stats.has_finished_columns}><th scope="col">Finished tickets</th><th scope="col">Median for each</th></Show>
+          <Show when={by() === "models"}><th scope="col">Closed tickets</th><th scope="col">Median for each</th></Show>
           <th scope="col">Divided</th><th scope="col">Self-reported</th>
         </tr></thead>
         <tbody><For each={rows().slice(0, whole() ? undefined : ROWS)} fallback={<tr><td colSpan={10} class="fine">Nothing is reported.</td></tr>}>{(r) => (
@@ -138,7 +138,7 @@ export function Tokens(props: { tokens: TokenStats; stats: Stats; /** The length
             <th scope="row">{r.name}<Show when={r.note}><small>{r.note}</small></Show></th>
             <td class="drawn"><span class="shares"><Show when={(r.tokens?.total ?? 0) > 0}><i style={{ width: part(r.tokens?.total) }} /></Show><Show when={r.missing?.tokens?.total}>{(n) => <i class="light" style={{ width: part(n()) }} />}</Show></span></td>
             <td><Amount n={r.tokens?.total} /></td><Show when={by() === "agents" && !props.tagged}><td>{missed(r.missing)}</td></Show><td><Amount n={r.tokens?.input} /></td><td><Amount n={r.tokens?.output} /></td><td><Amount n={r.tokens?.cached} /></td>
-            <Show when={by() === "models" && props.stats.has_finished_columns}><td>{r.finished}</td><td><Amount n={r.median} /></td></Show>
+            <Show when={by() === "models"}><td>{r.finished}</td><td><Amount n={r.median} /></td></Show>
             <td><Amount n={r.tokens?.divided} /></td><td><Amount n={r.tokens?.self_reported} /></td>
           </tr>
         )}</For></tbody>
