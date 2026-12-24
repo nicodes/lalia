@@ -183,7 +183,11 @@ impl Watcher {
         if !self.threads.contains_key(id) {
             let (first, mut file) = find(&self.folder, id)?;
             let offset = own_start(&first, &mut file)?;
-            let creator = first["payload"]["parent_thread_id"].as_str().filter(|parent| thread_id(parent)).zip(timestamp(&first))
+            let meta = &first["payload"];
+            let parent = meta["parent_thread_id"].as_str()
+                .or_else(|| meta["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str())
+                .filter(|parent| *parent != id && thread_id(parent));
+            let creator = parent.zip(timestamp(&first))
                 .map(|(parent, at)| Creator { session: parent.to_owned(), at });
             self.threads.insert(id.to_owned(), Thread { file, creator, offset, replay: Replay::default() });
         }
@@ -202,12 +206,15 @@ impl Watch for Watcher {
         let seen = sessions.iter().map(|session| {
             let id = session.id.as_str();
             used.insert(id.to_owned());
-            let Some(children) = self.update(id).map(|thread| thread.replay.agents.iter().cloned().collect::<Vec<_>>()) else { return Seen::default() };
-            used.extend(children.iter().cloned());
+            let Some(contacts) = self.update(id).map(|thread| thread.replay.contacts.iter().cloned().collect::<Vec<_>>()) else { return Seen::default() };
+            used.extend(contacts.iter().cloned());
             let owner = owner(&self.folder, id, locks.as_ref());
             // The children live in the process of their parent.
             let alive = !matches!(owner, Owner::None);
-            let agents = children.into_iter().filter(|child| alive && self.update(child).is_some_and(|thread| thread.replay.works())).collect::<Vec<_>>();
+            // An interaction can also name a parent or peer. The other log identifies its creator.
+            let agents = contacts.into_iter().filter(|contact| alive && self.update(contact).is_some_and(|thread| {
+                thread.replay.works() && thread.creator.as_ref().is_some_and(|creator| creator.session == id)
+            })).collect::<Vec<_>>();
             let commands = if let Owner::Process(pid) = owner { commands(pid, id, now) } else { vec![] };
             let thread = &self.threads[id];
             let state = thread.replay.observation(&owner, thread.creator.is_some(), &commands, agents.len(), now);
@@ -309,7 +316,7 @@ impl Open {
 struct Replay {
     turn: Option<(bool, DateTime<Utc>)>,
     calls: HashMap<String, Open>,
-    agents: HashSet<String>,
+    contacts: HashSet<String>,
     at: Option<DateTime<Utc>>,
     model: Option<String>,
 }
@@ -340,12 +347,12 @@ impl Replay {
             }
             ("event_msg", "item_completed") => {
                 let item = &payload["item"];
-                let started = match item["type"].as_str() {
+                let contacts = match item["type"].as_str() {
                     Some("SubAgentActivity") if item["kind"] != "completed" => std::slice::from_ref(&item["agent_thread_id"]),
                     Some("CollabAgentToolCall") => item["receiver_thread_ids"].as_array().map_or(&[][..], Vec::as_slice),
                     _ => &[],
                 };
-                self.agents.extend(started.iter().filter_map(Value::as_str).filter(|id| thread_id(id)).map(str::to_owned));
+                self.contacts.extend(contacts.iter().filter_map(Value::as_str).filter(|id| thread_id(id)).map(str::to_owned));
                 return;
             }
             ("response_item", "function_call") => { self.calls.insert(text("call_id").to_owned(), Open::new(text("name"), text("arguments"))); }
@@ -494,7 +501,9 @@ mod tests {
         let path = home.write("sessions/2026/12/23", MAIN, &[line(0, "session_meta", json!({ "id": MAIN })), event(0, "task_started"),
             line(0, "turn_context", json!({ "model": "gpt-demo" })),
             line(1, "event_msg", json!({ "type": "item_completed", "item": { "type": "CollabAgentToolCall", "receiver_thread_ids": [CHILD] } }))]);
-        home.write("sessions/2026/12/23", CHILD, &[line(1, "session_meta", json!({ "id": CHILD, "parent_thread_id": MAIN })), event(1, "task_started")]);
+        home.write("sessions/2026/12/23", CHILD, &[line(1, "session_meta", json!({
+            "id": CHILD, "source": { "subagent": { "thread_spawn": { "parent_thread_id": MAIN } } }
+        })), event(1, "task_started")]);
         let mut watcher = Codex { folder: home.0.clone() }.watch();
         let session = Session { id: MAIN.into(), file: None };
         let seen = watcher.look(&[&session], at(2)).remove(0);
@@ -502,6 +511,49 @@ mod tests {
         let mut file = File::options().append(true).open(path).unwrap();
         writeln!(file, "{}", event(5, "task_complete")).unwrap();
         assert_ne!(watcher.look(&[&session], at(6)).remove(0).state.unwrap().shown(at(6), None).0, State::Working);
+    }
+
+    #[test]
+    fn handoffs_to_a_parent_or_peer_do_not_add_subagents() {
+        const LEAD: &str = "01a2a1fb-5900-7ba0-b052-572dfc49a9b1";
+        const PEER: &str = "01a2a1fb-5a28-7412-ada1-08b7362f2241";
+        let home = Home::new();
+        let day = "sessions/2026/12/23";
+        let activity = |second, kind: &str, target: &str| line(second, "event_msg", json!({
+            "type": "item_completed", "item": { "type": "SubAgentActivity", "kind": kind, "agent_thread_id": target }
+        }));
+        let manager = home.write(day, MAIN, &[line(0, "session_meta", json!({ "id": MAIN, "parent_thread_id": LEAD })),
+            event(0, "task_started"), activity(1, "spawned", CHILD), call(1, "wait_agent", "{}")]);
+        let worker = home.write(day, CHILD, &[line(1, "session_meta", json!({ "id": CHILD, "parent_thread_id": MAIN })),
+            event(1, "task_started"), event(2, "task_complete")]);
+        home.write(day, PEER, &[line(1, "session_meta", json!({ "id": PEER, "parent_thread_id": LEAD })), event(1, "task_started")]);
+
+        let mut watcher = Codex { folder: home.0.clone() }.watch();
+        let [main, child] = [MAIN, CHILD].map(|id| Session { id: id.into(), file: None });
+        let mut check = |session: &Session, second, state, waits, agents: &[&str]| {
+            let now = at(second);
+            let seen = watcher.look(&[session], now).remove(0);
+            let shown = seen.state.unwrap().shown(now, None);
+            assert_eq!((shown.0, shown.1.as_deref()), (state, waits));
+            assert_eq!(seen.agents, agents);
+        };
+        check(&child, 3, State::Idle, None, &[]);
+
+        let mut worker = File::options().append(true).open(worker).unwrap();
+        writeln!(worker, "{}", event(4, "task_started")).unwrap();
+        check(&main, 5, State::Waiting, Some("1 subagent"), &[CHILD]);
+
+        writeln!(worker, "{}", activity(6, "interacted", MAIN)).unwrap();
+        writeln!(worker, "{}", event(7, "task_complete")).unwrap();
+        check(&child, 8, State::Idle, None, &[]);
+
+        let peer_handoff = line(9, "event_msg", json!({ "type": "item_completed", "item": {
+            "type": "CollabAgentToolCall", "tool": "sendInput", "receiver_thread_ids": [PEER]
+        }}));
+        let mut manager = File::options().append(true).open(manager).unwrap();
+        writeln!(manager, "{peer_handoff}").unwrap();
+        writeln!(manager, "{}", event(10, "task_complete")).unwrap();
+        check(&main, 11, State::Idle, None, &[]);
     }
 
     #[test]
