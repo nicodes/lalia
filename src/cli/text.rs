@@ -594,10 +594,19 @@ mod tests {
         // `open` shows one of three types, and each of them has its own command.
         for command in registry::COMMANDS.iter().filter(|command| command.has_projection() && command.path != "open") {
             for text in ["FORGED\nFORGED 1 \u{2028}FORGED\rFORGED\u{1b}[2K", "a\" · FORGED"] {
-                let answer = forged(command.returns, text, 0);
-                for shown in [render(command.returns, &answer, false), render(command.returns, &answer, true), render_fields(command.returns, &answer)] {
+                let (outputs, quote) = if command.path == "listen" {
+                    // The schema describes a JSON record. Text renders a batch instead.
+                    let answer = forged("wait_batch", text, 0);
+                    let shown = listen_batch(&answer);
+                    assert!(shown.lines().any(|line| line.starts_with("| ")), "{shown}");
+                    (vec![shown], "| ")
+                } else {
+                    let answer = forged(command.returns, text, 0);
+                    (vec![render(command.returns, &answer, false), render(command.returns, &answer, true), render_fields(command.returns, &answer)], INDENT)
+                };
+                for shown in outputs {
                     assert!(!shown.is_empty() && !shown.contains(['\r', '\u{1b}', '\u{2028}']), "{}: {shown}", command.path);
-                    for line in shown.lines().filter(|line| !line.starts_with(INDENT)) {
+                    for line in shown.lines().filter(|line| !line.starts_with(quote)) {
                         if line.starts_with("FORGED") || line.contains("a\" · FORGED") {
                             wrong.push(format!("{}: {line}", command.path));
                         }
