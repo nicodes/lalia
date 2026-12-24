@@ -1007,6 +1007,106 @@ fn a_listener_for_a_program_that_watches_lines_writes_short_batches() {
     listener.wait().unwrap();
 }
 
+#[test]
+fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio_tungstenite::tungstenite;
+
+    let w = World::new("codex-wake");
+    let codex_home = w.0.join("codex-home-with-a-long-path-that-needs-the-local-socket-alias");
+    let date = chrono::DateTime::from_timestamp_millis(0x018f_c117_d703).unwrap().format("%Y/%m/%d").to_string();
+    let thread = "018fc117-d703-7000-8000-000000000001";
+    let logs = codex_home.join("sessions").join(date);
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join(format!("rollout-demo-{thread}.jsonl")),
+        format!("{}\n", json!({ "type": "session_meta", "payload": { "id": thread } }))).unwrap();
+    let control = codex_home.join("app-server-control");
+    std::fs::create_dir(&control).unwrap();
+    let short_socket = w.0.join("codex.sock");
+    let socket = UnixListener::bind(&short_socket).unwrap();
+    std::os::unix::fs::symlink(short_socket, control.join("app-server-control.sock")).unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let server = std::thread::spawn(move || {
+        let mut old_protocol = true;
+        loop {
+            let mut client = tungstenite::accept(socket.accept().unwrap().0).unwrap();
+            let receive = |client: &mut tungstenite::WebSocket<_>| -> Value {
+                serde_json::from_str(client.read().unwrap().to_text().unwrap()).unwrap()
+            };
+            let hello = receive(&mut client);
+            assert_eq!(hello["method"], "initialize");
+            assert_eq!(hello["params"]["capabilities"]["experimentalApi"], true);
+            let version = if old_protocol { "0.150.0" } else { "0.180.0" };
+            client.send(json!({ "id": 0, "result": { "userAgent": format!("codex_cli_rs/{version} (Linux)") } }).to_string().into()).unwrap();
+            if std::mem::take(&mut old_protocol) {
+                assert!(client.read().is_err(), "an unsupported server must receive no wake");
+                continue;
+            }
+            assert_eq!(receive(&mut client), json!({ "method": "initialized" }));
+            let request = receive(&mut client);
+            if request["method"] == "thread/read" {
+                assert_eq!(request["params"], json!({ "threadId": thread, "includeTurns": false }));
+                client.send(json!({ "id": 1, "result": { "thread": { "id": thread, "status": { "type": "idle" } } } }).to_string().into()).unwrap();
+                continue;
+            }
+            assert_eq!(request, json!({ "id": 1, "method": "turn/start", "params": {
+                "threadId": thread, "input": [], "toolOutput": { "name": "Lalia", "kind": "toolResult",
+                    "output": "New Lalia notifications are available. Read your Lalia inbox.", "retain": true }
+            }}));
+            if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                // The second send leaves the client uncertain whether Codex accepted it.
+                return;
+            }
+            client.send(json!({ "method": "turn/started", "params": {} }).to_string().into()).unwrap();
+            client.send(json!({ "id": 1, "result": { "turn": { "id": "turn-fixture" } } }).to_string().into()).unwrap();
+        }
+    });
+    let in_codex = |args: &[&str]| {
+        let mut command = w.command(args);
+        command.env("CODEX_HOME", &codex_home).env("CODEX_THREAD_ID", thread);
+        command
+    };
+    let created = finish(in_codex(&["auth", "register", "reader", "--model", "unknown"]).spawn().unwrap());
+    assert_eq!(created.out["linked"], true, "{}", created.err);
+    w.remember(&created.out);
+    w.team(&["sender-1"]);
+    let listen = ["--as", "reader-1", "listen", "--codex-wake", "--direct"];
+    let unlinked = finish(in_codex(&["--as", "sender-1", "listen", "--codex-wake"]).spawn().unwrap());
+    assert!(unlinked.err["error"]["message"].as_str().unwrap().contains("not linked"));
+    assert_eq!(w.run(&listen).code, 2, "a shell without a current Codex thread cannot wake one");
+    let older = finish(in_codex(&listen).spawn().unwrap());
+    assert!(older.err["error"]["message"].as_str().unwrap().contains("0.151.0"));
+
+    let wakes = || attempts.load(Ordering::SeqCst);
+    let deliveries = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
+    let delivered = || deliveries.query_row("SELECT count(*) FROM deliveries", [], |row| row.get::<_, i64>(0)).unwrap();
+    let unread = || w.ok(&["--as", "reader-1", "inbox", "count"])["unread"].as_i64().unwrap();
+    let listener = Listener::new(in_codex(&listen));
+    w.until("Codex listener started", || w.listening_sessions("reader-1") == 1);
+    let duplicate = finish(in_codex(&listen).spawn().unwrap());
+    assert!(duplicate.err["error"]["message"].as_str().unwrap().contains("already running"));
+    w.ok(&["--as", "sender-1", "message", "send", "lobby", "@reader-1 Synthetic FYI", "--fyi"]);
+    assert!(listener.is_quiet());
+    assert_eq!((wakes(), delivered(), unread()), (0, 0, 1));
+    w.send("sender-1", "@reader-1 Synthetic work");
+    w.until("Codex accepted one wake", || delivered() == 2);
+    assert_eq!((wakes(), unread()), (1, 2));
+    drop(listener);
+
+    deliveries.execute("UPDATE deliveries SET delivered_at = '2000-01-01T00:00:00Z'", []).unwrap();
+    let listener = in_codex(&listen).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(wakes(), 1, "an old, unread delivery must not wake again");
+    w.send("sender-1", "@reader-1 Synthetic wake with a lost reply");
+    let result = finish(listener);
+    assert_eq!(result.err["error"]["retryable"], false);
+    assert!(result.err["error"]["message"].as_str().unwrap().contains("could not confirm"));
+    assert_eq!((wakes(), delivered(), unread()), (2, 2, 3));
+    server.join().unwrap();
+}
+
 /// A07, without subscriptions, which v0 does not have.
 #[test]
 fn only_explicit_actions_change_read_state() {

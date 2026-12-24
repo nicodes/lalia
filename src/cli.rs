@@ -178,6 +178,9 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     if c.path == "auth migrate" {
         notes.push("Give only your old username with --as, and your old passcode with --passcode-stdin.".to_owned());
     }
+    if c.path == "listen" {
+        notes.push("Run --codex-wake in the background from a Codex thread linked to your Lalia login. The shell needs access to the local Codex app-server socket. Lalia sends a fixed tool result. Use `inbox` to read the batch and `inbox read` after you handle items. Previously delivered items stay unread without another wake. If the listener stops after a wake error, check the thread and your inbox before restarting it.".to_owned());
+    }
     if let Some(order) = c.list_order() {
         let size = match c.cli_limit() {
             Some(limit) => format!("Default page: {limit} items."),
@@ -942,6 +945,9 @@ impl Call<'_> {
 
     /// `wait` ends after the first batch, `listen` goes on.
     fn wait(&self, args: &Args) -> Res<()> {
+        if args.flag("codex_wake") {
+            return self.listen_codex(args);
+        }
         let listens = self.command.path == "listen";
         let deadline = args.opt_int("timeout").map(|s| Instant::now() + Duration::from_secs(s as u64));
         let mut feed = Feed::open(self, args, deadline)?;
@@ -1059,6 +1065,42 @@ impl Call<'_> {
         }
     }
 
+    fn listen_codex(&self, args: &Args) -> Res<()> {
+        if args.opt_int("after").is_some() || args.flag("include_unread") {
+            return Err(invalid("Use --codex-wake without --after or --include-unread. Run `lalia inbox` to read earlier notifications."));
+        }
+        let Some(("codex", Here::Session(thread))) = programs::here(crate::agent_sessions::home().as_deref()) else {
+            return Err(invalid("Run `listen --codex-wake` from the Codex thread you want Lalia to wake."));
+        };
+        let mut feed = Feed::open(self, args, None)?;
+        feed.check_codex(&thread)?;
+        let wake = programs::CodexWake::open(&feed.client.home.0, thread.clone())?;
+        let mut query = json!({
+            "unread": true, "fresh": true, "stream": true, "undelivered": true,
+            "direct": args.flag("direct"), "collect": args.opt_int("collect").unwrap_or(0), "limit": 50,
+        });
+        let mut hold = 0;
+        loop {
+            query["hold"] = hold.into();
+            let batch = feed.ask(query.clone(), hold)?;
+            hold = 25;
+            let count = batch["wakes"].as_u64().ok_or_else(|| internal("The inbox batch has no actionable notification count."))?;
+            if count == 0 {
+                continue;
+            }
+            let ids: Vec<i64> = batch["data"].as_array().into_iter().flatten().map(|item| item["id"].as_i64())
+                .collect::<Option<_>>().filter(|ids: &Vec<i64>| !ids.is_empty())
+                .ok_or_else(|| internal("The inbox batch has no notification IDs."))?;
+            feed.check_codex(&thread)?;
+            wake.send()?;
+            // The records stay unread. If Lalia needs to reconnect, retry saving
+            // delivery while this listener owns the lock. Do not send to Codex again.
+            feed.call("inbox.delivered", &json!({ "ids": ids }), feed.client.timeout).map_err(|error| {
+                error.with("hint", "Codex accepted the wake. Check the thread and run `lalia inbox` with your login before restarting the listener.")
+            })?;
+        }
+    }
+
     fn wait_batch(&self, mut items: Vec<Value>, mut remaining: i64, replay: bool, marked: Option<Value>, found: &mut Value) -> (Vec<Value>, Value) {
         let watched = self.command.path == "listen" && self.format == Format::Text;
         let space = if watched { LISTEN_BYTES } else { WAIT_BYTES };
@@ -1158,6 +1200,20 @@ impl Feed {
 
     fn timed_out(&self) -> Error {
         Error::new("TIMEOUT", "Nothing arrived in time.").with("after", self.after)
+    }
+
+    fn check_codex(&mut self, thread: &str) -> Res<()> {
+        let result = self.call("session.check-codex", &json!({ "session": thread }), self.client.timeout).map_err(|error| {
+            if error.code == "NOT_FOUND" {
+                Error::new("CONFLICT", "The Lalia daemon does not support Codex wakes yet. Update it to match this CLI.")
+            } else {
+                error
+            }
+        })?;
+        if result["linked"] != true {
+            return Err(Error::new("CONFLICT", "The current Codex thread is not linked to this Lalia login. Run `lalia session link` with your own login from this thread, then start the listener again."));
+        }
+        Ok(())
     }
 
     fn ask(&mut self, mut query: Value, hold: u64) -> Res<Value> {

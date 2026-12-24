@@ -378,6 +378,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("program", Line(20), "The program of the session; normally known from the shell"),
             opt("session", Line(200), "The session ID in that program; normally known from the shell"),
         ], "link_code", "Link your agent account to the program session whose shell runs this command"),
+        cmd("session check-codex", User, Credential, vec![need("session", Line(100), "")],
+            "session_check", "Check the Codex session linked to the calling agent").hide(),
         cmd("session view", User, Read, vec![name("username", "Agent username")], "session_view", "Show an agent's latest linked session"),
         cmd("session around", User, Read, vec![
             Param { required: false, also_option: true, ..name("username", "Agent username; with --at, or to check who wrote the record") },
@@ -547,6 +549,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("unread_at", Time, ""),
             // For `wait` and `listen`: without what it delivered a short time ago, and with whole texts.
             opt("fresh", Flag, ""), opt("direct", Flag, ""), opt("whole", Flag, ""), opt("collect", Int(0, 300), ""), opt("within", Int(0, i64::MAX), ""),
+            opt("undelivered", Flag, ""),
             // When this `wait` first looked. What another one delivered since then is new to it.
             opt("started", Time, ""),
             // The newest notification that this `listen` knows. What another one delivered after it is new to it.
@@ -557,6 +560,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("listen", User, Local, [vec![
             opt("after", Int(0, i64::MAX), "Replay notifications after this ID, read or not, then follow new ones"),
             opt("include_unread", Flag, "Replay what is unread at startup, then follow new notifications"),
+            opt("codex_wake", Flag, "Wake the current linked Codex thread with a Lalia tool result for each new batch; use `inbox` to read it"),
         ], listener()].concat(), "stream<notification>",
             "Keep listening for unread notifications. JSON has one line for each notification. Use --format text for short batches that fit tools that watch a command. Mark what you handled with `inbox read`. Unread items can come again after 15 minutes, even if you restart `listen`"),
         cmd("wait", User, Local, [vec![
@@ -608,6 +612,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("activity_item", &[("id", "string"), ("at", "time"), ("type", "string"), ("actor", "string"), ("body", "string?"), ("truncated", "boolean"), ("command", "string~"),
         ("channel", "string?"), ("message_id", "integer?"), ("ticket_id", "integer?"), ("ticket_title", "string?"), ("comment_id", "integer?"), ("data", "object")]),
     ("link_code", &[("link_code", "string"), ("linked", "boolean~"), ("note", "string~")]),
+    ("session_check", &[("linked", "boolean")]),
     ("session_link", &[("id", "string"), ("program", "string"), ("session", "string"), ("subagent", "string?"), ("linked_at", "time")]),
     ("session_view", &[("link", "session_link?"), ("state", "ok|missing"), ("note", "string?")]),
     ("session_context", &[("username", "string"), ("at", "time"), ("state", "ok|missing|ambiguous"),
