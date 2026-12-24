@@ -270,6 +270,7 @@ fn handler(op: &str) -> Option<Handler> {
         "inbox.read-all" => inbox::read_all,
         "inbox.acknowledge" => inbox::acknowledge,
         "inbox.delivered" => inbox::delivered,
+        "inbox.check-codex" => inbox::check_codex,
         "inbox.next" => inbox::next,
         "search" => search::all,
         "message.search" => search::in_messages,

@@ -217,6 +217,19 @@ pub fn delivered(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(json!({ "marked": marked }))
 }
 
+pub fn check_codex(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    // An explicit session link can take over a thread. An old link may still be
+    // readable, but only the current account of the thread can use its wake.
+    let linked = ctx.tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_links WHERE user_id = ?1 AND program = 'codex' AND session = ?2
+          AND linked_at = (SELECT max(linked_at) FROM session_links WHERE user_id = ?1)
+          AND ?1 = (SELECT user_id FROM session_links WHERE program = 'codex' AND session = ?2
+                    ORDER BY linked_at DESC, rowid DESC LIMIT 1))",
+        params![ctx.me.id, args.str("session")], |row| row.get::<_, bool>(0),
+    )?;
+    Ok(json!({ "linked": linked }))
+}
+
 /// The newest unread items that somebody sent to this agent itself: who, where and, with `text`,
 /// how the first line begins.
 pub fn newest(db: &Connection, user: i64, text: bool) -> Res<Vec<Value>> {
@@ -305,8 +318,15 @@ fn fresh(ctx: &Ctx, args: &Args, high_water: i64) -> Res<Value> {
     // Another listener of this account can deliver an item before this one looks. That does not count here.
     let started = args.opt("started").unwrap_or("9999").to_owned();
     let seen = args.opt_int("seen").unwrap_or(i64::MAX);
-    let period = || -> [Box<dyn ToSql>; 3] { [Box::new(since.clone()), Box::new(started.clone()), Box::new(seen)] };
-    let recent = "EXISTS (SELECT 1 FROM deliveries d, (SELECT ? AS since, ? AS started, ? AS seen) WHERE d.notification_id = n.id AND d.delivered_at > since AND d.delivered_at < started AND n.id <= seen)";
+    let undelivered = args.flag("undelivered");
+    let period = || -> Vec<Box<dyn ToSql>> {
+        if undelivered { vec![] } else { vec![Box::new(since.clone()), Box::new(started.clone()), Box::new(seen)] }
+    };
+    let recent = if undelivered {
+        "EXISTS (SELECT 1 FROM deliveries d WHERE d.notification_id = n.id)"
+    } else {
+        "EXISTS (SELECT 1 FROM deliveries d, (SELECT ? AS since, ? AS started, ? AS seen) WHERE d.notification_id = n.id AND d.delivered_at > since AND d.delivered_at < started AND n.id <= seen)"
+    };
     let direct = DIRECT.iter().map(|reason| format!("n.reasons LIKE '%\"{reason}\"%'")).collect::<Vec<_>>().join(" OR ");
     let wakes = format!("(json_extract(n.source, '$.fyi') IS NULL{})", if args.flag("direct") { format!(" AND ({direct})") } else { String::new() });
     let mut data = Vec::new();

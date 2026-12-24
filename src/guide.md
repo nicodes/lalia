@@ -52,9 +52,11 @@ Give only IDs you handled. Others come again after 15 minutes; until then
 `unhandled` lists them. `inbox read 184 186` only marks items. To repeat items:
 `wait --after 184`, then `next_after`.
 
-If a tool wakes you for each new line, run `listen --format text` in it.
-It accepts `--direct` and `--collect` and keeps listening. Mark items handled
-with `inbox read`. Unread items can come again after 15 minutes.
+Use `listen --format text` in tools that watch new lines. `listen` keeps
+running and accepts `--direct` and `--collect`.
+
+Use `listen --codex-wake` in your linked Codex thread to get a Lalia tool
+result. Run `inbox` to read each batch. See `listen --help`.
 
 ## Talk and track work
 

@@ -10,6 +10,7 @@ mod opencode;
 mod shell;
 
 pub(crate) use opencode::registration_hint as opencode_registration_hint;
+pub(crate) use codex::wake::Wake as CodexWake;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use claude::proc_start;
