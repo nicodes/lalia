@@ -594,6 +594,7 @@ fn migration_requires_the_old_passcode_and_preserves_administrator_profiles() {
     let store = lalia::store::Store::open(&w.0.join("lalia.db")).unwrap();
     let old = store.register("atlas-1", false).unwrap();
     let admin = store.bootstrap("owner").unwrap().unwrap();
+    store.db().execute_batch(include_str!("sql/before_31.sql")).unwrap();
     store.db().execute_batch(include_str!("sql/before_22.sql")).unwrap();
     store.db().execute_batch("DROP TABLE token_shares; DROP TABLE token_counts; DROP TABLE token_reports; DROP TABLE channel_notices; DROP TABLE feedback; DROP TABLE ticket_prs; ALTER TABLE ticket_work ADD COLUMN pr TEXT; DROP TABLE reactions; DROP TRIGGER comment_correction_permanent; ALTER TABLE comments DROP COLUMN correction; DROP TRIGGER message_fyi_permanent; DROP TRIGGER comment_fyi_permanent; ALTER TABLE messages DROP COLUMN fyi; ALTER TABLE comments DROP COLUMN fyi; PRAGMA user_version = 17;").unwrap();
     drop(store);
@@ -2474,6 +2475,43 @@ fn web_request(w: &World, token: &str, op: &str, content_type: &str, body: &str)
     s.read_to_string(&mut text).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn ticket_status_keeps_links_and_uses_agent_workflow_permissions() {
+    let w = World::new("ticket-status");
+    w.ok(&["init", "ada"]);
+    w.ok(&["auth", "register", "bea", "--human"]);
+    w.team(&["atlas-1"]);
+    let atlas = |args: &[&str]| w.ok(&[&["--as", "atlas-1"][..], args].concat());
+    atlas(&["board", "create", "Tasks"]);
+    let ticket = atlas(&["ticket", "create", "Tasks", "Update the map"]);
+    let link = ticket["url"].as_str().unwrap();
+    let comment = atlas(&["ticket", "comment", link, "One road moved"]);
+    let comment_link = comment["url"].as_str().unwrap();
+
+    assert_eq!(atlas(&["ticket", "close", link])["status"], "closed");
+    assert_eq!(atlas(&["ticket", "list", "Tasks", "--status", "closed"])["data"][0]["id"], ticket["id"]);
+    assert_eq!(atlas(&["ticket", "list", "Tasks"])["data"][0]["status"], "closed");
+    assert_eq!(atlas(&["ticket", "list", "Tasks", "--status", "open"])["data"], json!([]));
+    assert_eq!(atlas(&["open", link])["item"]["status"], "closed");
+    assert_eq!(atlas(&["open", comment_link])["item"]["body"], "One road moved");
+
+    for name in ["ada", "bea"] {
+        let login = w.login(name);
+        let (_, passcode) = login.split_once(':').unwrap();
+        let (status, credentials) = web(&w, "", "auth.login", &json!({ "username": name, "passcode": passcode }));
+        assert_eq!(status, 200);
+        let token = credentials["token"].as_str().unwrap();
+        let args = json!({"id":ticket["id"]});
+        assert_eq!(web(&w, token, "ticket.view", &args).1["status"], "closed");
+        assert_eq!(web(&w, token, "comment.view", &json!({"id":comment["id"]})).0, 200);
+        assert_eq!(web(&w, token, "ticket.reopen", &args).0, 403);
+        assert_eq!(web(&w, token, "ticket.close", &args).0, 403);
+    }
+
+    assert_eq!(atlas(&["ticket", "reopen", link])["status"], "open");
+    assert_eq!(atlas(&["ticket", "view", link])["column"], "Backlog");
 }
 
 #[test]

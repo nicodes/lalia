@@ -44,9 +44,12 @@ impl World {
         let store = Arc::new(Store::open(&dir.join("lalia.db")).unwrap());
         Self { store, dir }
     }
-    /// Before an upgrade, a test puts back the tables that differ. All need this for formats 28 and 29.
+    /// Before an upgrade, a test restores the old schema. Handle fields common to all later formats here.
     fn reopen(self) -> Self {
         let version: i64 = self.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        if version < 31 {
+            self.sql(include_str!("sql/before_31.sql"));
+        }
         if version < 30 {
             self.sql("DROP TRIGGER message_fyi_permanent; DROP TRIGGER comment_fyi_permanent;
                 ALTER TABLE messages DROP COLUMN fyi; ALTER TABLE comments DROP COLUMN fyi;");
@@ -1435,7 +1438,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 30);
+    assert_eq!(version, 31);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2001,31 +2004,151 @@ fn upgrading_preserves_cached_column_and_board_results() {
 }
 
 #[test]
-fn finished_work_follows_explicit_column_marks() {
-    let w = World::new("finished");
-    let atlas = w.agent("atlas");
-    let hermes = w.agent("hermes");
-    assert_eq!(atlas.err("board.create", json!({"name":"Launch","finished_columns":["Missing"]})).code, "INVALID_INPUT");
+fn ticket_status_is_independent_of_workflow_and_filters() {
+    let w = World::new("ticket-status");
+    let (atlas, hermes, reader) = (w.agent("atlas"), w.agent("hermes"), w.human("reader"));
     let board = atlas.ok("board.create", json!({
-        "name":"Launch", "columns":["Done","Check","Archive"], "finished_columns":["check","Archive"]
+        "name":"Launch", "columns":["Done","Verify","Old Closure"], "finished_columns":["Old Closure"]
     }));
-    assert_eq!(board["columns"].as_array().unwrap().iter().map(|c| c["finished"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true, true]);
-    let open = atlas.ok("ticket.create", json!({"board":"Launch","title":"Parcel open"}));
-    let finished = atlas.ok("ticket.create", json!({"board":"Launch","column":"Check","title":"Parcel checked"}));
-    atlas.ok("ticket.comment", json!({"id":finished["id"],"body":"Parcel comment"}));
+    atlas.ok("message.send", json!({ "channel": "general", "body": "Parcel message" }));
+    let open = atlas.ok("ticket.create", json!({"board":"Launch","title":"Parcel open","tags":["parcel"]}));
+    let ticket = atlas.ok("ticket.create", json!({"board":"Launch","column":"Verify","title":"Parcel checked","tags":["parcel"]}));
+    let id = &ticket["id"];
+    let comment = atlas.ok("ticket.comment", json!({"id":id,"body":"Parcel comment"}));
+    hermes.ok("ticket.subscribe", json!({"id":id}));
     assert_eq!(open["finished"], false, "a name has no special meaning");
-    assert_eq!(finished["finished"], true);
-    let check = finished["column_id"].clone();
-    assert_eq!(hermes.err("column.update", json!({"id":check,"finished":false})).code, "FORBIDDEN");
-    let open_list = atlas.ok("ticket.list", json!({"board":"Launch","finished":false}));
-    assert_eq!(open_list["data"].as_array().unwrap().len(), 1);
-    assert_eq!(open_list["data"][0]["id"], open["id"]);
-    let search = atlas.ok("search", json!({"query":"Parcel","finished":true}));
-    assert_eq!(search["data"].as_array().unwrap().len(), 2);
-    assert!(search["data"].as_array().unwrap().iter().all(|hit| hit["ticket_id"] == finished["id"]));
-    assert_eq!(atlas.ok("column.update", json!({"id":check,"finished":false}))["finished"], false);
-    assert_eq!(atlas.ok("ticket.view", json!({"id":finished["id"]}))["finished"], false);
-    assert_eq!(atlas.ok("ticket.move", json!({"id":open["id"],"column":"Archive"}))["finished"], true);
+    assert_eq!(ticket["status"], "open");
+    assert!(ticket["closed_at"].is_null());
+    let request = json!({"id":id,"idempotency_key":"checked"});
+    let closed = atlas.ok("ticket.close", request.clone());
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["finished"], true);
+    assert_eq!(closed["column"], "Verify");
+    assert_eq!(closed["position"], ticket["position"]);
+    assert_eq!(closed["closed_at"], closed["updated_at"]);
+    assert_eq!(atlas.ok("ticket.close", json!({"id":id})), closed);
+    assert_eq!(w.count("subscription_batches"), 1);
+    assert_eq!(reader.err("ticket.reopen", json!({"id":id})).code, "FORBIDDEN");
+    assert_eq!(reader.ok("ticket.view", json!({"id":id}))["status"], "closed");
+    assert_eq!(reader.ok("comment.view", json!({"id":comment["id"]}))["ticket_id"], *id);
+    let list = |filter: Value| atlas.ok("ticket.list", filter)["data"].as_array().unwrap().clone();
+    assert_eq!(list(json!({})).len(), 2);
+    assert_eq!(list(json!({"status":"all"})).len(), 2);
+    assert_eq!(list(json!({"status":"open"}))[0]["id"], open["id"]);
+    assert_eq!(list(json!({"status":"closed"}))[0]["id"], *id);
+    assert_eq!(list(json!({"finished":false}))[0]["id"], open["id"]);
+    assert_eq!(list(json!({"finished":true}))[0]["id"], *id);
+    assert_eq!(atlas.err("ticket.list", json!({"status":"all","finished":true})).code, "INVALID_INPUT");
+    let hits = |op, filter: Value| atlas.ok(op, filter)["data"].as_array().unwrap().clone();
+    assert_eq!(hits("search", json!({"query":"Parcel"})).len(), 4);
+    let explicit = hits("search", json!({"query":"Parcel","status":"closed"}));
+    assert_eq!(explicit.len(), 3, "the status filter keeps message results");
+    assert_eq!(explicit[0]["status"], "closed");
+    assert!(explicit.iter().any(|hit| hit["kind"] == "message" && hit["status"].is_null()));
+    assert_eq!(hits("search", json!({"query":"Parcel","finished":true})).len(), 2, "the legacy filter scopes to tickets");
+    assert_eq!(hits("ticket.search", json!({"query":"Parcel","status":"open"})).len(), 1);
+    assert_eq!(atlas.ok("tag.list", json!({"status":"open"}))["data"][0]["ticket_count"], 1);
+    assert_eq!(atlas.ok("tag.list", json!({"status":"closed"}))["data"][0]["ticket_count"], 1);
+    assert_eq!(atlas.ok("tag.list", json!({}))["data"][0]["ticket_count"], 2);
+    let counts = || atlas.ok("board.view", json!({"board":"Launch"}))["columns"].clone();
+    assert_eq!(counts()[1]["ticket_count"], 0);
+    assert_eq!(atlas.err("column.delete", json!({"id":board["columns"][1]["id"]})).code, "CONFLICT",
+        "the workflow column still has a closed ticket");
+    assert_eq!(atlas.ok("ticket.move", json!({"id":id,"column":"Done"}))["status"], "closed");
+    let reopened = atlas.ok("ticket.reopen", json!({"id":id}));
+    assert_eq!(reopened["column"], "Done");
+    assert_eq!(reopened["status"], "open");
+    assert!(reopened["closed_at"].is_null());
+    assert_eq!(atlas.ok("ticket.reopen", json!({"id":id})), reopened);
+    assert_eq!(atlas.ok("ticket.close", request), closed, "an idempotent retry replays the old result");
+    assert_eq!(atlas.ok("ticket.view", json!({"id":id}))["status"], "open");
+    assert_eq!(counts()[0]["ticket_count"], 2);
+    let events = atlas.ok("ticket.history", json!({"id":id}));
+    let events: Vec<_> = events["data"].as_array().unwrap().iter().map(|event| event["type"].as_str().unwrap()).collect();
+    assert_eq!(events, ["created", "tagged", "commented", "closed", "moved", "reopened"]);
+
+    let legacy = &board["columns"][2]["id"];
+    assert_eq!(atlas.err("column.update", json!({"id":legacy,"finished":false})).code, "CONFLICT");
+    assert_eq!(atlas.err("column.update", json!({"id":board["columns"][0]["id"],"finished":true})).code, "CONFLICT");
+    let moved = atlas.ok("ticket.move", json!({"id":id,"column":legacy.to_string(),"note":"Filed"}));
+    assert_eq!(moved["status"], "closed");
+    assert_eq!(moved["column"], "Done");
+    assert!(moved["comment_id"].is_number());
+    let created = atlas.ok("ticket.create", json!({"board":"Launch","column":"Old Closure","title":"Imported"}));
+    assert_eq!((&created["status"], &created["column"]), (&json!("closed"), &json!("Done")));
+    atlas.ok("ticket.archive", json!({"id":id}));
+    assert_eq!(atlas.err("ticket.reopen", json!({"id":id})).code, "CONFLICT");
+    assert_eq!(counts()[0]["archived_count"], 1);
+    atlas.ok("board.archive", json!({"board":"Launch"}));
+    assert_eq!(atlas.err("ticket.reopen", json!({"id":created["id"]})).code, "CONFLICT");
+}
+
+#[test]
+fn ticket_status_upgrade_preserves_legacy_history_and_retry_snapshots() {
+    let w = World::new("ticket-status-upgrade");
+    let atlas = w.agent("atlas");
+    let board = atlas.ok("board.create", json!({"name":"Launch","columns":["Queue","Verify","Discarded","Filed","Vault"]}));
+    let [queue, verify, discarded, filed, vault] =
+        [0, 1, 2, 3, 4].map(|index| board["columns"][index]["id"].as_i64().unwrap());
+    let keep = atlas.ok("ticket.create", json!({"board":"Launch","column":"Verify","title":"Keep this placement"}));
+    let retry = json!({"id":keep["id"],"column":"Filed","idempotency_key":"filing"});
+    atlas.ok("ticket.move", retry.clone());
+    atlas.ok("ticket.move", json!({"id":keep["id"],"column":"Vault"}));
+    let comment = atlas.ok("ticket.comment", json!({"id":keep["id"],"body":"Keep this link"}));
+    let lost = atlas.ok("ticket.create", json!({"board":"Launch","column":"Discarded","title":"Use the fallback"}));
+    atlas.ok("ticket.move", json!({"id":lost["id"],"column":"Filed"}));
+    atlas.ok("column.delete", json!({"id":discarded}));
+    atlas.ok("ticket.archive", json!({"id":lost["id"]}));
+    let missing = atlas.ok("ticket.create", json!({"board":"Launch","column":"Vault","title":"History missing"}));
+    let all_marked = atlas.ok("board.create", json!({"name":"All marked","columns":["Stored","Workflow"]}));
+    let all_marked_ticket = atlas.ok("ticket.create", json!({"board":"All marked","title":"Needs a workflow column"}));
+    let db = w.store.db();
+    db.execute("UPDATE columns SET finished=1 WHERE id IN (?1, ?2) OR board_id = ?3", rusqlite::params![filed, vault, all_marked["id"].as_i64().unwrap()]).unwrap();
+    db.execute("UPDATE ticket_events SET data=json_remove(data, '$.column_id', '$.from_column_id', '$.to_column_id') WHERE ticket_id=?1",
+        [keep["id"].as_i64().unwrap()]).unwrap();
+    db.execute("UPDATE ticket_events SET created_at='2025-01-01T00:00:00.000Z' WHERE ticket_id=?1 AND type='moved' AND json_extract(data, '$.to')='Filed'",
+        [keep["id"].as_i64().unwrap()]).unwrap();
+    db.execute("DELETE FROM ticket_events WHERE ticket_id=?1", [missing["id"].as_i64().unwrap()]).unwrap();
+    db.execute("UPDATE idempotency SET result=json_set(result,'$.finished',json('true')) WHERE key='filing'", []).unwrap();
+    drop(db);
+    let history = atlas.ok("ticket.history", json!({"id":keep["id"]}))["data"].clone();
+    let last_event = w.store.db().query_row("SELECT max(id) FROM ticket_events", [], |r| r.get::<_, i64>(0)).unwrap();
+    let login = atlas.1;
+    w.sql("PRAGMA user_version = 30");
+    let w = w.reopen();
+    let atlas = User(&w, login);
+    assert_eq!(atlas.ok("ticket.history", json!({"id":keep["id"]}))["data"], history);
+    let view = |ticket: &Value| atlas.ok("ticket.view", json!({"id":ticket["id"]}));
+    assert_eq!(view(&keep)["column_id"], verify);
+    assert_eq!(view(&keep)["closed_at"], "2025-01-01T00:00:00.000Z");
+    assert_eq!(view(&lost)["column_id"], queue);
+    assert!(view(&lost)["archived_at"].is_string());
+    assert_eq!(view(&missing)["column_id"], queue);
+    assert_eq!(view(&missing)["closed_at"], missing["updated_at"]);
+    assert_eq!(view(&all_marked_ticket)["column"], "Workflow 2");
+    assert_eq!(view(&all_marked_ticket)["status"], "closed");
+    assert_eq!(atlas.ok("comment.view", json!({"id":comment["id"]}))["body"], "Keep this link");
+    assert_eq!(w.store.meta("ticket_status_legacy_event_id").unwrap(), last_event.to_string());
+    assert_eq!(w.count("legacy_finished_columns"), 4);
+    assert_eq!(w.count("legacy_ticket_status"), 4);
+    let columns = atlas.ok("column.list", json!({"board":"Launch"}))["data"].clone();
+    assert_eq!(columns[0]["archived_count"], 1);
+    assert_eq!(columns[0]["ticket_count"], 0);
+    assert!(columns.as_array().unwrap().iter().any(|column| column["id"] == vault && column["finished"] == true));
+
+    let reopened = atlas.ok("ticket.reopen", json!({"id":keep["id"]}));
+    assert_eq!(reopened["status"], "open");
+    let old = atlas.ok("ticket.move", retry);
+    assert_eq!(old["id"], keep["id"]);
+    assert_eq!(old["column_id"], filed);
+    assert_eq!(old["status"], "closed");
+    assert!(old["closed_at"].is_string());
+    assert_eq!(view(&keep)["status"], "open");
+    assert_eq!(view(&keep)["column_id"], verify);
+    atlas.ok("column.delete", json!({"id":vault}));
+    assert_eq!(w.count("legacy_finished_columns"), 4);
+    assert_eq!(w.count("legacy_ticket_status"), 4);
+    assert_eq!(view(&keep)["status"], "open");
 }
 
 #[test]
@@ -2700,7 +2823,7 @@ fn upgrading_from_format_27_adds_direct_messages() {
     w.sql("DROP TABLE direct_messages; PRAGMA user_version = 27;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 30);
+    assert_eq!(version, 31);
     let (ada, hermes) = (User(&w, ada), User(&w, hermes));
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
@@ -2784,7 +2907,7 @@ fn upgrading_from_format_28_keeps_comments_and_adds_corrections() {
     w.sql("PRAGMA user_version = 28;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 30);
+    assert_eq!(version, 31);
     let atlas = User(&w, atlas);
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 })), before);
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "After", "correction": true }));
@@ -2830,7 +2953,7 @@ fn a_text_sent_for_information_shows_it_and_old_text_only_with_proof() {
     w.sql("PRAGMA user_version = 29;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 30);
+    assert_eq!(version, 31);
     assert_eq!(marks(&User(&w, hermes)), ([1, 4].into(), [2].into()));
     assert!(w.store.db().execute("UPDATE messages SET fyi = 1 WHERE id = 3", []).is_err());
 }

@@ -21,6 +21,7 @@ mod search;
 mod tags;
 mod ticket_people;
 mod ticket_prs;
+mod ticket_status;
 pub(crate) mod tokens;
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,7 +45,7 @@ use presence::{Observation, Reading};
 pub use accounts::Registration;
 pub(crate) use accounts::normalize_model;
 
-const SCHEMA_VERSION: i64 = 30;
+const SCHEMA_VERSION: i64 = 31;
 const BUSY: Duration = Duration::from_secs(5);
 const PREVIEW: usize = 200;
 pub(crate) const STREAM_PREVIEW: usize = 2000;
@@ -243,6 +244,8 @@ fn handler(op: &str) -> Option<Handler> {
         "ticket.list" => boards::list_tickets,
         "ticket.view" => boards::view_ticket,
         "ticket.move" => boards::move_ticket,
+        "ticket.close" => boards::close_ticket,
+        "ticket.reopen" => boards::reopen_ticket,
         "ticket.claim" => boards::claim,
         "ticket.join" => boards::join,
         "ticket.release" => boards::release,
@@ -398,6 +401,9 @@ impl Store {
         }
         if version < 30 {
             tx.execute_batch(include_str!("migrations/0030_fyi.sql"))?;
+        }
+        if version < 31 {
+            ticket_status::migrate(&tx)?;
         }
         if rebuild_channels && tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(internal("The database upgrade would leave a broken reference."));

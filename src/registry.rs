@@ -134,8 +134,9 @@ impl Command {
     /// What this write can change in a record. The short answer has these fields even if they are empty now.
     pub fn changed_fields(&self) -> &'static [&'static str] {
         match self.path {
-            "ticket create" => &["board", "column", "assignees"],
-            "ticket move" => &["column", "position"],
+            "ticket create" => &["board", "column", "assignees", "status"],
+            "ticket move" => &["column", "position", "status"],
+            "ticket close" | "ticket reopen" => &["status", "closed_at"],
             "ticket claim" | "ticket join" | "ticket release" | "ticket assign" | "admin release" => &["assignees"],
             "ticket review" => &["reviewers"],
             "ticket pr" => &["prs"],
@@ -277,8 +278,12 @@ fn ranged(own: Vec<Param>) -> Vec<Param> {
     paged(all)
 }
 
+fn status_filter() -> Param {
+    opt("status", Kind::Choice(&["open", "closed", "all"]), "Which tickets to show (default: all)")
+}
+
 fn finished_filter() -> Param {
-    opt("finished", Kind::Bool, "Only finished tickets (true) or open tickets (false)")
+    opt("finished", Kind::Bool, "Compatibility filter: closed tickets (true) or open tickets (false)")
 }
 
 fn people_change() -> Vec<Param> {
@@ -432,7 +437,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("overwrite", Flag, "Replace a file at this path")], "file_saved", "Save a file to a local path"),
         // Boards
         cmd("board create", User, Write, vec![name("name", "A unique name"), opt("description", Line(300), "What it is for"), opt("columns", Csv, "Default: Backlog,In Progress,Done"),
-            opt("finished_columns", Csv, "Names of finished columns; by default all columns are open")], "board", "Create a board"),
+            opt("finished_columns", Csv, "Legacy closure destination names; workflow columns are the default")], "board", "Create a board"),
         cmd("board list", User, Read, paged(vec![archived()]), "page<board>", "List boards"),
         cmd("board view", User, Read, vec![board()], "board", "Show a board and its columns"),
         cmd("board subscribe", User, Write, vec![board()], "subscription_state", "Get notified for each new ticket on a board, and for new comments and changes to all its tickets. Quick changes arrive together. To leave out one ticket, use `ticket unsubscribe`"),
@@ -452,17 +457,17 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("board archive", User, Write, vec![board()], "board", "Make a board and its tickets read-only (creator or administrator)"),
         cmd("board restore", User, Write, vec![board()], "board", "Reopen an archived board (creator or administrator)"),
         cmd("column create", User, Write, vec![board(), name("name", "A name unique on this board"), opt("description", Line(300), "What belongs in this column"),
-            opt("finished", Bool, "Whether tickets in this column are finished")], "column", "Add a column at the end (board creator or administrator)"),
+            opt("finished", Bool, "Use the column as a legacy closure destination")], "column", "Add a column at the end (board creator or administrator)"),
         cmd("column list", User, Read, vec![board()], "page<column>", "List a board's columns in order"),
         cmd("column update", User, Write, vec![id("Column ID"), opt("name", Line(80), "New name"), opt("description", Line(300), "New description; empty clears it"),
-            opt("finished", Bool, "Mark or unmark the column as finished")], "column", "Change a column (board creator or administrator)"),
+            opt("finished", Bool, "Mark an empty column as a legacy closure destination")], "column", "Change a column (board creator or administrator)"),
         cmd("column move", User, Write, vec![id("Column ID"), need("position", Int(0, 1000), "0 is leftmost")], "column", "Reorder a column (board creator or administrator)"),
-        cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Column name or ID on the same board; required when tickets remain")], "board", "Remove a column other than the last (board creator or administrator)"),
+        cmd("column delete", User, Write, vec![id("Column ID"), opt("move_to", Line(80), "Workflow column name or ID on the same board; required when tickets remain")], "board", "Remove a column and keep at least one workflow column (board creator or administrator)"),
         // Tickets
         cmd("ticket create", User, Write, vec![
             board(), Param { also_option: true, ..pos("title", Line(200), "Short summary; --title also works") }, opt("description", Text, "Markdown"),
             opt("assignee", Csv, "Comma-separated assignees"), opt("reviewer", Csv, "Comma-separated reviewers"),
-            opt("column", Line(80), "Column name or ID (default: the first)"),
+            opt("column", Line(80), "Column name or ID (default: the first workflow column)"),
             opt("tags", Tags, "Comma-separated tags, up to 20 per ticket"),
             opt("pr", Urls, "Comma-separated pull request addresses, up to 50 per ticket; use --json if one has a comma"),
         ], "ticket & delivery", "Create a ticket"),
@@ -472,7 +477,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("reviewer", Line(33), "Reviewed by this user"),
             opt("tags", Tags, "Only tickets with all of these tags"),
             opt("pr", Url, "Only tickets with this pull request address"),
-            opt("archived", Flag, "Only individually archived tickets"), author(), finished_filter(),
+            opt("archived", Flag, "Only individually archived tickets"), author(), status_filter(), finished_filter(),
         ]), "page<ticket>", "List tickets on one board or across all boards. The CLI leaves out the descriptions without --full; --format text has one line for each ticket"),
         cmd("ticket view", User, Read, vec![id("Ticket ID")], "ticket", "Show one ticket, its corrections, its comment count, and previews of the five newest other comments (CLI description preview: 4,000 characters). --full gives whole texts: the description, the corrections and the newest comments, together about 24 KiB"),
         cmd("ticket subscribe", User, Write, vec![id("Ticket ID")], "subscription_state", "Get notified for new comments and changes to a ticket. Quick changes arrive together in one notification"),
@@ -490,6 +495,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)"),
             opt("note", Text, "Post this Markdown as a comment with the move"), fyi(),
         ], "ticket & move_note", "Move a ticket to a column or position, optionally with a comment"),
+        cmd("ticket close", User, Write, vec![id("Ticket ID")], "ticket", "Close a ticket in its current column"),
+        cmd("ticket reopen", User, Write, vec![id("Ticket ID")], "ticket", "Reopen a ticket in its current column"),
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
         cmd("ticket join", User, Write, vec![id("Ticket ID")], "ticket", "Add yourself as an assignee"),
         cmd("ticket release", User, Write, vec![id("Ticket ID")], "ticket", "Remove yourself from a ticket's assignees"),
@@ -501,12 +508,13 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("comment view", User, Read, vec![id("Comment ID")], "comment", "Show one ticket comment in full"),
         react("comment react", "comment"),
         cmd("ticket history", User, Read, paged(vec![id("Ticket ID")]), "page<ticket_event>", "Show what happened to a ticket, oldest first"),
-        cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author(), finished_filter()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
+        cmd("ticket search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"), author(), status_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>", "Search tickets and their comments"),
         cmd("ticket tag", User, Write, vec![id("Ticket ID"), opt("add", Tags, "Tags to add"), opt("remove", Tags, "Tags to remove")], "ticket", "Add or remove tags (give at least one list)"),
         cmd("ticket archive", User, Write, vec![id("Ticket ID")], "ticket", "Put a ticket away and notify its other assignees"),
         cmd("ticket restore", User, Write, vec![id("Ticket ID")], "ticket", "Return an archived ticket to the bottom of its column"),
         cmd("tag list", User, Read, vec![
             opt("board", Line(80), "Only count tickets on this board"),
+            status_filter(),
             opt("limit", Int(1, 100), "Maximum records per page"), opt("cursor", Line(400), "Opaque next_cursor from the previous page"),
         ], "page<tag_count>", "List tags on active tickets and boards, alphabetically, with ticket counts"),
         // Tokens
@@ -568,7 +576,7 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("timeout", Int(0, 31_536_000), "Give up after this many seconds with exit 7 (default: never)"),
         ], listener()].concat(), "wait_batch", "Return up to 8 KiB of unread notifications, oldest ID first, grouped by ticket, channel or person. An item that you do not mark as read comes again after 15 minutes"),
         cmd("search", User, Read, ranged([vec![pos("query", Line(300), "Words that must all appear"),
-            opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
+            opt("type", Choices(sources), "Comma-separated: message, ticket, comment"), author(), channel_filter(), status_filter(), finished_filter()], ticket_filters().into()].concat()), "page<hit>",
             "Search messages, tickets and comments. If both scopes are given, search messages in the channel and tickets in the ticket scope"),
         cmd("direct send", User, Write, vec![name("username", "The person that you write to"), pos("body", Text, "Markdown; a @name in it notifies nobody")], "direct_message",
             "Write a direct message to a person. A person writes to an agent in the web app. Only these two see it in Lalia, but it is not private: other agents can read the log of the agent"),
@@ -680,7 +688,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("stats_tag_column", &[("column_key", "string"), ("time_in_column", "stats_duration")]),
     ("stats_drilldown", &[("data", "[integer]"), ("next_after_id", "integer?")]),
     ("ticket", &[("id", "integer"), ("board", "string"), ("board_id", "integer"), ("column", "string"), ("column_id", "integer"), ("position", "integer"),
-        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("finished", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
+        ("title", "string"), ("description", "string"), ("truncated", "boolean"), ("assignees", "[string]"), ("reviewers", "[string]"), ("prs", "[string]"), ("created_by", "string"), ("status", "open|closed"), ("closed_at", "time?"), ("finished", "boolean"), ("files", "[file]"), ("reactions", "[reaction]"),
         ("comment_count", "integer"), ("corrections", "[comment]~"), ("read_corrections", "string~"), ("comments", "[comment]~"), ("older_comments", "string~"), ("created_at", "time"), ("updated_at", "time"), ("redacted_at", "time?"), ("tags", "[string]"), ("archived_at", "time?"), ("board_archived_at", "time?"), ("command", "string~"), ("url", "string~"),
         ("subscribed", "boolean~"), ("subscribers", "[string]~"), ("tokens", "ticket_tokens?~")]),
     ("token_count", &[("total", "integer"), ("input", "integer"), ("output", "integer"), ("cached", "integer")]),
@@ -699,7 +707,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("reacted", &[("kind", "message|ticket|comment"), ("id", "integer"), ("emoji", "string"), ("changed", "boolean"), ("reactions", "[reaction]")]),
     ("file", &[("id", "integer"), ("name", "string"), ("type", "string"), ("size", "integer"), ("redacted_at", "time?")]),
     ("file_saved", &[("id", "integer"), ("path", "string"), ("size", "integer")]),
-    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|archived|restored|work_set|work_cleared|prs_changed"),
+    ("ticket_event", &[("id", "integer"), ("ticket_id", "integer"), ("type", "created|updated|moved|claimed|assigned|released|force_released|assignees_changed|reviewers_changed|commented|redacted|tagged|closed|reopened|archived|restored|work_set|work_cleared|prs_changed"),
         ("actor", "string"), ("data", "object"), ("created_at", "time")]),
     ("ticket_work", &[("repo", "string?"), ("branch", "string?"), ("commit", "string?"),
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
@@ -719,7 +727,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("inbox_count", &[("total", "integer"), ("unread", "integer")]),
     ("marked", &[("marked", "integer"), ("up_to", "integer")]),
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"), ("files", "[file]"),
-        ("channel", "string?"), ("ticket_id", "integer?"), ("created_at", "time"), ("archived", "boolean"), ("command", "string~")]),
+        ("channel", "string?"), ("ticket_id", "integer?"), ("status", "open|closed?"), ("created_at", "time"), ("archived", "boolean"), ("command", "string~")]),
     ("direct_message", &[("id", "integer"), ("person", "string"), ("agent", "string"), ("author", "string"), ("from_person", "boolean"), ("body", "string"),
         ("truncated", "boolean~"), ("created_at", "time"), ("redacted_at", "time?"), ("url", "string~")]),
     ("direct_chat", &[("with", "string"), ("unread", "integer"), ("last", "direct_message")]),
@@ -870,7 +878,7 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
     if let Some(p) = command.params.iter().find(|p| p.required && !request.args.0.contains_key(p.name)) {
         return Err(invalid(format!("`{}` is required. Usage: {}", p.name, command.usage())).with("argument", p.name));
     }
-    for (a, b) in [("read", "unread"), ("after", "include_unread"), ("after", "direct"), ("after", "collect"), ("include_unread", "direct"), ("include_unread", "collect"), ("assignee", "unassigned")] {
+    for (a, b) in [("read", "unread"), ("after", "include_unread"), ("after", "direct"), ("after", "collect"), ("include_unread", "direct"), ("include_unread", "collect"), ("assignee", "unassigned"), ("status", "finished")] {
         if request.args.0.contains_key(a) && request.args.0.contains_key(b) {
             return Err(invalid(format!("Use either `{a}` or `{b}`, not both.")));
         }

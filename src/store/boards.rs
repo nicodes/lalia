@@ -5,7 +5,7 @@ use super::ticket_people::{self, Role};
 
 const BOARD: &str = "SELECT b.id, b.name, b.description, u.name, b.created_at, b.archived_at FROM boards b JOIN users u ON u.id = b.created_by";
 const COLUMN: &str = "SELECT id, board_id, name, position, description,
-    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NULL),
+    (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NULL AND t.closed_at IS NULL),
     (SELECT count(*) FROM tickets t WHERE t.column_id = columns.id AND t.archived_at IS NOT NULL), finished
     FROM columns";
 
@@ -75,6 +75,7 @@ pub fn create(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     for column in columns {
         add_column(ctx, id, column, "", finished.iter().any(|name| name.eq_ignore_ascii_case(column)))?;
     }
+    ticket_status::ensure_workflow(ctx.tx, id)?;
     board_changed(ctx, id);
     load_board(ctx, id)
 }
@@ -154,7 +155,7 @@ fn managed_column(ctx: &Ctx, id: i64) -> Res<(i64, Value)> {
 
 pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = args.id();
-    let (board, _) = managed_column(ctx, id)?;
+    let (board, column) = managed_column(ctx, id)?;
     let (name, description, finished) = (args.opt("name"), args.opt("description"), args.opt_bool("finished"));
     if name.is_none() && description.is_none() && finished.is_none() {
         return Err(invalid("Give a `name`, `description`, or `finished` mark."));
@@ -167,7 +168,17 @@ pub fn update_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         ctx.tx.execute("UPDATE columns SET description = ?1 WHERE id = ?2", params![description, id])?;
     }
     if let Some(finished) = finished {
-        ctx.tx.execute("UPDATE columns SET finished = ?1 WHERE id = ?2", params![finished, id])?;
+        let was_finished = column["finished"] == true;
+        if was_finished && !finished {
+            return Err(Error::new("CONFLICT", "A legacy closure destination cannot become a workflow column."));
+        }
+        if finished && !was_finished {
+            if ctx.tx.prepare_cached("SELECT 1 FROM tickets WHERE column_id = ?1 LIMIT 1")?.exists([id])? {
+                return Err(Error::new("CONFLICT", "Move the tickets out of this column before marking it as a legacy closure destination."));
+            }
+            require_other_workflow_column(ctx, board, id)?;
+            ctx.tx.execute("UPDATE columns SET finished = 1 WHERE id = ?1", [id])?;
+        }
     }
     board_changed(ctx, board);
     load_column(ctx, id)
@@ -181,24 +192,31 @@ pub fn move_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     load_column(ctx, id)
 }
 
+fn require_other_workflow_column(ctx: &Ctx, board: i64, id: i64) -> Res<()> {
+    if !ctx.tx.prepare_cached("SELECT 1 FROM columns WHERE board_id = ?1 AND id <> ?2 AND NOT finished LIMIT 1")?.exists([board, id])? {
+        return Err(Error::new("CONFLICT", "A board must keep at least one workflow column."));
+    }
+    Ok(())
+}
+
 pub fn delete_column(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let id = args.id();
     let (board, column) = managed_column(ctx, id)?;
-    let siblings: i64 = ctx.tx.query_row("SELECT count(*) FROM columns WHERE board_id = ?1", [board], |r| r.get(0))?;
-    if siblings == 1 {
-        return Err(Error::new("CONFLICT", "A board must keep at least one column."));
-    }
-    let ticket_count = column["ticket_count"].as_i64().unwrap_or_default();
+    require_other_workflow_column(ctx, board, id)?;
+    let ticket_count: i64 = ctx.tx.query_row("SELECT count(*) FROM tickets WHERE column_id = ?1 AND archived_at IS NULL", [id], |r| r.get(0))?;
     let archived_count = column["archived_count"].as_i64().unwrap_or_default();
     if let Some(reference) = args.opt("move_to") {
         let target = find_column(ctx, board, reference)?;
         if target == id {
             return Err(invalid("Choose a different destination column."));
         }
+        let destination = load_column(ctx, target)?;
+        if destination["finished"] == true {
+            return Err(invalid("Choose a workflow column as the destination."));
+        }
         let moved: Vec<(i64, i64, bool)> = ctx.tx.prepare_cached("SELECT id, position, archived_at IS NOT NULL FROM tickets WHERE column_id = ?1 ORDER BY position, id")?
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
-        let destination = load_column(ctx, target)?;
-        let mut active = destination["ticket_count"].as_i64().unwrap_or_default();
+        let mut active: i64 = ctx.tx.query_row("SELECT count(*) FROM tickets WHERE column_id = ?1 AND archived_at IS NULL", [target], |r| r.get(0))?;
         let mut archived = destination["archived_count"].as_i64().unwrap_or_default();
         let mut update = ctx.tx.prepare_cached("UPDATE tickets SET column_id = ?1, position = ?2 WHERE id = ?3")?;
         for (ticket, position, is_archived) in moved {
@@ -241,7 +259,7 @@ const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.po
     (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'assignee'),
     u.name, (SELECT count(*) FROM comments k WHERE k.ticket_id = t.id), t.created_at, t.updated_at, t.redacted_at,
     (SELECT json_group_array(p.user_id ORDER BY p.id) FROM ticket_people p WHERE p.ticket_id = t.id AND p.role = 'assignee'), t.author_id,
-    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, c.finished,
+    (SELECT json_group_array(tag ORDER BY tag) FROM ticket_tags WHERE ticket_id = t.id), t.archived_at, b.archived_at, t.closed_at,
     (SELECT json_group_array(pu.name ORDER BY p.id) FROM ticket_people p JOIN users pu ON pu.id = p.user_id WHERE p.ticket_id = t.id AND p.role = 'reviewer'),
     (SELECT json_group_array(url ORDER BY id) FROM ticket_prs WHERE ticket_id = t.id)
     FROM tickets t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
@@ -250,6 +268,7 @@ const TICKET: &str = "SELECT t.id, b.name, t.board_id, c.name, t.column_id, t.po
 fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
     let id: i64 = r.get(0)?;
     let (description, truncated) = preview(&r.get::<_, String>(7)?, full);
+    let closed_at: Option<String> = r.get(19)?;
     let mut ticket = json!({
         "id": id, "board": r.get::<_, String>(1)?, "board_id": r.get::<_, i64>(2)?, "column": r.get::<_, String>(3)?,
         "column_id": r.get::<_, i64>(4)?, "position": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?, "description": description, "truncated": truncated,
@@ -260,7 +279,7 @@ fn ticket_json(ctx: &Ctx, r: &Row, full: bool) -> Res<Value> {
         "created_at": r.get::<_, String>(11)?, "updated_at": r.get::<_, String>(12)?, "redacted_at": r.get::<_, Option<String>>(13)?,
         "tags": serde_json::from_str::<Value>(&r.get::<_, String>(16)?).map_err(internal)?,
         "archived_at": r.get::<_, Option<String>>(17)?, "board_archived_at": r.get::<_, Option<String>>(18)?,
-        "finished": r.get::<_, bool>(19)?,
+        "status": ticket_status::name(closed_at.is_some()), "closed_at": closed_at, "finished": closed_at.is_some(),
         "files": attachments::list(ctx, "ticket", id)?, "reactions": reactions::list(ctx, "ticket", id)?,
     });
     if let Some(command) = read_corrections(ctx, id)? {
@@ -370,9 +389,14 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let board = ctx.container("boards", args.str("board"))?;
     archives::require_active(ctx, "boards", board, "This board")?;
     ctx.throttle("tickets")?;
-    let column = match args.opt("column") {
-        Some(column) => find_column(ctx, board, column)?,
-        None => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
+    let requested = args.opt("column").map(|column| find_column(ctx, board, column)).transpose()?;
+    let legacy = match requested {
+        Some(column) => is_legacy_destination(ctx, column)?,
+        None => false,
+    };
+    let column = match requested {
+        Some(column) if !legacy => column,
+        _ => ctx.tx.query_row("SELECT id FROM columns WHERE board_id = ?1 AND NOT finished ORDER BY position, id LIMIT 1", [board], |r| r.get(0))?,
     };
     let assignees = resolve_agents(ctx, args.list("assignee").unwrap_or_default())?;
     let reviewers = resolve_agents(ctx, args.list("reviewer").unwrap_or_default())?;
@@ -388,6 +412,9 @@ pub fn create_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let created = load(ctx, id)?.json;
     record(ctx, id, "created", json!({ "column": created["column"], "column_id": column,
         "assignees": created["assignees"], "reviewers": created["reviewers"] }))?;
+    if legacy {
+        set_status(ctx, &load(ctx, id)?, true)?;
+    }
     tags::change(ctx, id, &[], args.list("tags").unwrap_or_default(), vec![])?;
     ticket_prs::change(ctx, id, args.list("pr").unwrap_or_default(), vec![])?;
     let recipients = assignees.into_iter().map(|u| (u, Role::Assignee.reason()))
@@ -438,8 +465,8 @@ pub fn list_tickets(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     if args.flag("unassigned") {
         filter.raw("NOT EXISTS (SELECT 1 FROM ticket_people p WHERE p.ticket_id = t.id AND p.role = 'assignee')");
     }
-    if let Some(finished) = args.opt_bool("finished") {
-        filter.and("c.finished = ?", finished);
+    if let Some(status) = ticket_status::filter(args) {
+        filter.raw(status);
     }
     for tag in args.list("tags").unwrap_or_default() {
         filter.and("EXISTS (SELECT 1 FROM ticket_tags WHERE ticket_id = t.id AND tag = ?)", tag.to_owned());
@@ -605,12 +632,43 @@ pub fn change_prs(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     Ok(load(ctx, ticket.id)?.json)
 }
 
+fn is_legacy_destination(ctx: &Ctx, column: i64) -> Res<bool> {
+    Ok(ctx.tx.query_row("SELECT finished FROM columns WHERE id = ?1", [column], |row| row.get(0))?)
+}
+
+fn set_status(ctx: &mut Ctx, ticket: &Ticket, closed: bool) -> Res<()> {
+    if (ticket.json["finished"] == true) == closed {
+        return Ok(());
+    }
+    ctx.tx.execute("UPDATE tickets SET closed_at = ?1 WHERE id = ?2",
+        params![closed.then_some(&ctx.now), ticket.id])?;
+    record(ctx, ticket.id, if closed { "closed" } else { "reopened" },
+        json!({ "column_id": ticket.column }))
+}
+
+fn change_status(ctx: &mut Ctx, id: i64, closed: bool) -> Res<Value> {
+    let ticket = load(ctx, id)?;
+    ticket.require_active()?;
+    set_status(ctx, &ticket, closed)?;
+    Ok(load(ctx, id)?.json)
+}
+
+pub fn close_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    change_status(ctx, args.id(), true)
+}
+
+pub fn reopen_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
+    change_status(ctx, args.id(), false)
+}
+
 pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
     let column = find_column(ctx, ticket.board, args.str("column"))?;
     let position = args.opt_int("position");
-    if column != ticket.column || position.is_some() {
+    if is_legacy_destination(ctx, column)? {
+        set_status(ctx, &ticket, true)?;
+    } else if column != ticket.column || position.is_some() {
         ctx.tx.execute("UPDATE tickets SET column_id = ?1 WHERE id = ?2", [column, ticket.id])?;
         place(ctx, "tickets", "column_id", column, ticket.id, position)?;
         if column != ticket.column {

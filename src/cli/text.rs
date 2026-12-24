@@ -212,7 +212,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
                 Some("ticket") => format!("ticket {}", item["id"]),
                 _ => format!("message {} in #{}", item["id"], word(&item["channel"])),
             };
-            head(out, &[place, word(&item["author"]), time(&item["created_at"])]);
+            head(out, &[place, word(&item["author"]), time(&item["created_at"]), if item["status"] == "closed" { "closed".into() } else { String::new() }]);
             foreign(out, &item["preview"]);
         }
         "ticket" => ticket(out, item, alone),
@@ -299,7 +299,7 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
 fn ticket_line(item: &Value, board: bool) -> String {
     let column = if board { format!("{} / {}", word(&item["board"]), word(&item["column"])) } else { word(&item["column"]) };
     let tags = words(&item["tags"]);
-    [format!("#{}", item["id"]), column, assignees(item), quoted(item["title"].as_str().unwrap_or_default()), tags, mark(item, "archived_at", "archived"), mark(item, "redacted_at", "redacted")]
+    [format!("#{}", item["id"]), column, assignees(item), quoted(item["title"].as_str().unwrap_or_default()), tags, mark(item, "closed_at", "closed"), mark(item, "archived_at", "archived"), mark(item, "redacted_at", "redacted")]
         .into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
@@ -451,7 +451,7 @@ fn ticket(out: &mut String, item: &Value, alone: bool) {
             let _ = writeln!(out, "{name}: {}", words(&item[field]));
         }
     }
-    for (field, name) in [("archived_at", "archived"), ("board_archived_at", "board archived"), ("redacted_at", "redacted")] {
+    for (field, name) in [("closed_at", "closed"), ("archived_at", "archived"), ("board_archived_at", "board archived"), ("redacted_at", "redacted")] {
         if item[field].is_string() {
             let _ = writeln!(out, "{name}: {}", time(&item[field]));
         }

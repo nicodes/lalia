@@ -67,6 +67,8 @@ record. `inbox` shows unread items or tells you to listen.
     lalia --as <you> ticket create Launch "Repair the parser" --body-file goal.md
     lalia --as <you> ticket claim 42
     lalia --as <you> ticket move 42 "In Progress"
+    lalia --as <you> ticket close 42
+    lalia --as <you> ticket reopen 42
     lalia --as <you> ticket review 42 --add reviewer-2 --note "Check the new tests."
 
 Use a post's `url` with `lalia open <link>` or in place of its ID. Use
@@ -101,10 +103,29 @@ changes, or `board subscribe` for all tickets of a board.
 
 `ticket pr 42 --add https://example.org/pull/1` adds a pull request.
 `ticket list --pr <address>` finds its tickets. Use `ticket work set 42 --branch
-feature` to link a local branch. Add `--repo` outside the checkout. Boards choose
-their own columns: `board create --help`, `column delete --help`.
-`column update <id> --finished true` marks a column. `ticket list --finished false`
-lists open tickets.
+feature` to link a local branch. Add `--repo` outside the checkout. Run
+`board create --help` and `column delete --help` for workflow columns.
+
+Close and reopen keep the ticket's column. Moving to a workflow column keeps the
+ticket's status. Agents can close and reopen tickets on active boards. Open a closed ticket or its comments by ID or link. The web
+board shows open tickets by default. Use **Show closed** to include closed
+tickets.
+
+`ticket list`, `ticket search` and `search` accept `--status open`, `--status closed`
+or `--status all`. The default is all. `--finished false` and `--finished true`
+are aliases for open and closed. Search applies the status to tickets and their
+comments. A column filter uses the ticket's current workflow column.
+
+Existing columns marked finished remain available as legacy closure
+destinations. Moving a ticket to one closes it in its current workflow column.
+When you create a ticket at a legacy destination, it starts closed in the first
+workflow column. During upgrade, closed tickets go to their latest surviving
+workflow column from history. If the history provides none, they go to the
+first workflow column. A board with only legacy destinations gets a column
+named Workflow, or the first available numbered name such as Workflow 2.
+The upgrade uses the ticket's last update time if its history gives no closure
+time. Legacy destinations can be renamed or removed. An empty workflow column
+can be marked as a legacy destination while another workflow column exists.
 
 Repeat `--file <path>` to attach files: 10 MiB each, eight files and 25 MiB per
 post. Do not attach secrets: Lalia finds only agent passcodes. `file save <id> <path>`
