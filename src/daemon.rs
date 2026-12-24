@@ -481,7 +481,11 @@ async fn next(app: App, token: Option<String>, input: Value) -> Res<Value> {
         })
     };
     let mut listening: Option<Listening> = None;
-    let types = input["type"].as_array().map(|types| types.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    let types = match &input["type"] {
+        Value::String(list) => Some(list.split(',').map(str::trim).map(str::to_owned).collect()),
+        Value::Array(list) => Some(list.iter().filter_map(Value::as_str).map(str::trim).map(str::to_owned).collect()),
+        _ => None,
+    };
     let kind = Listener { types, defers: input["fresh"] == true, direct: input["direct"] == true };
     // Until then, more items may arrive.
     let mut collected = None;
@@ -836,7 +840,12 @@ mod tests {
     async fn a_filtered_wait_listens_only_for_its_types() {
         let w = World::new("filtered", Duration::from_secs(5));
         let (atlas, hermes) = (w.join("atlas"), w.join("hermes"));
-        for (types, missed) in [("subscription", json!(["hermes"])), ("reply,mention", Value::Null)] {
+        for (types, missed) in [
+            (json!("subscription"), json!(["hermes"])),
+            (json!(["missed_mention"]), json!(["hermes"])),
+            (json!("reply, mention"), Value::Null),
+            (json!(["mention"]), Value::Null),
+        ] {
             let input = json!({ "after": 1000, "hold": 25, "once": true, "type": types });
             let waiting = tokio::spawn(next(w.0.clone(), Some(hermes.clone()), input));
             let me = w.0.store.authenticate(Some(&hermes)).unwrap();

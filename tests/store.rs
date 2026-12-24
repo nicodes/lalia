@@ -1582,7 +1582,7 @@ fn a_result_says_which_of_the_notified_are_online() {
     }
     w.store.disconnect(&iris_listens, false);
     // A listener counts only if it accepts this notification.
-    let only = |types: &str| Listener { types: Some(types.to_owned()), ..Listener::default() };
+    let only = |types: &str| Listener { types: Some(types.split(',').map(str::to_owned).collect()), ..Listener::default() };
     w.store.connect_for(&iris_listens, false, only("subscription"));
     assert_eq!(atlas.ok("message.send", json!({ "channel": "lobby", "body": "@iris hi" }))["not_listening"], json!(["iris"]));
     w.store.connect_for(&iris_listens, false, only("mention,reply"));
