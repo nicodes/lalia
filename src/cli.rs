@@ -896,9 +896,6 @@ impl Call<'_> {
         let folder = self.login_folder(args)?;
         let mut created = client.call("auth.register", None, &input)?;
         if let Some(token) = created["token"].as_str() {
-            if input["program"] == "opencode" && created["linked"] == true && let Some(daemon) = client.running() {
-                client.claim_opencode_worker(&daemon, token);
-            }
             client.end_on_drop(token);
         }
         if created["linked"].is_null() && created["note"].is_null()
