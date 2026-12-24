@@ -1267,6 +1267,98 @@ fn write_previews_keep_ids_and_comments_default_to_newest() {
 }
 
 #[test]
+fn concurrent_transcript_lookups_can_retry_after_the_scan_finishes() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use axum::{Json, Router, http::Uri};
+    use tokio::sync::{Notify, oneshot};
+
+    let w = World::new("transcript-contention");
+    let state = w.0.join("state");
+    let directory = state.join("opencode");
+    std::fs::create_dir_all(&directory).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let descriptor = directory.join("service.json");
+    let pid = std::process::id();
+    std::fs::write(&descriptor, json!({ "url": format!("http://{}", listener.local_addr().unwrap()),
+        "pid": pid, "password": "synthetic-service-password" }).to_string()).unwrap();
+    std::fs::set_permissions(descriptor, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Hold the first lookup inside OpenCode's message endpoint until the second CLI returns.
+    let (entered, scanning) = channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let release = Arc::new(Notify::new());
+    let release_scan = release.clone();
+    let (stop, shutdown) = oneshot::channel();
+    let now = chrono::Utc::now().timestamp_millis();
+    let before = json!({ "id": "msg_before", "type": "user", "text": "Synthetic entry before", "time": { "created": now - 3_600_000 } });
+    let after = json!({ "id": "msg_after", "type": "user", "text": "Synthetic entry after", "time": { "created": now + 3_600_000 } });
+    let service = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let router = Router::new().fallback(move |uri: Uri| {
+                let (entered, release, before, after) = (entered.clone(), release_scan.clone(), before.clone(), after.clone());
+                async move {
+                    Json(match uri.path() {
+                        "/api/info" => json!({ "pid": pid }),
+                        "/api/session/ses_scan" => json!({ "data": { "id": "ses_scan" } }),
+                        "/api/session/ses_scan/message/msg_before" => json!({ "data": before }),
+                        "/api/session/ses_scan/message/msg_after" => json!({ "data": after }),
+                        "/api/session/ses_scan/message" => {
+                            let entered = entered.lock().unwrap().take();
+                            if let Some(entered) = entered {
+                                entered.send(()).unwrap();
+                                release.notified().await;
+                            }
+                            let query = uri.query().unwrap_or_default();
+                            let messages = if query.contains("order=asc") { vec![before, after] }
+                                else if query.contains("order=desc") { vec![after, before] } else { vec![] };
+                            json!({ "data": messages })
+                        }
+                        _ => json!({ "data": [] }),
+                    })
+                }
+            });
+            axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), router)
+                .with_graceful_shutdown(async { let _ = shutdown.await; }).await.unwrap();
+        });
+    });
+
+    let registration = finish(w.command(&["auth", "register", "atlas", "--model", "unknown"])
+        .env("XDG_STATE_HOME", &state).spawn().unwrap());
+    assert_eq!(registration.code, 0, "{}", registration.err);
+    w.remember(&registration.out);
+    let command = |args: &[&str]| w.command(&[&["--as", "atlas-1"], args].concat());
+    let run = |args: &[&str]| finish(command(args).spawn().unwrap());
+    let call = |args: &[&str]| {
+        let result = run(args);
+        assert_eq!(result.code, 0, "{}", result.err);
+        result.out
+    };
+    assert_eq!(call(&["session", "link", "--program", "opencode", "--session", "ses_scan"])["linked"], true);
+    call(&["board", "create", "Tasks"]);
+    let ticket = call(&["ticket", "create", "Tasks", "Synthetic task"])["id"].to_string();
+    let comment = |text: &str| call(&["ticket", "comment", &ticket, text])["id"].to_string();
+    let first = comment("First synthetic comment");
+    let second = comment("Second synthetic comment");
+    let first = command(&["session", "around", "--comment", &first]).spawn().unwrap();
+    scanning.recv_timeout(Duration::from_secs(10)).unwrap();
+    let args = ["session", "around", "--comment", &second];
+    let busy = run(&args);
+    release.notify_one();
+    let first = finish(first);
+    let second = run(&args);
+    let changed = run(&[&args[..], &["--link-id", "unknown"]].concat());
+    stop.send(()).unwrap();
+    service.join().unwrap();
+
+    assert_eq!((busy.code, &busy.err["error"]["code"], &busy.err["error"]["retryable"]), (6, &json!("CONFLICT"), &json!(true)));
+    assert_eq!((first.code, &first.out["state"]), (0, &json!("ok")), "{}", first.err);
+    assert_eq!((second.code, &second.out["state"]), (0, &json!("ok")), "{}", second.err);
+    assert_eq!((changed.code, &changed.err["error"]["code"], &changed.err["error"]["retryable"]), (6, &json!("CONFLICT"), &json!(false)));
+}
+
+#[test]
 fn linked_transcripts_hide_secrets_and_paginate_live() {
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::symlink;

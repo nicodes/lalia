@@ -8,14 +8,14 @@ pub(crate) use monitor::Monitor;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::error::{Error, Res, invalid, not_found};
+use crate::error::{Error, Res, internal, invalid, not_found};
 use crate::programs::{self, Counted, Found, Log, Program, Session};
 use crate::registry;
 use crate::registry::Args;
@@ -249,7 +249,10 @@ impl Sessions {
         }
         // Only one whole-file lookup at a time; tail reads and ordinary commands
         // keep running on separate blocking workers without this lock.
-        let _scan = self.looking.try_lock().map_err(|_| Error::new("CONFLICT", "A transcript time lookup is running. Try again shortly."))?;
+        let _scan = self.looking.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::new("CONFLICT", "A transcript time lookup is running. Try again shortly.").with("retryable", true),
+            TryLockError::Poisoned(_) => internal("The transcript time lookup slot is unavailable."),
+        })?;
         let explicit = args.opt("link_id");
         let links = list(store, moment.user, explicit)?;
         if explicit.is_some() && links.is_empty() {
