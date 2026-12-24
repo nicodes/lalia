@@ -272,10 +272,10 @@ fn item(out: &mut String, kind: &str, item: &Value, alone: bool) {
         "board_stats" => {
             let summary = &item["summary"];
             head(out, &[format!("board {}", word(&item["board"])), format!("{} to {}", time(&item["since"]), time(&item["until"]))]);
-            let counts = [("created", "created"), ("finished", "finished"), ("open", "open at the end"), ("rework_tickets", "went back")];
+            let counts = [("created", "created"), ("finished", "closed"), ("open", "open at the end"), ("rework_tickets", "went back")];
             let _ = writeln!(out, "tickets: {}", counts.iter().filter(|(field, _)| summary[field].is_object())
                 .map(|(field, name)| format!("{} {name}", summary[field]["count"])).collect::<Vec<_>>().join(", "));
-            for (field, name) in [("creation_to_finished", "from creation to finished"), ("work_start_to_finished", "from start of work to finished")] {
+            for (field, name) in [("creation_to_finished", "from creation to closure"), ("work_start_to_finished", "from start of work to closure")] {
                 if summary[field].is_object() {
                     let _ = writeln!(out, "{name}: {}", inline(&summary[field]));
                 }

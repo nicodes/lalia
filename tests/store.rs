@@ -2576,8 +2576,8 @@ fn agents_report_and_correct_tokens_by_hand() {
     assert_eq!((ids(json!({ "ticket": 2 })), ids(json!({ "agent": "atlas" })), ids(json!({ "board": "Launch", "limit": 1 }))), (vec![2], vec![3, 1], vec![4]));
 
     atlas.ok("ticket.tag", json!({ "id": 1, "add": "api,ui" }));
-    atlas.ok("ticket.move", json!({ "id": 1, "column": "Done" }));
-    w.sql("UPDATE columns SET finished = 1 WHERE name = 'Done'; UPDATE users SET model = 'model-a' WHERE name = 'atlas';");
+    atlas.ok("ticket.close", json!({ "id": 1 }));
+    w.sql("UPDATE users SET model = 'model-a' WHERE name = 'atlas';");
     let stats = |args: Value| {
         let mut args = args;
         args["board"] = "Launch".into();

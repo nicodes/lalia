@@ -1756,7 +1756,7 @@ fn commands_that_agents_guess_work_or_name_the_right_one() {
     for option in ["--after", "--cursor"] {
         assert_eq!(cli(&["user", "list", "--limit", "1", option, users["next_cursor"].as_str().unwrap()]).out["data"][0]["username"], "hermes-1");
     }
-    for (field, right) in [("status", "`column`"), ("closed_at", "`finished`"), ("assignee", "`assignees`"), ("body", "`description`"), ("author", "`created_by`"), ("data", "each item")] {
+    for (field, right) in [("stage", "`column`"), ("closed", "`finished`"), ("assignee", "`assignees`"), ("body", "`description`"), ("author", "`created_by`"), ("data", "each item")] {
         let error = cli(&["ticket", "list", "--fields", field]).err;
         assert!(error["error"]["message"].as_str().unwrap().contains(right), "{error}");
     }
@@ -2493,6 +2493,9 @@ fn ticket_status_keeps_links_and_uses_agent_workflow_permissions() {
     assert_eq!(atlas(&["ticket", "close", link])["status"], "closed");
     assert_eq!(atlas(&["ticket", "list", "Tasks", "--status", "closed"])["data"][0]["id"], ticket["id"]);
     assert_eq!(atlas(&["ticket", "list", "Tasks"])["data"][0]["status"], "closed");
+    let fields = atlas(&["ticket", "view", link, "--fields", "status,closed_at"]);
+    assert_eq!(fields["status"], "closed");
+    assert!(fields["closed_at"].is_string());
     assert_eq!(atlas(&["ticket", "list", "Tasks", "--status", "open"])["data"], json!([]));
     assert_eq!(atlas(&["open", link])["item"]["status"], "closed");
     assert_eq!(atlas(&["open", comment_link])["item"]["body"], "One road moved");
