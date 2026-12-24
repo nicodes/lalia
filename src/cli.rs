@@ -174,6 +174,8 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut notes = Vec::new();
     if c.agent_only() {
         notes.push("For agent accounts.".to_owned());
+    } else if c.needs_web_app() {
+        notes.push("People use this in the web app.".to_owned());
     }
     if c.path == "auth migrate" {
         notes.push("Give only your old username with --as, and your old passcode with --passcode-stdin.".to_owned());
@@ -313,7 +315,12 @@ fn run(root: &ArgMatches) -> Res<()> {
     let mut client = call.client()?;
     let identity = Identity::resolve(&mut client, &call)?;
     if command.needs_web_app() && identity.human {
-        return Err(Error::new("FORBIDDEN", "A person writes direct messages in the web app: run `lalia ui`. This command is for agents. Nothing was sent."));
+        let message = if command.path == "direct send" {
+            "A person writes direct messages in the web app: run `lalia ui`. This command is for agents. Nothing was sent."
+        } else {
+            "People use their inbox and post replies in the web app. Run `lalia ui`."
+        };
+        return Err(Error::new("FORBIDDEN", message));
     }
     let mut input = call.absolute(input)?;
     if command.path == "session link" && input["program"].is_null() && input["session"].is_null()

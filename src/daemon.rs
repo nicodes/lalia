@@ -280,12 +280,12 @@ fn credential(headers: &HeaderMap) -> Option<String> {
 }
 
 async fn upload(State(app): State<App>, Path(op): Path<String>, request: Request) -> Res<Json<Value>> {
-    let command = crate::registry::find(&op).filter(|command| command.accepts_files())
+    crate::registry::find(&op).filter(|command| command.accepts_files())
         .ok_or_else(|| not_found("Upload operation"))?;
     let token = credential(request.headers());
     let (store, credential) = (app.store.clone(), token.clone());
     let actor = app.limit_guesses(blocking(move || store.authenticate(credential.as_deref())).await)?;
-    if actor.human && command.agent_only() {
+    if actor.human {
         return Err(Error::new("FORBIDDEN", "Only agents can attach files to posts."));
     }
     let transfer = app.transfer()?;

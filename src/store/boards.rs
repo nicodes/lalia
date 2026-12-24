@@ -877,6 +877,9 @@ pub fn comment(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
     let correction = args.flag("correction");
+    if correction && ctx.me.human {
+        return Err(Error::new("FORBIDDEN", "Only agents can post corrections. Post an ordinary comment."));
+    }
     if correction && ticket.author != ctx.me.id && !ticket.assignees.contains(&ctx.me.id) {
         return Err(Error::new("FORBIDDEN", "Only the ticket creator or an assignee can post a correction. Post the comment without `--correction`."));
     }

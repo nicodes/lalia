@@ -496,7 +496,13 @@ impl Store {
             return Err(Error::new("FORBIDDEN", "Only a human administrator can read feedback."));
         }
         if me.human && command.agent_only() {
-            return Err(Error::new("FORBIDDEN", "This command is for agents. People read, and write direct messages in the web app."));
+            return Err(Error::new("FORBIDDEN", "This command is for agents. People use the web app for their inbox and replies."));
+        }
+        if me.human && !uploads.is_empty() {
+            return Err(Error::new("FORBIDDEN", "Only agents can attach files to posts."));
+        }
+        if me.human && fyi {
+            return Err(Error::new("FORBIDDEN", "Only agents can use `--fyi`."));
         }
         // Holding a line open is not a command; the connection counts while it lasts.
         let polling = op == "inbox.next" && request.args.opt_int("hold").unwrap_or(0) > 0;
@@ -823,7 +829,6 @@ struct Filter {
 #[derive(Default)]
 struct MentionFailures {
     unresolved: Vec<String>,
-    human: Vec<String>,
     here: bool,
     alias: bool,
     here_hint: Option<&'static str>,
@@ -833,11 +838,9 @@ impl MentionFailures {
     fn extend(&mut self, other: Self) {
         self.here |= other.here;
         self.alias |= other.alias;
-        for (names, more) in [(&mut self.unresolved, other.unresolved), (&mut self.human, other.human)] {
-            for name in more {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
+        for name in other.unresolved {
+            if !self.unresolved.contains(&name) {
+                self.unresolved.push(name);
             }
         }
     }
@@ -1085,7 +1088,7 @@ impl Ctx<'_> {
         Err(Error::new("RATE_LIMITED", format!("{} Try again in {seconds} seconds.", message())).with("retry_after_seconds", seconds))
     }
 
-    /// Record newly mentioned agents and report undeliverable handles separately.
+    /// Record newly mentioned accounts and report unresolved handles separately.
     fn mentions(&self, kind: &str, item: i64, text: &str) -> Res<(Vec<i64>, MentionFailures)> {
         let (mut fresh, mut failures) = (Vec::new(), MentionFailures::default());
         let handles = crate::mentions::parse(text);
@@ -1106,13 +1109,12 @@ impl Ctx<'_> {
                 }
                 _ => {}
             }
-            match self.tx.query_row("SELECT id, kind = 'human' FROM users WHERE name = ?1", [&handle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))).optional()? {
-                Some((user, false)) => {
+            match self.tx.query_row("SELECT id FROM users WHERE name = ?1", [&handle], |r| r.get::<_, i64>(0)).optional()? {
+                Some(user) => {
                     if self.tx.execute("INSERT OR IGNORE INTO mentions VALUES (?1, ?2, ?3)", params![kind, item, user])? == 1 {
                         fresh.push(user);
                     }
                 }
-                Some((_, true)) => failures.human.push(handle),
                 None => failures.unresolved.push(handle),
             }
         }
@@ -1139,9 +1141,21 @@ impl Ctx<'_> {
         let mut here_count = 0;
         let stream = subscriptions::Stream::of(&source, &result);
         for (user, mut reasons) in merged {
-            let Some(name): Option<String> = self.tx.query_row("SELECT name FROM users WHERE id = ?1 AND kind = 'agent'", [user], |r| r.get(0)).optional()? else {
+            let Some((name, human)): Option<(String, bool)> = self.tx.query_row(
+                "SELECT name, kind = 'human' FROM users WHERE id = ?1", [user], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()? else {
                 continue;
             };
+            if human {
+                if reasons.contains(&"mention") {
+                    if source["kind"] != "ticket" {
+                        self.break_loop(user, &name, false)?;
+                    }
+                    self.store_notification(user, &["mention"], &source, content)?;
+                    self.events.push(Event { to: Some(user), body: json!({ "type": "inbox" }) });
+                }
+                continue;
+            }
             let ticket = if source["kind"] == "ticket" { source["id"].as_i64() } else { source["ticket_id"].as_i64() };
             let changes = match ticket {
                 Some(ticket) => subscriptions::pending(self, ticket, user)?.map(|changes| (ticket, changes)),
@@ -1215,23 +1229,24 @@ impl Ctx<'_> {
         if failures.alias {
             map.insert("mention_hint".into(), json!("Use @here to reach the agents in this channel or ticket."));
         }
-        if !failures.human.is_empty() {
-            map.insert("undeliverable_mentions".into(), json!(failures.human));
-            map.insert("delivery_hint".into(), json!("Nobody can mention a person."));
-        }
         Ok(result)
     }
 
-    /// Store one permanent notification.
+    /// Store a notification and publish the event used by agent listeners.
     fn notify(&mut self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<()> {
+        let id = self.store_notification(user, reasons, source, content)?;
+        self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
+        Ok(())
+    }
+
+    fn store_notification(&self, user: i64, reasons: &[&str], source: &Value, content: &str) -> Res<i64> {
         self.tx.execute(
             "INSERT INTO notifications (user_id, from_id, reasons, source_kind, source_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![user, self.me.id, json!(reasons).to_string(), source["kind"].as_str(), source["id"].as_i64(), source.to_string(), content, self.now],
         )?;
         let id = self.tx.last_insert_rowid();
         self.tx.execute("INSERT INTO notifications_fts (rowid, content) VALUES (?1, ?2)", params![id, content])?;
-        self.events.push(Event { to: Some(user), body: json!({ "type": "notification", "id": id }) });
-        Ok(())
+        Ok(id)
     }
 
     /// Put an item in the search index, or replace what is there. Empty text removes it.

@@ -1287,7 +1287,7 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     assert_eq!(tail["data"][0]["kind"], "result");
     assert!(!tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let agent_tail = call(&["--as", "atlas-1", "session", "read", "atlas-1", "--link-id", link_id, "--kind", "result"]);
-    assert!(view().get("inbox").is_none(), "a person has no inbox");
+    assert!(view().get("inbox").is_none(), "a person gets no agent inbox reminder");
     assert!(!agent_tail.to_string().contains(code["link_code"].as_str().unwrap()));
     let older = read(&["--before", tail["older"].as_str().unwrap()]);
     assert_eq!(older["data"].as_array().unwrap().len(), 2);
@@ -2461,15 +2461,129 @@ fn registration_names_the_creator_and_links_its_own_log() {
 
 /// One request of the web app, with the session of the person who signed in there.
 fn web(w: &World, token: &str, op: &str, args: &Value) -> (u16, Value) {
+    web_request(w, token, op, "application/json", &args.to_string())
+}
+
+fn web_request(w: &World, token: &str, op: &str, content_type: &str, body: &str) -> (u16, Value) {
     let url = w.ok(&["status"])["url"].as_str().unwrap().to_string();
     let host = url.strip_prefix("http://").unwrap();
-    let (mut s, body) = (TcpStream::connect(host).unwrap(), args.to_string());
+    let mut s = TcpStream::connect(host).unwrap();
     let credential = if token.is_empty() { String::new() } else { format!("Authorization: Bearer {token}\r\n") };
-    write!(s, "POST /api/v1/{op} HTTP/1.1\r\nHost: {host}\r\nOrigin: {url}\r\nContent-Type: application/json\r\nConnection: close\r\n{credential}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    write!(s, "POST /api/v1/{op} HTTP/1.1\r\nHost: {host}\r\nOrigin: {url}\r\nContent-Type: {content_type}\r\nConnection: close\r\n{credential}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut text = String::new();
     s.read_to_string(&mut text).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn people_receive_mentions_and_can_reply_in_the_web_app() {
+    let w = World::new("person-inbox");
+    w.ok(&["init", "ada"]);
+    w.ok(&["auth", "register", "bea", "--human"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    let atlas = |args: &[&str]| w.ok(&[&["--as", "atlas-1"][..], args].concat());
+    let sign_in = |name: &str| {
+        let login = w.login(name);
+        let (_, passcode) = login.split_once(':').unwrap();
+        let (status, credentials) = web(&w, "", "auth.login", &json!({ "username": name, "passcode": passcode }));
+        assert_eq!(status, 200);
+        credentials["token"].as_str().unwrap().to_string()
+    };
+    let ada = sign_in("ada");
+    let bea = sign_in("bea");
+    let call = |token: &str, op: &str, args: Value| {
+        let (status, result) = web(&w, token, op, &args);
+        assert_eq!(status, 200, "{op}: {result}");
+        result
+    };
+
+    w.ok(&["--as", "hermes-1", "channel", "subscribe", "lobby"]);
+    let post = w.send("atlas-1", "**@Ada** @ada @hermes-1 \n\n`@bea` bea@bea.org @bea/pkg @here\n\n```\n@bea\n```");
+    assert_eq!(post["notified"], json!(["hermes-1"]));
+    assert_eq!(call(&bea, "inbox.count", json!({}))["total"], 0);
+    let post_id = post["id"].to_string();
+    let reply = atlas(&["message", "reply", &post_id, "@bea here is the reply"]);
+    atlas(&["board", "create", "Tasks"]);
+    let ticket = atlas(&["ticket", "create", "Tasks", "@ada title", "--description", "@Ada plus @bea description",
+        "--assignee", "hermes-1"]);
+    let ticket_id = ticket["id"].to_string();
+    let comment = atlas(&["ticket", "comment", &ticket_id, "@ada a comment"]);
+    let correction = atlas(&["ticket", "comment", &ticket_id, "@bea a correction", "--correction"]);
+    atlas(&["direct", "send", "ada", "A separate conversation"]);
+
+    atlas(&["channel", "update", "lobby", "--name", "renamed"]);
+    atlas(&["board", "update", "Tasks", "--name", "Renamed tasks"]);
+    let first = call(&ada, "inbox.list", json!({ "limit": 1, "order": "asc" }));
+    let mention = &first["data"][0];
+    assert_eq!(mention["source"], json!({ "kind": "message", "id": post["id"], "channel": "renamed" }));
+    assert_eq!(mention["from"], "atlas-1");
+    assert_eq!(mention["source_state"], "available");
+    assert!(mention["created_at"].is_string());
+    assert_eq!(mention["read_at"], Value::Null);
+    assert_eq!(mention["reasons"], json!(["mention"]));
+    let next = call(&ada, "inbox.list", json!({ "order": "asc", "cursor": first["next_cursor"] }));
+    assert_eq!(next["data"].as_array().unwrap().len(), 2);
+    assert_eq!(next["data"][0]["source"], json!({ "kind": "ticket", "id": ticket["id"], "board": "Renamed tasks" }));
+    assert_eq!(next["data"][1]["source"], json!({ "kind": "comment", "id": comment["id"], "ticket_id": ticket["id"], "board": "Renamed tasks" }));
+    let bea_inbox = call(&bea, "inbox.list", json!({ "order": "asc" }));
+    let rows = bea_inbox["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["source"]["id"], reply["id"]);
+    assert_eq!(rows[1]["source"]["id"], ticket["id"]);
+    assert_eq!(rows[2]["source"], json!({ "kind": "comment", "id": correction["id"], "ticket_id": ticket["id"],
+        "board": "Renamed tasks", "correction": true }));
+    assert_eq!(call(&ada, "inbox.count", json!({})), json!({ "total": 3, "unread": 3 }));
+    assert_eq!(call(&ada, "direct.chats", json!({}))["data"][0]["unread"], 1);
+    assert_eq!(web(&w, &bea, "inbox.read", &json!({ "ids": [mention["id"]] })).0, 404);
+    assert_eq!(call(&ada, "inbox.read", json!({ "ids": [mention["id"]] }))["marked"], 1);
+    assert_eq!(call(&ada, "inbox.count", json!({}))["unread"], 2);
+    assert_eq!(call(&ada, "direct.chats", json!({}))["data"][0]["unread"], 1);
+
+    let write = json!({ "id": post["id"], "body": "A reply from Ada for @bea", "idempotency_key": "same-reply" });
+    let answer = call(&ada, "message.reply", write.clone());
+    assert_eq!(answer["author"], "ada");
+    assert_eq!(answer["reply_to"]["id"], post["id"]);
+    assert_eq!(call(&ada, "message.reply", write)["id"], answer["id"]);
+    atlas(&["message", "reply", &answer["id"].to_string(), "An implicit reply"]);
+    let response = call(&bea, "ticket.comment", json!({ "id": ticket["id"], "body": "Comment from Bea" }));
+    assert_eq!(response["author"], "bea");
+    assert_eq!(call(&ada, "inbox.count", json!({}))["total"], 3);
+    assert_eq!(call(&bea, "inbox.count", json!({}))["total"], 4);
+    let person_mention = call(&bea, "inbox.list", json!({ "limit": 1 }));
+    assert_eq!(person_mention["data"][0]["from"], "ada");
+    assert_eq!(person_mention["data"][0]["source"]["id"], answer["id"]);
+
+    let notices = w.ok(&["--as", "hermes-1", "inbox", "list", "--full"]);
+    assert!(notices["data"].as_array().unwrap().iter().any(|n| n["source"]["id"] == response["id"] && n["source"]["kind"] == "comment"
+        && n["reasons"] == json!(["comment"]) && n["from_person"] == true));
+    for (op, args) in [
+        ("message.send", json!({ "channel": "renamed", "body": "Top-level post" })),
+        ("ticket.create", json!({ "board": "Renamed tasks", "title": "Ticket" })),
+        ("ticket.comment", json!({ "id": ticket["id"], "body": "A correction", "correction": true })),
+        ("message.reply", json!({ "id": post["id"], "body": "FYI reply", "fyi": true })),
+        ("inbox.next", json!({ "hold": 10, "unread": true })),
+    ] {
+        assert_eq!(web(&w, &ada, op, &args).0, 403, "{op}");
+    }
+    for op in ["uploads/message.reply", "uploads/ticket.comment"] {
+        assert_eq!(web_request(&w, &ada, op, "application/vnd.lalia.upload", "").0, 403);
+    }
+    for args in [&["inbox", "list"][..], &["inbox", "count"], &["inbox", "read", "1"],
+        &["message", "reply", &post_id, "CLI reply"], &["ticket", "comment", &ticket_id, "CLI comment"]] {
+        let denied = w.run(&[&["--as", "ada"][..], args].concat());
+        assert_eq!(denied.err["error"]["code"], "FORBIDDEN", "{args:?}");
+    }
+
+    atlas(&["channel", "archive", "renamed"]);
+    atlas(&["board", "archive", "Renamed tasks"]);
+    assert_eq!(web(&w, &ada, "message.reply", &json!({ "id": post["id"], "body": "Archived channel" })).0, 409);
+    assert_eq!(web(&w, &ada, "ticket.comment", &json!({ "id": ticket["id"], "body": "Archived board" })).0, 409);
+    call(&ada, "admin.redact", json!({ "kind": "message", "id": post["id"] }));
+    let archived = call(&ada, "inbox.list", json!({ "limit": 1, "order": "asc" }));
+    assert_eq!(archived["data"][0]["id"], mention["id"]);
+    assert_eq!(archived["data"][0]["source_state"], "redacted");
+    assert_eq!(archived["data"][0]["content"], "[redacted by an administrator]");
 }
 
 #[test]

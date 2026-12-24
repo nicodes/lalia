@@ -6,8 +6,11 @@ import { render } from "./markdown";
 
 export interface Session {
   me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>>;
+  mentions: Accessor<number>;
   /** The conversations of a person with agents. */
   talks: Accessor<Chat[] | undefined>;
+  talksError: Accessor<ApiError | undefined>;
+  refreshTalks: () => void;
   /** The menu of a phone lies over the page, so nobody sees what is on it. */
   covered: Accessor<boolean>;
 }
@@ -213,8 +216,9 @@ export const CopyLink = (props: { path: string }) => (
 export const Fyi = () => <small class="fyi" title="Sent with --fyi: it does not wake an agent, and comes with the next item that does">for information</small>;
 
 /** What one can do with a message or a comment. On a phone, all of it is in the menu. A direct message has no address of its own. */
-export const Actions = (props: { path?: string; kind: "message" | "comment" | "direct"; id: number; redact: boolean }) => (
+export const Actions = (props: { path?: string; kind: "message" | "comment" | "direct"; id: number; redact: boolean; onReply?: (button: HTMLButtonElement) => void }) => (
   <div class="actions" classList={{ "only-copy": !props.redact }}>
+    <Show when={props.onReply}><button class="reply-action" onClick={(e) => props.onReply!(e.currentTarget)}>Reply</button></Show>
     <Show when={props.path}>{(path) => <CopyLink path={path()} />}</Show>
     <Menu label="More actions">
       <Show when={props.path}>{(path) => <button class="phone-only" onClick={() => copy(path())}>Copy link</button>}</Show>
@@ -223,10 +227,11 @@ export const Actions = (props: { path?: string; kind: "message" | "comment" | "d
   </div>
 );
 
-/** Bring an item into view and mark it for a moment. */
+/** Bring an item into view, give it the keyboard focus and mark it for a moment. */
 export function point(id: string) {
   const element = document.getElementById(id);
   element?.scrollIntoView({ block: "center" });
+  element?.focus({ preventScroll: true });
   element?.classList.remove("flash");
   void element?.offsetWidth;
   element?.classList.add("flash");

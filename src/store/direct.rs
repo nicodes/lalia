@@ -66,7 +66,7 @@ pub(super) fn send(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         "INSERT INTO direct_messages (id, person_id, agent_id, author_id, body, created_at)
          VALUES (max(?1, (SELECT coalesce(max(id), 0) + 1 FROM direct_messages)), ?2, ?3, ?4, ?5, ?6) RETURNING id",
         params![ctx.time.timestamp_millis(), pair.person, pair.agent, ctx.me.id, args.str("body"), ctx.now], |r| r.get(0))?;
-    // A person has no inbox. There the notification only remembers what is unread.
+    // The notification keeps the read state of a direct message.
     ctx.notify(pair.other, &["direct"], &json!({ "kind": "direct", "id": id }), args.str("body"))?;
     pair.announce(ctx, true);
     Ok(ctx.tx.query_row(&format!("{DIRECT} WHERE d.id = ?1"), [id], direct_json)?)
