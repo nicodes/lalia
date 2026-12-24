@@ -3,7 +3,7 @@ import { A } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, on, Show, type JSX } from "solid-js";
 import { call, type Ticket } from "./api";
 import { TimeChart } from "./charts";
-import { Few } from "./shared";
+import { Few, PersonName } from "./shared";
 import { amount, hourMarks, periods, type Stats, type TokenStats, type TokenSum, type Unreported } from "./stats";
 
 const ROWS = 10;
@@ -26,7 +26,7 @@ export function TicketTokens(props: NonNullable<Ticket["tokens"]>) {
       <dt>Tokens</dt>
       <dd class="spent">
         <p><b title={props.sum.total.toLocaleString()}>{amount(props.sum.total)}</b><Show when={props.sum.cached}> <small title={props.sum.cached.toLocaleString()}>and {amount(props.sum.cached)} from the cache</small></Show></p>
-        <Few all={agents().map((a) => a.username)}>{(name) => <><A href={`/a/${name}`}>{name}</A><Show when={of(name)}>{(t) => <span><Amount n={t().total} /> <small>{origin(t())}</small></span>}</Show></>}</Few>
+        <Few all={agents().map((a) => a.username)}>{(name) => <><PersonName name={name} /><Show when={of(name)}>{(t) => <span><Amount n={t().total} /> <small>{origin(t())}</small></span>}</Show></>}</Few>
       </dd>
     </>
   );
