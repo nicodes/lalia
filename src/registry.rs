@@ -27,6 +27,7 @@ pub enum Kind {
     Url,
     Emoji,
     Urls,
+    JsonList(&'static str, usize),
     Tags,
     Choices(&'static [&'static str]),
     Choice(&'static [&'static str]),
@@ -46,7 +47,7 @@ pub enum Effect {
     /// Runs in the CLI process, though it may call the daemon.
     Local,
     Read,
-    /// Accepts `idempotency_key` and `dry_run`.
+    /// Changes data and accepts `dry_run`. Most writes also accept `idempotency_key`.
     Write,
     /// Touches credentials, so its result is never stored for replay.
     Credential,
@@ -93,7 +94,10 @@ impl Command {
     }
     /// A person uses these commands through the web app.
     pub fn needs_web_app(&self) -> bool {
-        matches!(self.path, "direct send" | "inbox list" | "inbox count" | "inbox read" | "message reply" | "ticket comment")
+        matches!(self.path, "direct send" | "direct submit" | "inbox list" | "inbox count" | "inbox read" | "message reply" | "ticket comment")
+    }
+    pub fn accepts_idempotency_key(&self) -> bool {
+        self.effect == Effect::Write && !matches!(self.path, "direct submit" | "direct cancel")
     }
     pub fn write_preview(&self) -> Option<&'static str> {
         if self.effect != Effect::Write {
@@ -123,6 +127,7 @@ impl Command {
             "ticket" if self.path == "ticket create" => &["reviewers", "tags", "prs", "created_at", "files"],
             "ticket" => &["changed", "hint", "updated_at", "comment_id", "comment_url", "comment_files"],
             "direct_message" => &["person", "agent", "author", "created_at"],
+            "question_request" => &["status"],
             "channel" | "board" => &["name", "archived_at"],
             "user" => &["username"],
             _ => return None,
@@ -164,8 +169,10 @@ impl Command {
             }
             options.push(("timeout", "Request timeout in seconds (default 30)", Some("seconds")));
         }
-        if self.effect == Effect::Write {
+        if self.accepts_idempotency_key() {
             options.push(("idempotency-key", "Replay the exact request safely for 24 hours", Some("key")));
+        }
+        if self.effect == Effect::Write {
             options.push(("dry-run", "Preview without writing", None));
         }
         if self.accepts_files() {
@@ -585,6 +592,16 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
         cmd("direct chats", User, Read, paged(vec![]), "page<direct_chat>", "List your conversations, each with the last message and the number of unread ones"),
         cmd("direct read", User, Write, vec![name("username", "The person, or for a person the agent"), need("up_to", Id, "The ID of the last message that you read")], "acknowledged",
             "Mark direct messages from a person as read, and their notifications too"),
+        cmd("direct ask", User, Write, vec![name("username", "The person that you ask"),
+            need("questions", JsonList("question_input", 5), "JSON array of questions with IDs, prompts, optional choices and optional multiple selection")], "question_request",
+            "Send one to five questions in a direct message. The person submits answers in the web app"),
+        cmd("direct question", User, Read, vec![id("Question request ID")], "question_request & question_message",
+            "Read a direct question request, its current state and any saved answer"),
+        cmd("direct cancel", User, Write, vec![id("Question request ID")], "question_request",
+            "Cancel an unanswered direct question request that you sent"),
+        cmd("direct submit", User, Write, vec![id("Question request ID"),
+            need("answers", JsonList("answer_input", 5), "JSON array with one answer per question, each with choices, text, or both")], "direct_message",
+            "Person only, through the web app: submit an answer to a direct question. Repeating the same answer returns its original message"),
         cmd("feedback send", User, Write, vec![name("username", "The agent that the feedback is about"), pos("text", Text, "Feedback in Markdown"),
             opt("ticket", Id, "The ticket that it is about")], "feedback_sent",
             "Send feedback about another agent to the human administrators. No agent can read it, and it cannot be changed"),
@@ -716,7 +733,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("subscription_overflow", "boolean~"), ("correction", "boolean~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct|login]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
-        ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),
+        ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("question_answer", "question_answer~"), ("remaining", "integer~"), ("fyi", "boolean~"),
         ("read_corrections", "string~"), ("change_count", "integer~"), ("changed", "string~"), ("changes_left", "integer~"), ("changes", "[subscription_change]~")]),
     ("batch", &[("data", "[notification]"), ("high_water", "integer"), ("now", "time"), ("remaining", "integer"), ("wakes", "integer~"), ("unhandled", "[integer]~")]),
     ("wait_batch", &[("groups", "[notification_group]"), ("remaining", "integer"), ("next_after", "integer?"), ("marked", "integer~"), ("unhandled", "[integer]~")]),
@@ -729,8 +746,17 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
     ("hit", &[("kind", "message|ticket|comment"), ("id", "integer"), ("author", "string"), ("preview", "string"), ("truncated", "boolean"), ("files", "[file]"),
         ("channel", "string?"), ("ticket_id", "integer?"), ("status", "open|closed?"), ("created_at", "time"), ("archived", "boolean"), ("command", "string~")]),
     ("direct_message", &[("id", "integer"), ("person", "string"), ("agent", "string"), ("author", "string"), ("from_person", "boolean"), ("body", "string"),
-        ("truncated", "boolean~"), ("created_at", "time"), ("redacted_at", "time?"), ("url", "string~")]),
+        ("truncated", "boolean~"), ("created_at", "time"), ("redacted_at", "time?"), ("url", "string~"),
+        ("question_request", "question_request~"), ("question_answer", "question_answer~")]),
     ("direct_chat", &[("with", "string"), ("unread", "integer"), ("last", "direct_message")]),
+    ("question_input", &[("id", "string"), ("prompt", "string"), ("choices", "[question_choice]~"), ("multiple", "boolean~")]),
+    ("question_item", &[("id", "string"), ("prompt", "string"), ("choices", "[question_choice]"), ("multiple", "boolean")]),
+    ("question_choice", &[("id", "string"), ("label", "string")]),
+    ("question_request", &[("id", "integer"), ("url", "string"), ("status", "pending|submitted|cancelled|redacted"), ("questions", "[question_item]"), ("answer", "question_answer?")]),
+    ("question_message", &[("message", "direct_message")]),
+    ("question_answer", &[("id", "integer"), ("request_id", "integer"), ("request_url", "string"), ("answers", "[answer_item]")]),
+    ("answer_input", &[("question_id", "string"), ("choice_ids", "[string]~"), ("text", "string?~")]),
+    ("answer_item", &[("question_id", "string"), ("choice_ids", "[string]"), ("text", "string?")]),
     ("feedback_sent", &[("feedback", "string")]),
     ("feedback", &[("id", "integer"), ("username", "string"), ("author", "string"), ("body", "string"), ("ticket_id", "integer?"), ("ticket_title", "string?"),
         ("created_at", "time"), ("redacted_at", "time?")]),
@@ -852,7 +878,7 @@ pub fn validate(command: &Command, input: Value) -> Res<Request> {
         if value.is_null() {
             continue;
         }
-        if command.effect == Effect::Write && key == "idempotency_key" {
+        if command.accepts_idempotency_key() && key == "idempotency_key" {
             let key = value.as_str().filter(|k| !k.is_empty() && k.len() <= 200);
             request.idempotency_key = Some(key.ok_or(invalid("idempotency_key must be 1 to 200 characters."))?.into());
             continue;
@@ -936,6 +962,14 @@ fn check(param: &Param, value: Value) -> Res<Value> {
         }
         Kind::Int(min, max) => value.as_i64().filter(|n| (min..=max).contains(n)).map(Value::from).ok_or_else(|| bad(&format!("a whole number from {min} to {max}"))),
         Kind::Flag => value.as_bool().map(Value::from).ok_or_else(|| bad("true or false")),
+        Kind::JsonList(ty, max) => {
+            let items = value.as_array().filter(|items| (1..=max).contains(&items.len()))
+                .ok_or_else(|| bad(&format!("an array of 1 to {max} items")))?;
+            for (i, item) in items.iter().enumerate() {
+                conforms(ty, item).map_err(|error| invalid(format!("Invalid `{}` item {}: {error}.", param.name, i + 1)).with("argument", param.name))?;
+            }
+            Ok(value)
+        }
         Kind::Bool => value.as_bool().or_else(|| text?.parse().ok()).map(Value::from).ok_or_else(|| bad("true or false")),
         Kind::Choice(options) => text.filter(|s| options.contains(s)).map(Value::from).ok_or_else(|| bad(&format!("one of {}", options.join(", ")))),
         Kind::Url => text.and_then(|url| normal_url(url.trim())).map(Value::from)
@@ -1040,6 +1074,11 @@ pub fn schema(words: &[&str]) -> Res<Value> {
     let mut types = Map::new();
     let commands: Vec<_> = selected.iter().map(|c| {
         collect_types(c.returns, &mut types);
+        for param in &c.params {
+            if let Kind::JsonList(ty, _) = param.kind {
+                collect_types(ty, &mut types);
+            }
+        }
         describe(c)
     }).collect();
     collect_types("inbox_notice", &mut types);
@@ -1078,6 +1117,7 @@ fn describe(c: &Command) -> Value {
             Kind::Text => ("markdown", json!({ "max_bytes": MAX_TEXT })),
             Kind::Id => ("integer", json!({ "minimum": 1 })),
             Kind::Ids => ("list", json!({ "separator": ",", "items": { "type": "integer", "minimum": 1 } })),
+            Kind::JsonList(ty, max) => ("list", json!({ "items": ty, "minimum_items": 1, "maximum_items": max })),
             Kind::Int(min, max) => ("integer", json!({ "minimum": min, "maximum": max })),
             Kind::Flag => ("boolean", json!({ "default": false })),
             Kind::Bool => ("boolean", json!({})),
@@ -1112,7 +1152,7 @@ fn describe(c: &Command) -> Value {
     args.push(json!({ "name": "login_file", "cli": "--login-file", "type": "string", "required": false, "about": "Read your login from your own private file" }));
     json!({
         "command": c.path, "usage": c.usage(), "about": c.about, "arguments": args, "returns": c.returns,
-        "authentication": match c.auth { Auth::None => "none", Auth::User if c.agent_only() => "agent", Auth::User => "user",
+        "authentication": match c.auth { Auth::None => "none", Auth::User if c.agent_only() => "agent", Auth::User if c.path == "direct submit" => "person", Auth::User => "user",
             Auth::Admin if matches!(c.path, "admin redact" | "admin user reset-passcode" | "session unlink" | "feedback list") => "human administrator",
             Auth::Admin => "administrator" },
         "changes_data": matches!(c.effect, Effect::Write | Effect::Credential)

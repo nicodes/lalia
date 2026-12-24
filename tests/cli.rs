@@ -2680,3 +2680,89 @@ fn a_person_writes_in_the_web_app_and_the_agent_answers_from_its_wait() {
     assert!(refused.code == 4 && refused.err["error"]["message"].as_str().unwrap().contains("web app"), "{}", refused.err);
     assert_eq!(w.ok(&["--as", "hermes-1", "direct", "chats"])["data"], json!([]));
 }
+
+#[test]
+fn a_direct_question_wakes_the_agent_and_survives_a_restart() {
+    let w = World::new("direct-question");
+    let schema = w.ok(&["schema", "direct", "ask"]);
+    assert_eq!(schema["commands"][0]["arguments"][1]["items"], "question_input");
+    assert_eq!(schema["types"]["question_input"]["prompt"], "string");
+    assert_eq!(w.ok(&["schema", "direct", "submit"])["commands"][0]["authentication"], "person");
+    assert!(w.run(&["direct", "ask", "--help"]).out.as_str().unwrap().contains("--questions"));
+    assert!(w.run(&["guide"]).out.as_str().unwrap().contains("direct question <id>"));
+    w.ok(&["init", "ada"]);
+    w.team(&["atlas-1", "hermes-1"]);
+    let cli = |args: &[&str]| w.ok(&[&["--as", "atlas-1", "direct"], args].concat());
+    let questions = json!([
+        { "id": "time", "prompt": "When?", "choices": [{ "id": "am", "label": "Morning" }, { "id": "pm", "label": "Afternoon" }], "multiple": true },
+        { "id": "place", "prompt": "Where?", "choices": [{ "id": "park", "label": "Park" }] },
+        { "id": "topic", "prompt": "What shall we discuss?" }
+    ]);
+    let asked = cli(&["ask", "ada", "--questions", &questions.to_string()]);
+    let id = asked["id"].to_string();
+    assert_eq!(asked["status"], "pending");
+    let link = format!("/d/atlas-1#direct-{id}");
+    assert!(asked["url"].as_str().unwrap().ends_with(&link));
+    let login = w.login("ada");
+    let (_, passcode) = login.split_once(':').unwrap();
+    let token = web(&w, "", "auth.login", &json!({ "username": "ada", "passcode": passcode })).1["token"].as_str().unwrap().to_owned();
+    let chats = web(&w, &token, "direct.chats", &json!({})).1;
+    assert_eq!(chats["data"][0]["unread"], 1);
+    let list = web(&w, &token, "direct.list", &json!({ "username": "atlas-1" })).1;
+    let list_request = &list["data"][0]["question_request"];
+    assert_eq!(list_request["questions"][2]["choices"], json!([]));
+    let lookup_input = json!({ "id": asked["id"] });
+    let looked_up = web(&w, &token, "direct.question", &lookup_input).1;
+    assert_eq!(looked_up["message"]["author"], "atlas-1");
+    assert_eq!(looked_up["message"]["id"], asked["id"]);
+    assert!(looked_up["message"].get("question_request").is_none());
+
+    let waiting = w.command(&["--as", "atlas-1", "wait", "--direct", "--timeout", "30"]).spawn().unwrap();
+    w.until("atlas-1 is listening", || w.listening_sessions("atlas-1") == 1);
+    let answers = json!([
+        { "question_id": "time", "choice_ids": ["pm", "am"], "text": "At the top of the hour." },
+        { "question_id": "place", "choice_ids": ["park"] },
+        { "question_id": "topic", "text": "Map the garden." }
+    ]);
+    let submission = json!({ "id": asked["id"], "answers": answers });
+    let (status, sent) = web(&w, &token, "direct.submit", &submission);
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["author"], "ada");
+    let saved = &sent["question_answer"];
+    assert_eq!((&saved["id"], &saved["request_id"], &saved["request_url"]), (&sent["id"], &asked["id"], &json!(link)));
+    assert_eq!(saved["answers"][0]["choice_ids"], json!(["am", "pm"]));
+    assert_eq!(saved["answers"][0]["text"], "At the top of the hour.");
+    assert_eq!(saved["answers"][1]["text"], Value::Null);
+    assert_eq!(saved["answers"][2]["choice_ids"], json!([]));
+    let waited = finish(waiting);
+    assert_eq!(waited.code, 0, "{}", waited.err);
+    let (group, notice) = (&waited.out["groups"][0], &waited.out["groups"][0]["notifications"][0]);
+    assert_eq!((&group["direct"], &notice["reasons"], &notice["from_person"], &notice["source"]["id"]),
+        (&json!("ada"), &json!(["direct"]), &json!(true), &sent["id"]));
+    assert_eq!(&notice["question_answer"], saved);
+    assert_eq!(notice["command"], format!("lalia direct question {id}"));
+    w.ok(&["stop"]);
+    assert_eq!(&cli(&["question", &id])["answer"], saved);
+    let mut reordered = submission.clone();
+    reordered["answers"][0]["choice_ids"] = json!(["am", "pm"]);
+    reordered["answers"].as_array_mut().unwrap().reverse();
+    let (status, retry) = web(&w, &token, "direct.submit", &reordered);
+    assert_eq!(status, 200, "{retry}");
+    assert_eq!(retry["id"], sent["id"]);
+    assert_eq!(w.ok(&["--as", "atlas-1", "inbox", "count"])["total"], 1);
+    let mut different = submission.clone();
+    different["answers"][2]["text"] = "Map the park.".into();
+    let (status, error) = web(&w, &token, "direct.submit", &different);
+    assert_eq!((status, &error["error"]["code"]), (409, &json!("CONFLICT")));
+
+    let other = cli(&["ask", "--json", &json!({ "username": "ada", "questions": [{ "id": "x", "prompt": "Which?" }] }).to_string()]);
+    assert_eq!(cli(&["cancel", &other["id"].to_string()])["status"], "cancelled");
+    let (status, error) = web(&w, &token, "direct.submit", &json!({ "id": other["id"], "answers": [{ "question_id": "x", "text": "This." }] }));
+    assert_eq!((status, &error["error"]["code"]), (409, &json!("CONFLICT")));
+    assert!(error["error"]["message"].as_str().unwrap().contains("cancelled"));
+    assert_eq!(web(&w, &token, "direct.question", &json!({ "id": other["id"] })).1["status"], "cancelled");
+    let text = w.run(&["--as", "atlas-1", "wait", "--after", "0", "--timeout", "30", "--format", "text"]);
+    assert_eq!(text.code, 0, "{}", text.err);
+    assert!(text.out.as_str().unwrap().contains(&format!("lalia direct question {id}")));
+    assert_eq!(w.ok(&["--as", "hermes-1", "search", "garden"])["data"], json!([]));
+}

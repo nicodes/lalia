@@ -1438,7 +1438,7 @@ fn upgrading_erases_what_redaction_used_to_miss() {
     assert!(after.0.contains("keep this"));
     assert!(!on_disk(&w.dir, SECRET));
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
 }
 
 /// Another process reading the database keeps old pages alive in the write-ahead log.
@@ -2820,10 +2820,10 @@ fn upgrading_from_format_27_adds_direct_messages() {
     let w = World::new("direct-upgrade");
     let (ada, atlas, hermes) = (w.admin("ada").1, w.agent("atlas").1, w.agent("hermes").1);
     User(&w, atlas.clone()).ok("message.send", json!({ "channel": "general", "body": "@hermes keep this" }));
-    w.sql("DROP TABLE direct_messages; PRAGMA user_version = 27;");
+    w.sql("DROP TRIGGER direct_questions_redact; DROP TABLE direct_questions; DROP TABLE direct_messages; PRAGMA user_version = 27;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
     let (ada, hermes) = (User(&w, ada), User(&w, hermes));
     ada.ok("direct.send", json!({ "username": "hermes", "body": "Hi" }));
     let items = hermes.inbox();
@@ -2835,6 +2835,124 @@ fn upgrading_from_format_27_adds_direct_messages() {
     assert_eq!((&next()["data"], &next()["unhandled"]), (&json!([]), &json!([2])));
     w.sql("UPDATE deliveries SET delivered_at = '2020-01-01T00:00:00.000Z'");
     assert_eq!(next()["data"][0]["content"], "Hi");
+}
+
+#[test]
+fn direct_questions_validate_and_reuse_the_conversation_limits() {
+    let w = World::new("direct-question-limits");
+    let (ada, atlas, _iris) = (w.admin("ada"), w.agent("atlas"), w.agent("iris"));
+    let question = json!({ "id": "place", "prompt": "Where?", "choices": [{ "id": "here", "label": "Here" }, { "id": "there", "label": "There" }] });
+    let request = json!({ "username": "ada", "questions": [question] });
+    for bad in [json!([]), json!(vec![&question; 6]), json!([question, question]),
+        json!([{ "id": "?", "prompt": "Where?" }]), json!([{ "id": "place", "prompt": " " }]),
+        json!([{ "id": "place", "prompt": "Where?", "choices": [{ "id": "x", "label": "One" }, { "id": "x", "label": "Two" }] }]),
+        json!([{ "id": "place", "prompt": "Where?", "multiple": "yes" }])
+    ] {
+        assert_eq!(atlas.err("direct.ask", json!({ "username": "ada", "questions": bad })).code, "INVALID_INPUT");
+    }
+    assert_eq!(atlas.err("direct.ask", json!({ "username": "iris", "questions": [question] })).code, "INVALID_INPUT");
+    assert_eq!(ada.err("direct.ask", json!({ "username": "atlas", "questions": [question] })).code, "FORBIDDEN");
+    assert_eq!(w.count("direct_messages"), 0);
+    let asked = atlas.ok("direct.ask", request.clone());
+    let id = &asked["id"];
+    for answers in [json!([]), json!([{ "question_id": "other", "text": "Somewhere" }]), json!([{ "question_id": "place", "text": " " }]),
+        json!([{ "question_id": "place", "choice_ids": ["absent"] }]), json!([{ "question_id": "place", "choice_ids": ["here", "here"] }]),
+        json!([{ "question_id": "place", "choice_ids": ["here", "there"] }]),
+        json!([{ "question_id": "place", "text": "x".repeat(4001) }])
+    ] {
+        assert_eq!(ada.err("direct.submit", json!({ "id": id, "answers": answers })).code, "INVALID_INPUT");
+    }
+    assert_eq!(atlas.ok("direct.question", json!({ "id": id }))["status"], "pending");
+    assert_eq!(w.count("notifications"), 1);
+
+    let mut sent = 1;
+    loop {
+        match atlas.call("direct.ask", request.clone()) {
+            Ok(_) => sent += 1,
+            Err(error) => {
+                assert_eq!(error.code, "RATE_LIMITED");
+                assert!(error.message.contains("without an answer"), "{error:?}");
+                break;
+            }
+        }
+        assert!(sent < 50, "question requests must count against the unanswered direct message limit");
+    }
+    assert_eq!(w.count("direct_messages"), sent);
+    ada.ok("admin.user.suspend", json!({ "username": "atlas" }));
+    let error = ada.err("direct.submit", json!({ "id": id, "answers": [{ "question_id": "place", "text": "Somewhere" }] }));
+    assert!(error.code == "CONFLICT" && error.message.contains("suspended"), "{error:?}");
+    assert_eq!(w.count("direct_messages"), sent);
+}
+
+#[test]
+fn direct_question_and_answer_redactions_are_independent() {
+    let w = World::new("direct-question-redaction").limits(no_limits());
+    let (ada, bob, atlas, iris) = (w.admin("ada"), w.human("bob"), w.agent("atlas"), w.agent("iris"));
+    w.sql("UPDATE users SET is_admin = 1 WHERE name IN ('bob', 'iris')");
+    for (key, ask_first) in [("one", true), ("two", false)] {
+        let prompt = format!("A rare seahorse {key}");
+        let reply = format!("A rare chameleon {key}");
+        let ask = json!({ "username": "ada", "questions": [{ "id": "animal", "prompt": prompt }], "idempotency_key": key });
+        let asked = atlas.ok("direct.ask", ask.clone());
+        let id = &asked["id"];
+        let input = json!({ "id": id, "answers": [{ "question_id": "animal", "text": reply }] });
+        let lookup = json!({ "id": id });
+        for (outsider, redaction_error) in [(&bob, "NOT_FOUND"), (&iris, "FORBIDDEN")] {
+            assert_eq!(outsider.err("direct.question", lookup.clone()).code, "NOT_FOUND");
+            assert_eq!(outsider.err("admin.redact", json!({ "kind": "direct", "id": id })).code, redaction_error);
+        }
+        assert_eq!(bob.err("direct.submit", input.clone()).code, "NOT_FOUND");
+        assert_eq!(atlas.err("direct.submit", input.clone()).code, "FORBIDDEN");
+        assert_eq!(iris.err("direct.cancel", lookup.clone()).code, "NOT_FOUND");
+        assert_eq!(ada.err("direct.cancel", lookup.clone()).code, "FORBIDDEN");
+        let answer = ada.ok("direct.submit", input.clone());
+        let answer_id = &answer["id"];
+        assert_eq!(atlas.ok("direct.ask", ask.clone())["answer"]["id"], *answer_id);
+        let redact = |id: &Value| {
+            let result = ada.ok("admin.redact", json!({ "kind": "direct", "id": id }));
+            assert_eq!(result["erased_from_disk"], true, "{result}");
+        };
+        if ask_first { redact(id); } else { redact(answer_id); }
+        let restored = atlas.ok("direct.question", lookup.clone());
+        assert_eq!(restored["status"], if ask_first { "redacted" } else { "submitted" });
+        let notice = atlas.inbox().pop().unwrap();
+        if ask_first {
+            assert_eq!(restored["questions"], json!([]));
+            assert_eq!(restored["answer"], answer["question_answer"]);
+            assert_eq!(notice["question_answer"], answer["question_answer"]);
+            assert!(!on_disk(&w.dir, &prompt) && on_disk(&w.dir, &reply));
+            redact(answer_id);
+        } else {
+            assert_eq!(restored["questions"][0]["prompt"], prompt);
+            assert!(restored["answer"].is_null() && notice.get("question_answer").is_none());
+            assert_eq!(notice["source_state"], "redacted");
+            assert!(on_disk(&w.dir, &prompt) && !on_disk(&w.dir, &reply));
+            redact(id);
+        }
+        assert!(ada.err("direct.submit", input).message.contains("redacted"));
+        let retry = atlas.ok("direct.ask", ask);
+        assert_eq!((&retry["questions"], &retry["answer"], &retry["status"]), (&json!([]), &Value::Null, &json!("redacted")));
+        assert!(atlas.inbox().last().unwrap().get("question_answer").is_none());
+        assert_eq!(atlas.ok("inbox.search", json!({ "query": "chameleon" }))["data"], json!([]));
+        assert!(!on_disk(&w.dir, &prompt) && !on_disk(&w.dir, &reply));
+    }
+}
+
+#[test]
+fn upgrading_from_format_31_keeps_the_old_direct_message_shape() {
+    let w = World::new("direct-question-upgrade");
+    let (ada, atlas) = (w.admin("ada").1, w.agent("atlas").1);
+    let old = User(&w, ada.clone()).ok("direct.send", json!({ "username": "atlas", "body": "Old message" }));
+    w.sql("DROP TRIGGER direct_questions_redact; DROP TABLE direct_questions; PRAGMA user_version = 31;");
+    let w = w.reopen();
+    let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 32);
+    let atlas = User(&w, atlas);
+    let old_row = &atlas.ok("direct.list", json!({ "username": "ada" }))["data"][0];
+    assert_eq!(old_row["id"], old["id"]);
+    assert!(old_row.get("question_request").is_none() && old_row.get("question_answer").is_none());
+    assert_eq!(atlas.ok("direct.ask", json!({ "username": "ada", "questions": [{ "id": "name", "prompt": "What name?" }] }))["status"], "pending");
+    assert_eq!(w.count("direct_questions"), 1);
 }
 
 #[test]
@@ -2907,7 +3025,7 @@ fn upgrading_from_format_28_keeps_comments_and_adds_corrections() {
     w.sql("PRAGMA user_version = 28;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
     let atlas = User(&w, atlas);
     assert_eq!(atlas.ok("ticket.view", json!({ "id": 1 })), before);
     atlas.ok("ticket.comment", json!({ "id": 1, "body": "After", "correction": true }));
@@ -2953,7 +3071,7 @@ fn a_text_sent_for_information_shows_it_and_old_text_only_with_proof() {
     w.sql("PRAGMA user_version = 29;");
     let w = w.reopen();
     let version: i64 = w.store.db().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 31);
+    assert_eq!(version, 32);
     assert_eq!(marks(&User(&w, hermes)), ([1, 4].into(), [2].into()));
     assert!(w.store.db().execute("UPDATE messages SET fyi = 1 WHERE id = 3", []).is_err());
 }
