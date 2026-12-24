@@ -65,6 +65,25 @@ export const sayState = (u: User) => `${stateOf(u)}${stateOf(u) === "waiting" &&
 export const Dot = (props: { state: AgentState }) => <i class={`dot ${props.state}`} aria-hidden="true" />;
 export const AgentDot = (props: { user: User }) => <i class={`dot ${stateOf(props.user)}`} role="img" aria-label={stateOf(props.user)} title={`${props.user.username} is ${sayState(props.user)}`} />;
 
+/** The public harness and model, with the same fallbacks wherever an agent is named. */
+export function agentDetails(user: User | undefined): string[] {
+  if (user?.kind !== "agent") return [];
+  const { harness, model } = user;
+  if (!harness) return model ? [model] : [];
+  return model && model !== "unknown" ? [harness, `(${model})`] : [harness];
+}
+
+export function PersonName(props: { name: string; avatar?: boolean }) {
+  const { users } = useSession();
+  const details = () => agentDetails(users().find((u) => u.username === props.name)).join(" ");
+  return (
+    <A class="person-name" classList={{ person: props.avatar }} href={`/a/${props.name}`}>
+      <Show when={props.avatar}><Avatar name={props.name} /></Show>
+      <span>{props.name}<Show when={details()}>{(text) => <>{" "}<small class="agent-details">{text()}</small></>}</Show></span>
+    </A>
+  );
+}
+
 const hue = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 8;
 
 /** People are round and agents square, so you can tell who you are talking to. */
