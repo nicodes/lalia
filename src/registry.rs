@@ -88,13 +88,12 @@ impl Command {
         matches!(self.path, "message send" | "message reply" | "ticket create" | "ticket comment" | "ticket move" | "ticket assign" | "ticket review")
     }
     pub fn agent_only(&self) -> bool {
-        self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
-            (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release" | "direct send" | "direct read"))
+        !self.needs_web_app() && (self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
+            (self.effect == Effect::Write && !matches!(self.path, "admin redact" | "admin release" | "direct read")))
     }
-    /// A person does it only in the web app. A command can also come from an agent that has the
-    /// passcode of the person.
+    /// A person uses these commands through the web app.
     pub fn needs_web_app(&self) -> bool {
-        self.path == "direct send"
+        matches!(self.path, "direct send" | "inbox list" | "inbox count" | "inbox read" | "message reply" | "ticket comment")
     }
     pub fn write_preview(&self) -> Option<&'static str> {
         if self.effect != Effect::Write {
@@ -706,7 +705,7 @@ pub const TYPES: &[(&str, &[(&str, &str)])] = &[
         ("state", "current|branch_missing|repo_missing|unresolved?")]),
     ("ticket_work_reference", &[("id", "integer"), ("repo", "string?"), ("branch", "string?")]),
     ("source", &[("kind", "message|ticket|comment|direct"), ("id", "integer"), ("channel", "string~"), ("ticket_id", "integer~"), ("board", "string~"),
-        ("subscription_overflow", "boolean~")]),
+        ("subscription_overflow", "boolean~"), ("correction", "boolean~")]),
     ("notification", &[("id", "integer"), ("reasons", "[mention|reply|assignment|review|comment|archive|here|subscription|direct|login]"), ("from", "string"), ("from_person", "boolean~"), ("source", "source"),
         ("source_state", "available|edited|deleted|redacted"), ("content", "string"), ("truncated", "boolean"), ("created_at", "time"), ("read_at", "time?"), ("files", "[file]"),
         ("current_channel", "string~"), ("command", "string~"), ("answer", "string~"), ("remaining", "integer~"), ("fyi", "boolean~"),

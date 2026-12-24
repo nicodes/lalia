@@ -732,7 +732,7 @@ fn people_see_only_the_harness_name_from_an_agents_latest_link() {
 }
 
 #[test]
-fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
+fn people_get_explicit_mentions_without_agent_permissions() {
     let w = World::new("agent-only");
     let (atlas, hermes, owner, reader) = (w.agent("atlas"), w.agent("hermes"), w.admin("owner"), w.human("reader"));
     atlas.ok("channel.create", json!({ "name": "lobby" }));
@@ -741,16 +741,16 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     for person in [&owner, &reader] {
         for (op, args) in [
             ("message.send", json!({ "channel":"lobby", "body":"Write?" })),
-            ("message.reply", json!({ "id":1, "body":"Reply?" })),
             ("ticket.claim", json!({ "id":1 })),
-            ("ticket.comment", json!({ "id":1, "body":"Comment?" })),
             ("ticket.move", json!({ "id":1, "column":"Done" })),
             ("ticket.tag", json!({ "id":1, "add":"test" })),
             ("ticket.archive", json!({ "id":1 })),
             ("channel.create", json!({ "name":"another" })),
             ("board.update", json!({ "board":"Launch", "name":"Another" })),
-            ("inbox.list", json!({})),
             ("inbox.next", json!({ "unread": true })),
+            ("inbox.view", json!({ "id": 1 })),
+            ("inbox.read-all", json!({})),
+            ("inbox.delivered", json!({ "ids": [1] })),
             ("inbox.acknowledge", json!({ "ids": [1] })),
         ] {
             let denied = person.err(op, args);
@@ -763,10 +763,22 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     let sent = atlas.send("@owner @reader @hermes @missing hi");
     assert_eq!(sent["notified"], json!(["hermes"]));
     assert_eq!(sent["unresolved_mentions"], json!(["missing"]));
-    assert_eq!(sent["undeliverable_mentions"], json!(["owner", "reader"]));
-    assert_eq!(sent["delivery_hint"], "Nobody can mention a person.");
-    assert_eq!(w.count("notifications"), 1);
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
+    assert_eq!(w.count("notifications"), 3);
+    let id = |person: &User| person.ok("auth.whoami", json!({}))["user"]["id"].as_i64().unwrap();
+    let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let inbox_events = received.iter().filter(|e| e.body == json!({ "type": "inbox" })).map(|e| e.to).collect::<BTreeSet<_>>();
+    assert_eq!(inbox_events, BTreeSet::from([Some(id(&owner)), Some(id(&reader))]));
+    assert!(received.iter().any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
+    assert_eq!(owner.inbox()[0]["reasons"], json!(["mention"]));
+    assert_eq!(owner.inbox()[0]["source"]["id"], sent["id"]);
+    let owner_notice = owner.inbox()[0]["id"].clone();
+    let reader_notice = reader.inbox()[0]["id"].clone();
+    assert_eq!(reader.err("inbox.read", json!({ "ids": [owner_notice, reader_notice] })).code, "NOT_FOUND");
+    assert_eq!(reader.inbox()[0]["read_at"], Value::Null);
+    assert_eq!(owner.ok("inbox.read", json!({ "ids": [owner_notice] }))["marked"], 1);
+    let read_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| (e.to, e.body)).collect();
+    assert_eq!(read_events, vec![(Some(id(&owner)), json!({ "type": "inbox" }))]);
+    assert_eq!(owner.ok("inbox.count", json!({})), json!({ "total": 1, "unread": 0 }));
     assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 1);
     let people = owner.ok("user.list", json!({}));
     let records = people["data"].as_array().unwrap();
@@ -774,7 +786,7 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     assert_eq!(person("hermes")["oldest_unread_at"], hermes.inbox()[0]["created_at"]);
     assert!(person("owner")["unread"].is_null() && person("owner")["oldest_unread_at"].is_null());
     assert!(owner.ok("auth.whoami", json!({}))["user"].get("unread").is_none());
-    hermes.ok("inbox.read", json!({ "id": 1 }));
+    hermes.ok("inbox.read", json!({ "id": hermes.inbox()[0]["id"] }));
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.to.is_none() && e.body == json!({ "type": "online" })));
     assert_eq!(owner.ok("user.view", json!({ "username": "hermes" }))["unread"], 0);
 
@@ -783,8 +795,20 @@ fn people_read_without_an_inbox_and_agents_get_a_delivery_hint() {
     assert!(atlas.err("ticket.assign", json!({ "id":1, "username":"reader" })).message.contains("cannot be assigned tickets"));
     assert!(atlas.err("ticket.create", json!({ "board":"Launch", "title":"Another", "assign":"owner" })).message.contains("cannot be assigned tickets"));
     let handoff = atlas.ok("ticket.move", json!({ "id": 1, "column": "Done", "note": "@owner finished" }));
-    assert_eq!(handoff["undeliverable_mentions"], json!(["owner"]));
-    assert_eq!(w.count("notifications"), 1);
+    assert_eq!(owner.inbox()[1]["source"]["id"], handoff["comment_id"]);
+    assert_eq!(w.count("notifications"), 4);
+}
+
+#[test]
+fn the_mention_rate_limit_applies_to_people() {
+    let w = World::new("person-rate").limits(Limits { posts_per_minute: 60, pair: [(1, 10), (60, 60)] });
+    let (atlas, reader) = (w.agent("atlas"), w.human("reader"));
+    atlas.ok("channel.create", json!({ "name": "lobby" }));
+    atlas.send("@reader First mention");
+    let failure = atlas.err("message.send", json!({ "channel": "lobby", "body": "@reader Second mention" }));
+    assert_eq!(failure.code, "RATE_LIMITED");
+    assert_eq!(w.count("messages"), 1);
+    assert_eq!(reader.inbox().len(), 1);
 }
 
 #[test]
@@ -796,6 +820,11 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     legacy.ok("board.create", json!({ "name": "Launch" }));
     legacy.send("historical message");
     atlas.send("@legacy old inbox");
+    atlas.ok("message.reply", json!({ "id": 1, "body": "A legacy implicit reply" }));
+    // A post made while human mentions were disabled had no notification row.
+    w.sql("INSERT INTO messages (channel_id, author_id, body, created_at)
+        SELECT c.id, u.id, '@legacy old post', '2026-01-01T00:00:00.000Z' FROM channels c, users u
+        WHERE c.name = 'lobby' AND u.name = 'atlas';");
     for title in ["Active", "Archived"] {
         legacy.ok("ticket.create", json!({ "board": "Launch", "title": title, "assign": "legacy" }));
     }
@@ -816,8 +845,12 @@ fn upgrading_releases_active_human_holds_and_keeps_legacy_data_readable() {
     assert_eq!(view(1)["assignees"], json!([]));
     assert_eq!(view(2)["assignees"], json!(["legacy"]));
     assert_eq!(view(3)["assignees"], json!(["legacy"]));
-    assert_eq!(w.count("notifications"), 1, "the old human inbox is retained");
-    assert_eq!(legacy.err("inbox.list", json!({})).code, "FORBIDDEN");
+    assert_eq!(w.count("notifications"), 2, "the old human inbox is retained");
+    assert_eq!(legacy.inbox().len(), 1);
+    assert_eq!(legacy.inbox()[0]["content"], "@legacy old inbox");
+    assert_eq!(legacy.ok("inbox.count", json!({})), json!({ "total": 1, "unread": 1 }));
+    assert_eq!(legacy.err("inbox.read", json!({ "ids": [2] })).code, "NOT_FOUND");
+    assert_eq!(legacy.err("ticket.comment", json!({ "id": 1, "body": "Correction?", "correction": true })).code, "FORBIDDEN");
     assert_eq!(legacy.ok("message.view", json!({ "id": 1 }))["author"], "legacy");
     assert_eq!(atlas.ok("message.reply", json!({ "id": 1, "body": "follow-up" }))["notified"], json!([]));
     assert_eq!(atlas.ok("channel.update", json!({ "channel": "lobby", "topic": "New topic" }))["created_by"], "legacy");
@@ -1596,10 +1629,11 @@ fn identities_are_separate() {
     atlas.ok("channel.create", json!({ "name": "lobby" }));
     atlas.send("@hermes private");
     assert!(atlas.inbox().is_empty());
-    assert_eq!(admin.err("inbox.list", json!({})).code, "FORBIDDEN");
+    assert!(admin.inbox().is_empty());
     for op in ["inbox.view", "inbox.read", "inbox.unread"] {
         assert_eq!(atlas.err(op, json!({ "id": 1 })).code, "NOT_FOUND");
-        assert_eq!(admin.err(op, json!({ "id": 1 })).code, "FORBIDDEN");
+        let code = if op == "inbox.read" { "NOT_FOUND" } else { "FORBIDDEN" };
+        assert_eq!(admin.err(op, json!({ "id": 1 })).code, code);
     }
     assert_eq!(hermes.inbox()[0]["read_at"], Value::Null);
     let session = hermes.ok("auth.whoami", json!({}))["session_id"].clone();

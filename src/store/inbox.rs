@@ -26,11 +26,54 @@ fn select(search: bool) -> String {
     format!("{NOTIFICATION_FIELDS}{snippet} FROM notifications n JOIN users f ON f.id = n.from_id{join}")
 }
 
+/// People see only explicit mentions in shared posts. In older spaces their inbox can also
+/// contain replies, assignments, and other notices from before the agent-only inbox.
+fn visible_to(ctx: &Ctx) -> &'static str {
+    if ctx.me.human {
+        "source_kind IN ('message', 'ticket', 'comment') AND EXISTS (
+            SELECT 1 FROM json_each(reasons) WHERE value = 'mention'
+        )"
+    } else {
+        "1"
+    }
+}
+
+fn person_source(ctx: &Ctx, row: &Row, source: &mut Value) -> Res<()> {
+    match source["kind"].as_str() {
+        Some("message") => {
+            if let Some(channel) = row.get::<_, Option<String>>(8)? {
+                source["channel"] = channel.into();
+            }
+        }
+        Some("ticket" | "comment") => {
+            let comment = source["kind"] == "comment";
+            let ticket = source[if comment { "ticket_id" } else { "id" }].as_i64();
+            let board: Option<String> = ctx.tx.prepare_cached("SELECT b.name FROM tickets t JOIN boards b ON b.id = t.board_id WHERE t.id = ?1")?
+                .query_row([ticket], |row| row.get(0)).optional()?;
+            if let Some(board) = board {
+                source["board"] = board.into();
+            }
+            if comment {
+                let correction: Option<bool> = ctx.tx.prepare_cached("SELECT correction FROM comments WHERE id = ?1")?
+                    .query_row([source["id"].as_i64()], |row| row.get(0)).optional()?;
+                if correction == Some(true) {
+                    source["correction"] = true.into();
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn json_of(ctx: &Ctx, r: &Row, full: bool, limit: usize) -> Res<Value> {
     let body: String = r.get(4)?;
     let (content, truncated) = preview_at(&body, if full { usize::MAX } else { limit });
     let parse = |i| -> Res<Value> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(internal) };
     let mut source = parse(3)?;
+    if ctx.me.human {
+        person_source(ctx, r, &mut source)?;
+    }
     let (fyi, changes) = source.as_object_mut().map_or((None, None), |fields| {
         fields.remove("subscription_resumed");
         (fields.remove("fyi"), fields.remove("change_ids"))
@@ -101,6 +144,7 @@ fn load(ctx: &Ctx, id: i64) -> Res<Value> {
 fn filter(ctx: &Ctx, args: &Args) -> Res<Filter> {
     let mut filter = Filter::default();
     filter.and("n.user_id = ?", ctx.me.id);
+    filter.raw(visible_to(ctx));
     if args.flag("unread") {
         filter.raw("n.read_at IS NULL");
     }
@@ -146,7 +190,7 @@ pub fn view(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn count(ctx: &mut Ctx, _: &Args) -> Res<Value> {
     ctx.tx
-        .query_row("SELECT count(*), count(*) - count(read_at) FROM notifications WHERE user_id = ?1", [ctx.me.id], |r| {
+        .query_row(&format!("SELECT count(*), count(*) - count(read_at) FROM notifications WHERE user_id = ?1 AND {}", visible_to(ctx)), [ctx.me.id], |r| {
             Ok(json!({ "total": r.get::<_, i64>(0)?, "unread": r.get::<_, i64>(1)? }))
         })
         .map_err(Error::from)
@@ -161,7 +205,7 @@ fn mark(ctx: &mut Ctx, update: &str, values: &[&dyn ToSql]) -> Res<usize> {
         let me = ctx.me.id;
         ctx.events.push(Event { to: Some(me), body: json!({ "type": "inbox" }) });
     }
-    if public.contains(&true) {
+    if !ctx.me.human && public.contains(&true) {
         ctx.emit(json!({ "type": "online" }));
     }
     Ok(public.len())
@@ -192,17 +236,18 @@ pub fn read_all(ctx: &mut Ctx, args: &Args) -> Res<Value> {
 
 pub fn acknowledge(ctx: &mut Ctx, args: &Args) -> Res<Value> {
     let ids = args.0["ids"].to_string();
+    let visible = visible_to(ctx);
     let missing: Option<i64> = ctx.tx.query_row(
-        "SELECT value FROM json_each(?1) WHERE NOT EXISTS (
-            SELECT 1 FROM notifications WHERE id = value AND user_id = ?2
-        ) LIMIT 1",
+        &format!("SELECT value FROM json_each(?1) WHERE NOT EXISTS (
+            SELECT 1 FROM notifications WHERE id = value AND user_id = ?2 AND {visible}
+        ) LIMIT 1"),
         params![ids, ctx.me.id], |r| r.get(0),
     ).optional()?;
     if let Some(id) = missing {
         return Err(not_found(format!("Notification {id}")));
     }
     let (now, me) = (ctx.now.clone(), ctx.me.id);
-    let marked = mark(ctx, "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND id IN (SELECT value FROM json_each(?3))",
+    let marked = mark(ctx, &format!("UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND {visible} AND id IN (SELECT value FROM json_each(?3))"),
         &[&now, &me, &ids])?;
     Ok(json!({ "marked": marked }))
 }

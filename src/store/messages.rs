@@ -202,7 +202,7 @@ pub(super) fn require_open(ctx: &Ctx, id: i64) -> Res<(Value, bool)> {
 
 fn post(ctx: &mut Ctx, channel: i64, body: &str, reply: Option<(i64, i64)>) -> Res<Value> {
     ctx.throttle("messages")?;
-    if !built_in(ctx, channel)? {
+    if !ctx.me.human && !built_in(ctx, channel)? {
         join(ctx, channel)?;
     }
     ctx.tx.execute(
