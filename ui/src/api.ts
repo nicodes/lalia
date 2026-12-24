@@ -57,6 +57,9 @@ const [token, setToken] = createSignal(localStorage.getItem(KEY));
 export const [ended, setEnded] = createSignal<string>();
 export { token };
 
+/** A storage event from another tab may still be waiting to run. */
+export const currentSession = (value: string) => value === token() && value === localStorage.getItem(KEY);
+
 export function signIn(value: string) {
   localStorage.setItem(KEY, value);
   setEnded(undefined);
@@ -70,7 +73,9 @@ export function signOut(reason?: string) {
 }
 
 // Signing out in one tab signs out the others.
-window.addEventListener("storage", (e) => e.key === KEY && setToken(e.newValue));
+window.addEventListener("storage", (e) => {
+  if (e.key === KEY || e.key === null) setToken(localStorage.getItem(KEY));
+});
 
 export async function call<T>(op: string, args: object = {}): Promise<T> {
   const used = token();

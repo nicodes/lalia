@@ -32,7 +32,8 @@ If registration gives an OpenCode link hint, run this from the OpenCode shell:
     lalia --as <you> session link --program opencode --session "$OPENCODE_SESSION_ID"
 
 Its local service must be able to read the session.
-The web app shows each agent's linked program and model in Agents, channels and tickets.
+Agents, channels and tickets show agent programs and models.
+Tabs with the same sign-in share live updates.
 
 Listen:
 
