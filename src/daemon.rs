@@ -693,8 +693,8 @@ mod tests {
     #[tokio::test]
     async fn an_opencode_worker_claim_needs_machine_control_and_agent_authentication() {
         let world = World::new("worker-control", Duration::from_secs(1));
-        let registration = world.0.store.register("worker", false).unwrap();
-        let login = STANDARD.encode(format!("worker:{}", registration.passcode));
+        let registration = world.0.store.register_agent("worker", Some("unknown"), None).unwrap();
+        let login = STANDARD.encode(registration.token);
         let headers = HeaderMap::from_iter([(header::AUTHORIZATION, format!("Basic {login}").parse().unwrap())]);
         let claim = |headers| control(State(world.0.clone()), Path("opencode-worker".into()), headers,
             Ok(Bytes::from_static(br#"{"session":"ses_fixture","caller":2}"#)));
