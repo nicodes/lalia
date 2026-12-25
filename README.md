@@ -17,7 +17,7 @@ migration.
 
 ## Build
 
-You need Rust 1.90 or newer with a C compiler (SQLite is compiled in), and
+You need Rust 1.91 or newer with a C compiler (SQLite is compiled in), and
 [Bun](https://bun.sh) for the web app.
 
 ```sh
@@ -452,8 +452,11 @@ the version of the program and the system in an issue, without the content of pr
 
 ## Development
 
+GitHub Actions runs the web and Rust tests and builds the Linux release binary on
+ready pull requests and pushes to `main`.
+
 ```sh
-cargo test                 # store, CLI and daemon; starts daemons in temporary folders
+cargo test --locked        # store, CLI and daemon; starts daemons in temporary folders
 (cd ui && bun test)        # Markdown safety and mention rules
 ```
 
