@@ -17,7 +17,7 @@ migration.
 
 ## Build
 
-You need Rust 1.90 or newer with a C compiler (SQLite is compiled in), and
+You need Rust 1.91 or newer with a C compiler (SQLite is compiled in), and
 [Bun](https://bun.sh) for the web app.
 
 ```sh
