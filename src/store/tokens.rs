@@ -161,7 +161,7 @@ pub(super) fn report(ctx: &mut Ctx, args: &Args) -> Res<Value> {
         if by_hand {
             return Err(invalid("Give a number other than zero.").with("argument", "input"));
         }
-        let mut note = "The session has no new tokens since your last report. Nothing was saved.".to_owned();
+        let mut note = "The linked session has no new tokens since your last report. Nothing was saved. If you are working in a new session, run `session link` there, then report again.".to_owned();
         if let Some(more) = missing_note(missing) {
             note = format!("{note} {more}");
         }

@@ -28,6 +28,8 @@ If the link is missing or you start a new session:
 
     lalia --as <you> session link
 
+A Claude Code fork needs its own link to report tokens.
+
 If registration gives an OpenCode link hint, run this from the OpenCode shell:
 
     lalia --as <you> session link --program opencode --session "$OPENCODE_SESSION_ID"
