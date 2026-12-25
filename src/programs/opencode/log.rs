@@ -284,6 +284,52 @@ fn cut(tool: &Value, state: &Value, text: &str) -> bool {
     state["metadata"]["truncated"] == true || tool == "grep" && text.lines().any(|line| line.ends_with("..."))
 }
 
+fn background_notice(message: &Value, text: &str) -> Option<String> {
+    let text = text.trim();
+    let (kind, rest) = text.strip_prefix("<background-result kind=\"")?.split_once('"')?;
+    let (subject, source) = match kind {
+        "shell" => ("Background command", "shell"),
+        "subagent" => ("Background subagent", "subagent"),
+        "codemode" => ("Background script", "codemode"),
+        "image" => ("Background image generation", "generate_image"),
+        "video" => ("Background video generation", "generate_video"),
+        _ => ("Background work", kind),
+    };
+    let metadata = &message["metadata"];
+    if metadata["source"] != source {
+        return None;
+    }
+    let (_, rest) = rest.split_once(" state=\"")?;
+    let (state, rest) = rest.split_once('"')?;
+    let status = match state {
+        "error" => "failed",
+        "cancelled" => "was cancelled",
+        "running" => "is still running",
+        "completed" if metadata["timeout"] == true => "timed out",
+        "completed" if metadata["killed"] == true => "was stopped",
+        "completed" if metadata["signal"].is_string() || metadata["exit"].as_i64().is_some_and(|exit| exit != 0) => "failed",
+        "completed" => "finished",
+        _ => return None,
+    };
+    let rest = rest.strip_suffix("\n</background-result>")?;
+    let title = format!("{subject} {status}");
+    if let Some(output) = rest.strip_prefix(">\n") {
+        Some(format!("{title}\n{output}"))
+    } else {
+        let (attribute, value) = rest.split_once("=\"")?;
+        // The last attribute is not escaped. Use its exact copy when available,
+        // even if the value itself contains the sequence that ends the opening tag.
+        let (value, output) = message["description"].as_str()
+            .and_then(|description| Some((description, value.strip_prefix(description)?.strip_prefix("\">\n")?)))
+            .or_else(|| value.split_once("\">\n"))?;
+        match attribute {
+            " command" => Some(format!("{title}\n{value}\n\n{output}")),
+            " description" => Some(format!("{title}\n{output}")),
+            _ => None,
+        }
+    }
+}
+
 /// The entries of a message. If it is open, the model still writes it or its tools run.
 fn show(message: &Value, open: bool) -> Shown {
     let time = &message["time"];
@@ -292,7 +338,9 @@ fn show(message: &Value, open: bool) -> Shown {
     let mut until = END;
     match message["type"].as_str() {
         Some("user" | "synthetic") => if let Some(text) = message["text"].as_str().filter(|text| !text.trim().is_empty()) {
-            entries.push((0, Entry { others: message["metadata"]["source"] == "subagent", ..Entry::new(at, "prompt", text.to_owned()) }));
+            let notice = (message["type"] == "synthetic").then(|| background_notice(message, text)).flatten();
+            let (kind, text) = notice.map_or_else(|| ("prompt", text.to_owned()), |text| ("notice", text));
+            entries.push((0, Entry { others: message["metadata"]["source"] == "subagent", ..Entry::new(at, kind, text) }));
         },
         Some("assistant") => {
             let parts = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -543,6 +591,49 @@ mod tests {
         let tool = |name: &str, command: &str| json!({ "id": "msg_1", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [
             { "type": "tool", "id": "a", "name": name, "time": { "created": 1 }, "state": { "status": "running", "input": { "command": command } } }] });
         assert_eq!((of(tool("shell", "lalia inbox list")), of(tool("shell", "cat a")), of(tool("subagent", ""))), (vec![true], vec![false], vec![true]));
+    }
+
+    #[test]
+    fn background_results_are_single_notices_with_details() {
+        let command = "printf 'seed -> \"bud\" > leaf'; cat <<'END'\n\">\nEND";
+        let shell = |state: &str, extra: Value| {
+            let mut metadata = json!({ "source": "shell", "state": state });
+            metadata.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({ "id": "msg_seed", "type": "synthetic", "description": command, "metadata": metadata, "time": { "created": 1 },
+                "text": format!("<background-result kind=\"shell\" id=\"sh_seed\" state=\"{state}\" command=\"{command}\">\nA seed\n</background-result>\nA leaf\n</background-result>") })
+        };
+        for (state, extra, title) in [
+            ("completed", json!({ "exit": 0 }), "finished"),
+            ("completed", json!({ "exit": 1 }), "failed"),
+            ("completed", json!({ "timeout": true }), "timed out"),
+            ("error", json!({}), "failed"),
+            ("cancelled", json!({}), "was cancelled"),
+        ] {
+            let entries = show(&shell(state, extra), false).entries;
+            assert_eq!(entries.len(), 1);
+            let entry = &entries[0].1;
+            assert_eq!((entry.id.as_str(), entry.kind), ("msg_seed:0", "notice"));
+            assert_eq!(entry.text, format!("Background command {title}\n{command}\n\nA seed\n</background-result>\nA leaf"));
+        }
+        let subagent = json!({ "id": "msg_leaf", "type": "synthetic", "description": "Check the \"leaves\"",
+            "metadata": { "source": "subagent", "state": "completed" },
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_leaf\" state=\"running\" description=\"Check the \"leaves\"\">\nThe leaves look fine.\n</background-result>" });
+        let entries = show(&subagent, false).entries;
+        assert_eq!(entries[0].1.kind, "notice");
+        assert!(entries[0].1.others);
+        assert_eq!(entries[0].1.text, "Background subagent is still running\nThe leaves look fine.");
+        let script = json!({ "type": "synthetic", "metadata": { "source": "codemode", "state": "completed" },
+            "text": "<background-result kind=\"codemode\" id=\"cm_seed\" state=\"completed\">\nPlanted.\n</background-result>" });
+        assert_eq!(show(&script, false).entries[0].1.text, "Background script finished\nPlanted.");
+
+        let mut quote = shell("completed", json!({}));
+        let text = quote["text"].as_str().unwrap().to_owned();
+        quote["type"] = json!("user");
+        assert_eq!(show(&quote, false).entries[0].1.kind, "prompt");
+        quote["type"] = json!("synthetic");
+        quote["metadata"]["source"] = json!("subagent");
+        let entries = show(&quote, false).entries;
+        assert_eq!((entries[0].1.kind, entries[0].1.text.as_str()), ("prompt", text.as_str()));
     }
 
     #[test]
