@@ -79,6 +79,30 @@ impl Program for Claude {
         found
     }
 
+    fn fork_origin(&self, session: &Session) -> Option<(Session, DateTime<Utc>)> {
+        let location = Location::parse(&session.id)?;
+        if location.subagent.is_some() {
+            return None;
+        }
+        let file = location.open(&self.home, session).ok()?;
+        let began = DateTime::from(file.metadata().ok()?.created().ok()?);
+        // Claude writes this record near the start of the fork. Later compactions
+        // can append other lineage records.
+        let origin = BufReader::new(file.take(64 * 1024)).lines().map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .find(|record| record["type"] == "derived-from" && record["sessionId"] == location.main)?;
+        let source = origin["sessions"].as_array()?.iter().rev()
+            .find(|entry| entry["type"] == "claude_code_session" && entry["via"] == "fork")?["id"]
+            .as_str().filter(|id| known_id(id) && *id != location.main)?;
+        let source = Location { main: source.into(), ..location };
+        let file = open_under(&self.home, &source.path()).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        Some((Session { id: source.id(), file: Some(identity(&meta)) }, began))
+    }
+
     fn watch(&self) -> Box<dyn Watch> {
         Box::new(Watcher { home: self.home.clone(), owners: HashMap::new(), logs: HashMap::new(), starts: HashMap::new() })
     }

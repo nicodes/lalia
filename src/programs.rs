@@ -101,6 +101,10 @@ pub(crate) trait Program: Send + Sync {
     fn origins(&self, _session: &Session) -> Vec<String> {
         vec![]
     }
+    /// The source and creation time of an explicitly identified fork, for token attribution.
+    fn fork_origin(&self, _session: &Session) -> Option<(Session, DateTime<Utc>)> {
+        None
+    }
     /// Look at sessions again and again. It keeps what it read between two looks.
     fn watch(&self) -> Box<dyn Watch>;
     /// Add the answers since the last look at a session. False means that Lalia cannot read it now.

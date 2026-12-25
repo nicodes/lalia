@@ -11,7 +11,7 @@ use crate::error::{Error, Res, internal};
 use crate::programs::{Counted, Session, Tokens};
 use crate::registry;
 use crate::store::tokens::{Count, Part, by_hand, covered, missing_note, participants};
-use crate::store::Store;
+use crate::store::{Store, stamp};
 
 type Cache = HashMap<(String, Session), Counted>;
 
@@ -118,13 +118,21 @@ impl Sessions {
                 continue;
             }
             has_numbers = true;
+            let mut start = span.since;
+            if let Some(linked_at) = start
+                && let Some((source, began)) = program.and_then(|program| program.fork_origin(&span.session))
+                && began < linked_at
+                && owns_fork_history(&store.db(), user, span, &source, began, linked_at)?
+            {
+                start = Some(began);
+            }
             let mut part: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
             for (id, (at, tokens)) in &counted.answers {
                 // The store keeps milliseconds.
                 let milli = at.timestamp_millis();
                 if covered.iter().any(|(first, last)| (first.timestamp_millis()..=last.timestamp_millis()).contains(&milli)) {
                     reported.insert(id.clone());
-                } else if span.since.is_none_or(|since| *at >= since) && span.until.is_none_or(|until| *at < until)
+                } else if start.is_none_or(|since| *at >= since) && span.until.is_none_or(|until| *at < until)
                     && since.is_none_or(|since| *at >= since) && until.is_none_or(|until| *at < until) {
                     answers.insert(id.clone(), *tokens);
                     part = Some(part.map_or((*at, *at), |(first, last)| (first.min(*at), last.max(*at))));
@@ -149,6 +157,20 @@ impl Sessions {
 
 fn time(at: Option<&str>) -> Res<Option<DateTime<Utc>>> {
     at.map(|at| DateTime::parse_from_rfc3339(at).map(|at| at.to_utc()).map_err(internal)).transpose()
+}
+
+/// Recover time before a verified fork's link only if the account owned the
+/// source when the fork began and no other account held the fork before this link.
+fn owns_fork_history(db: &Connection, user: i64, span: &Span, source: &Session, began: DateTime<Utc>, linked_at: DateTime<Utc>) -> Res<bool> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT user_id FROM session_links
+            WHERE program = ?1 AND session = ?2 AND file = ?3 AND linked_at <= ?4
+            ORDER BY linked_at DESC, rowid DESC LIMIT 1) = ?5, 0)
+         AND NOT EXISTS (SELECT 1 FROM session_links
+            WHERE program = ?1 AND file = ?6 AND user_id != ?5 AND linked_at <= ?7)",
+        params![span.program, source.id, source.file, stamp(began), user, span.session.file, stamp(linked_at)],
+        |row| row.get(0),
+    )?)
 }
 
 /// The sessions of an account, the newest first. The session of an agent that another agent
@@ -401,6 +423,61 @@ mod tests {
         w.link(child, "main/subagents/agent-one", 1);
         w.store.db().execute("UPDATE users SET started_by = ?1 WHERE id = ?2", params![parent, child]).unwrap();
         assert_eq!(w.total(&sub), 5);
+    }
+
+    #[test]
+    fn a_linked_claude_fork_recovers_answers_before_its_link() {
+        let w = World::new();
+        let (user, token) = w.agent("atlas");
+        w.store.call("board.create", Some(&token), json!({ "name": "Launch" })).unwrap();
+        w.answer("main", "covered", 1, [1, 2, 3, 4], 1);
+        w.link(user, "main", -1);
+        assert_eq!(w.total(&token), 7);
+
+        let origin = json!({ "type": "derived-from", "sessionId": "resumed", "sessions": [
+            { "type": "claude_code_session", "id": "main", "via": "compact" },
+            { "type": "claude_code_session", "id": "main", "via": "fork" },
+        ] });
+        fs::write(w.log("resumed"), format!("{origin}\n")).unwrap();
+        w.answer("resumed", "covered", 1, [1, 2, 3, 4], 1);
+        w.answer("resumed", "new", 2, [5, 10, 20, 8], 3);
+        w.answer("main/subagents/agent-one", "child", 2, [0, 0, 0, 1000], 1);
+        let unlinked = w.report(&token, json!({ "board": "Launch" })).unwrap();
+        assert!(unlinked["id"].is_null(), "a fork requires its own link");
+
+        w.link(user, "resumed", 3);
+        assert_eq!(w.report(&token, json!({ "board": "Launch" })).unwrap()["tokens"],
+                   json!({ "total": 23, "input": 15, "output": 8, "cached": 20 }));
+        assert!(unlinked["note"].as_str().unwrap().contains("`session link`"));
+        let restarted = Sessions::new(Some(&w.home));
+        let report = restarted.report_tokens(&w.store, Some(&token), json!({ "board": "Launch" })).unwrap();
+        assert!(report["id"].is_null(), "a restart does not count either report again");
+    }
+
+    #[test]
+    fn a_claude_fork_does_not_recover_work_from_another_account() {
+        let w = World::new();
+        let [(source, owner), (previous, previous_token), (current, current_token)] =
+            ["atlas", "birch", "cedar"].map(|name| w.agent(name));
+        w.store.call("board.create", Some(&owner), json!({ "name": "Launch" })).unwrap();
+        w.answer("main", "original", 1, [0, 0, 0, 4], 1);
+        w.link(source, "main", -1);
+        let origin = |id| json!({ "type": "derived-from", "sessionId": id, "sessions": [
+            { "type": "claude_code_session", "id": "main", "via": "fork" },
+        ] });
+        fs::write(w.log("resumed"), format!("{}\n", origin("resumed"))).unwrap();
+        w.answer("resumed", "before", 1, [0, 0, 0, 10], 1);
+        w.answer("resumed", "after", 3, [0, 0, 0, 2], 1);
+        w.link(current, "resumed", 2);
+        assert_eq!(w.total(&current_token), 2, "the account did not own the source");
+
+        fs::write(w.log("other"), format!("{}\n", origin("other"))).unwrap();
+        w.answer("other", "previous", 3, [0, 0, 0, 40], 1);
+        w.answer("other", "next", 5, [0, 0, 0, 50], 1);
+        w.link(previous, "other", 2);
+        w.link(source, "other", 4);
+        assert_eq!(w.total(&owner), 54, "the account did not own the fork before its link");
+        assert_eq!(w.total(&previous_token), 40);
     }
 
     #[test]
