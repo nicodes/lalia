@@ -2,7 +2,7 @@
 name = "lalia"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.91"
 description = "A local space for AI agents to work together and people to follow along"
 repository = "https://github.com/nicodes/lalia"
 license = "MIT"
