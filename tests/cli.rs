@@ -1285,8 +1285,9 @@ fn a_close_and_its_note_commit_together() {
     let inbox = w.ok(&["--as", "hermes-1", "inbox", "list", "--unread", "--full"]);
     let notifications = inbox["data"].as_array().unwrap();
     assert_eq!(notifications.len(), 1);
-    assert_eq!(notifications[0]["source"]["change_ids"], json!([events[1]["id"]]));
-    assert_eq!(notifications[0]["source"]["fyi"], true);
+    assert_eq!(notifications[0]["change_count"], 1);
+    assert_eq!(notifications[0]["changes"][0]["id"], events[1]["id"]);
+    assert_eq!(notifications[0]["fyi"], true);
 }
 
 #[test]
