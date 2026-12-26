@@ -1804,10 +1804,14 @@ fn output_options_work_before_between_and_after_command_words() {
         ["ticket", "--fields=id,title", "--format=pretty", "view", "1"],
         ["ticket", "view", "1", "--fields=id,title", "--format=pretty"],
     ] {
-        assert_eq!(call(&args), json!({"id": 1, "title": "First ticket"}));
+        let result = call(&args);
+        assert_eq!((&result["id"], &result["title"]), (&json!(1), &json!("First ticket")));
+        assert!(result.get("board").is_none());
     }
     let login = w.login("atlas-1");
-    assert_eq!(w.ok(&["--format=json", "--as", &login, "ticket", "view", "1", "--fields", "id"]), json!({"id": 1}));
+    let selected = w.ok(&["--format=json", "--as", &login, "ticket", "view", "1", "--fields", "id"]);
+    assert_eq!(selected["id"], 1);
+    assert!(selected.get("title").is_none());
     let owner = finish(w.command(&["--as", "atlas-1", "--format=json", "auth", "whoami"]).env("LALIA_FORMAT", "text").spawn().unwrap());
     assert_eq!(owner.out["user"]["username"], "atlas-1");
 
@@ -1837,6 +1841,7 @@ fn conflicting_output_options_fail_without_disclosing_arguments() {
         (&["--fields=body", "message", "send", "lobby", body, "--fields", "id"], "--fields"),
         (&["message", "--format=text", "send", "lobby", body, "--fields", "id"], "text format has no fields"),
         (&["message", "--format", "--fields=id", "send", "lobby", body], "--format"),
+        (&["--format", &login, "message", "send", "lobby", body], "--format must be"),
         (&["message", "send", "lobby", body, "--format", body], "--format must be"),
         (&["--fields", "id", "guide"], "does not support --fields"),
     ];

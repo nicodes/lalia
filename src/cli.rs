@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, ArgMatches};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
@@ -83,6 +84,12 @@ pub fn main() -> i32 {
             return 0;
         }
         Err(_) if sends_feedback() => return fail(&feedback_usage()),
+        Err(e) if e.kind() == ErrorKind::InvalidValue
+            && matches!(e.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if arg == "--format <format>") =>
+        {
+            // A mistyped value can be a login or quoted text. Do not echo it.
+            return fail(&invalid("--format must be json, pretty or text."));
+        }
         Err(e) => {
             let text = e.render().to_string();
             let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
@@ -173,9 +180,15 @@ fn grammar() -> clap::Command {
 }
 
 fn shared_option(name: &'static str, help: &'static str) -> Arg {
-    Arg::new(output_option_id(name)).long(name).help(help).help_heading("Shared options")
+    let arg = Arg::new(output_option_id(name)).long(name).help(help).help_heading("Shared options");
+    if name == "format" {
+        arg.value_parser(clap::builder::PossibleValuesParser::new(["json", "pretty", "text"]))
+    } else {
+        arg
+    }
 }
 
+/// Some commands have their own meaning for `--format`, such as `guide`.
 fn output_option_id(name: &str) -> &str {
     match name {
         "format" => "output-format",
@@ -326,9 +339,6 @@ fn run(root: &ArgMatches) -> Res<()> {
     };
     let explicit_format = output_option("format")?;
     let fields = output_option("fields")?;
-    if !matches!(explicit_format, None | Some("json" | "pretty" | "text")) {
-        return Err(invalid("--format must be json, pretty or text."));
-    }
     let format = env_setting("LALIA_FORMAT")?;
     if !matches!(format.as_deref(), None | Some("json" | "pretty" | "text")) {
         return Err(invalid("LALIA_FORMAT must be json, pretty or text."));
