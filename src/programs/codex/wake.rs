@@ -16,11 +16,12 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 use crate::error::{Error, Res, invalid};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const UNAVAILABLE: &str = "Lalia could not reach a compatible local Codex app server. Check access to its default Unix socket and use a version that supports `turn/start.toolOutput`.";
-const PEER_UNAVAILABLE: &str = "Lalia could not verify the owner of the local Codex app-server connection. Start the listener under the same OS account as Codex.";
+const LOCK_UNAVAILABLE: &str = "Lalia could not open or acquire the Codex wake lock.";
+const SOCKET_UNAVAILABLE: &str = "The local Codex app-server socket is unavailable.";
+const UNAVAILABLE: &str = "Lalia could not communicate with a compatible local Codex app server.";
+const PEER_UNAVAILABLE: &str = "Lalia could not verify the owner of the local Codex app-server connection.";
 const PROTOCOL_UNAVAILABLE: &str = "Lalia could not verify support for `turn/start.toolOutput`. Use a local Codex app server at version 0.151.0 or later.";
 const THREAD_UNAVAILABLE: &str = "The local Codex app server does not have this thread open. Open the linked thread in that app server, then start `listen --codex-wake` again.";
-const INBOX_HELP: &str = "Check the thread and run `lalia inbox` with your login before restarting the listener.";
 
 pub(crate) struct Wake {
     thread: String,
@@ -36,16 +37,17 @@ impl Wake {
             return Err(invalid("The current Codex thread ID is unavailable."));
         }
         let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(lalia_home.join(format!("codex-wake-{thread}.lock")))?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(lalia_home.join(format!("codex-wake-{thread}.lock")))
+            .map_err(|_| conflict(LOCK_UNAVAILABLE))?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(conflict("A Codex wake listener is already running for this thread.")),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
+            Err(TryLockError::WouldBlock) => return Err(conflict("A Codex wake listener is already running for this thread. Let it finish before switching to passive waiting.")),
+            Err(TryLockError::Error(_)) => return Err(conflict(LOCK_UNAVAILABLE)),
         }
         let home = crate::agent_sessions::home();
         let socket = super::Codex::new(home.as_deref().unwrap_or(Path::new(""))).folder.join("app-server-control/app-server-control.sock");
         if !socket.is_absolute() {
-            return Err(conflict(UNAVAILABLE));
+            return Err(conflict(SOCKET_UNAVAILABLE));
         }
         let wake = Self { thread, socket, runtime: Builder::new_current_thread().enable_all().build()?, _lock: lock };
         wake.runtime.block_on(async {
@@ -81,8 +83,8 @@ impl Wake {
             });
             match server.request(1, "turn/start", params).await {
                 Ok(result) if result["turn"]["id"].as_str().is_some_and(|id| !id.is_empty()) => Ok(()),
-                Err(RpcError::Rejected) => Err(conflict(format!("Codex rejected the Lalia wake. Check that the linked thread is open in a compatible local app server. {INBOX_HELP}"))),
-                _ => Err(conflict(format!("Lalia could not confirm that Codex accepted the wake. {INBOX_HELP}"))),
+                Err(RpcError::Rejected) => Err(conflict("Codex rejected the Lalia wake.")),
+                _ => Err(conflict("Lalia could not confirm that Codex accepted the wake.")),
             }
         })
     }
@@ -102,7 +104,7 @@ struct AppServer(WebSocketStream<UnixStream>);
 impl AppServer {
     async fn connect(socket: &Path) -> Res<Self> {
         let mut server = timeout(RPC_TIMEOUT, async {
-            let stream = Self::connect_unix(socket).await.map_err(|_| conflict(UNAVAILABLE))?;
+            let stream = Self::connect_unix(socket).await.map_err(|_| conflict(SOCKET_UNAVAILABLE))?;
             // SAFETY: geteuid only reads this process's effective UID.
             let uid = unsafe { libc::geteuid() };
             if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
