@@ -1070,7 +1070,7 @@ fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
     std::fs::create_dir(&control).unwrap();
     let short_socket = w.0.join("codex.sock");
     let socket = UnixListener::bind(&short_socket).unwrap();
-    std::os::unix::fs::symlink(short_socket, control.join("app-server-control.sock")).unwrap();
+    let socket_alias = control.join("app-server-control.sock");
     let attempts = Arc::new(AtomicUsize::new(0));
     let seen = attempts.clone();
     let server = std::thread::spawn(move || {
@@ -1100,12 +1100,15 @@ fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
                 "threadId": thread, "input": [], "toolOutput": { "name": "Lalia", "kind": "toolResult",
                     "output": "New Lalia notifications are available. Read your Lalia inbox.", "retain": true }
             }}));
-            if seen.fetch_add(1, Ordering::SeqCst) > 0 {
-                // The second send leaves the client uncertain whether Codex accepted it.
-                return;
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    client.send(json!({ "method": "turn/started", "params": {} }).to_string().into()).unwrap();
+                    client.send(json!({ "id": 1, "result": { "turn": { "id": "turn-fixture" } } }).to_string().into()).unwrap();
+                }
+                1 => client.send(json!({ "id": 1, "error": { "code": -32000, "message": "Synthetic rejection" } }).to_string().into()).unwrap(),
+                // The third send leaves the client uncertain whether Codex accepted it.
+                _ => return,
             }
-            client.send(json!({ "method": "turn/started", "params": {} }).to_string().into()).unwrap();
-            client.send(json!({ "id": 1, "result": { "turn": { "id": "turn-fixture" } } }).to_string().into()).unwrap();
         }
     });
     let in_codex = |args: &[&str]| {
@@ -1118,11 +1121,28 @@ fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
     w.remember(&created.out);
     w.team(&["sender-1"]);
     let listen = ["--as", "reader-1", "listen", "--codex-wake", "--direct"];
+    let startup_failure = |result: Output, cause: &str| {
+        let error = &result.err["error"];
+        assert_eq!((result.code, &error["retryable"]), (6, &json!(false)), "{error}");
+        assert!(error["message"].as_str().unwrap().contains(cause), "{error}");
+        assert_eq!(error["hint"], "If no listener is running, use `lalia wait --direct` with the same login to wait passively.");
+        let text = error.to_string();
+        assert!(!text.contains(w.0.to_str().unwrap()) && !text.contains(&w.login("reader-1")), "{error}");
+    };
+    let lock = w.0.join(format!("codex-wake-{thread}.lock"));
+    std::fs::create_dir(&lock).unwrap();
+    for format in ["json", "pretty", "text"] {
+        let args = [&listen[..], &["--format", format]].concat();
+        startup_failure(finish(in_codex(&args).spawn().unwrap()), "could not open or acquire the Codex wake lock");
+    }
+    std::fs::remove_dir(&lock).unwrap();
+    startup_failure(finish(in_codex(&listen).spawn().unwrap()), "socket is unavailable");
+    std::os::unix::fs::symlink(short_socket, socket_alias).unwrap();
     let unlinked = finish(in_codex(&["--as", "sender-1", "listen", "--codex-wake"]).spawn().unwrap());
-    assert!(unlinked.err["error"]["message"].as_str().unwrap().contains("not linked"));
+    startup_failure(unlinked, "not linked");
     assert_eq!(w.run(&listen).code, 2, "a shell without a current Codex thread cannot wake one");
     let older = finish(in_codex(&listen).spawn().unwrap());
-    assert!(older.err["error"]["message"].as_str().unwrap().contains("0.151.0"));
+    startup_failure(older, "0.151.0");
 
     let wakes = || attempts.load(Ordering::SeqCst);
     let deliveries = rusqlite::Connection::open(w.0.join("lalia.db")).unwrap();
@@ -1131,7 +1151,8 @@ fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
     let listener = Listener::new(in_codex(&listen));
     w.until("Codex listener started", || w.listening_sessions("reader-1") == 1);
     let duplicate = finish(in_codex(&listen).spawn().unwrap());
-    assert!(duplicate.err["error"]["message"].as_str().unwrap().contains("already running"));
+    startup_failure(duplicate, "already running");
+    assert_eq!(w.listening_sessions("reader-1"), 1);
     w.ok(&["--as", "sender-1", "message", "send", "lobby", "@reader-1 Synthetic FYI", "--fyi"]);
     assert!(listener.is_quiet());
     assert_eq!((wakes(), delivered(), unread()), (0, 0, 1));
@@ -1144,11 +1165,16 @@ fn codex_wakes_only_for_new_actionable_batches_and_keeps_them_unread() {
     let listener = in_codex(&listen).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(wakes(), 1, "an old, unread delivery must not wake again");
-    w.send("sender-1", "@reader-1 Synthetic wake with a lost reply");
-    let result = finish(listener);
-    assert_eq!(result.err["error"]["retryable"], false);
-    assert!(result.err["error"]["message"].as_str().unwrap().contains("could not confirm"));
-    assert_eq!((wakes(), delivered(), unread()), (2, 2, 3));
+    w.send("sender-1", "@reader-1 Synthetic wake with a rejected request");
+    let failed_wake = |result: Output, cause: &str, attempts: usize| {
+        let error = &result.err["error"];
+        assert_eq!((result.code, &error["retryable"]), (6, &json!(false)), "{error}");
+        assert!(error["message"].as_str().unwrap().contains(cause), "{error}");
+        assert_eq!(error["hint"], "Run `lalia inbox` with the same login first and check the thread. If no listener is running, use `lalia wait --direct` to wait passively.");
+        assert_eq!((wakes(), delivered(), unread()), (attempts, 2, 3));
+    };
+    failed_wake(finish(listener), "Codex rejected", 2);
+    failed_wake(finish(in_codex(&listen).spawn().unwrap()), "could not confirm", 3);
     server.join().unwrap();
 }
 

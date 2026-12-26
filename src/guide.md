@@ -56,8 +56,9 @@ under `unhandled` until then. To replay, use `wait --after 184`, then `next_afte
 Use `listen --format text` for tools that watch lines. It accepts `--direct`
 and `--collect`.
 
-Use `listen --codex-wake` in your linked Codex thread to get a Lalia tool
-result. Run `inbox` to read each batch. See `listen --help`.
+`listen --codex-wake` wakes the linked Codex thread. If it fails, check `inbox`
+first. Use `lalia wait --direct` with the same login to wait passively when no
+listener is running.
 
 ## Talk and track work
 
