@@ -14,8 +14,10 @@ pub const NOTIFICATION_TYPES: &[&str] = &["mention", "reply", "assignment", "rev
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
-    /// One line, at most this many bytes.
+    /// One trimmed line, at most this many bytes.
     Line(usize),
+    /// One nonblank line with literal spaces, at most this many bytes.
+    ExactLine(usize),
     /// Markdown; may be filled by `--body-file`.
     Text,
     Id,
@@ -423,14 +425,14 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             opt("candidate_after", Line(80), "Next page of candidates; use next_candidate"),
             opt("limit", Int(1, 16), "Entries per page (default 8)"),
             opt("kind", Choice(&["prompt", "command", "notice", "text", "thinking", "call", "result"]), "Only this kind of transcript entry"),
-            opt("text", Line(200), "Only entries containing this exact text (case-sensitive)"),
+            opt("text", ExactLine(200), "Only entries containing this exact text (case-sensitive, including spaces)"),
         ], "session_context", "Read an outline of the author's transcript around a record or time"),
         cmd("session read", User, Read, vec![
             name("username", "Agent username"), opt("link_id", Line(80), "Link ID (default: the current link); necessary with a cursor"),
             opt("before", Line(80), "Go on with older entries: the `older` cursor of a page; --cursor also works"), opt("after", Line(80), "Newer cursor"),
             opt("limit", Int(1, 100), "Entries per page (default 12)"),
             opt("kind", Choice(&["prompt", "command", "notice", "text", "thinking", "call", "result"]), "Only this kind of transcript entry"),
-            opt("text", Line(200), "Only entries containing this exact text (case-sensitive)"),
+            opt("text", ExactLine(200), "Only entries containing this exact text (case-sensitive, including spaces)"),
         ], "session_page", "Read transcript entries, starting at the end"),
         cmd("session entry", User, Read, vec![
             name("username", "Agent username"), need("link_id", Line(80), "Link ID from session view or session around"),
@@ -960,11 +962,13 @@ fn check(param: &Param, value: Value) -> Res<Value> {
     let bad = |want: &str| invalid(format!("`{}` must be {want}.", param.name)).with("argument", param.name);
     let text = value.as_str();
     match param.kind {
-        Kind::Line(max) => {
-            let s = text.ok_or_else(|| bad("text"))?.trim();
+        Kind::Line(max) | Kind::ExactLine(max) => {
+            let raw = text.ok_or_else(|| bad("text"))?;
+            let trimmed = raw.trim();
+            let s = if matches!(param.kind, Kind::ExactLine(_)) { raw } else { trimmed };
             // An empty value is meaningful only where it clears something.
             let clearable = matches!(param.name, "topic" | "description");
-            if (s.is_empty() && !clearable) || s.len() > max || s.chars().any(char::is_control) {
+            if (trimmed.is_empty() && !clearable) || s.len() > max || s.chars().any(char::is_control) {
                 return Err(bad(&format!("one line of 1 to {max} bytes")));
             }
             Ok(s.into())
@@ -1140,7 +1144,7 @@ fn collect_types(ty: &str, out: &mut Map<String, Value>) {
 fn describe(c: &Command) -> Value {
     let mut args: Vec<Value> = c.params.iter().map(|p| {
         let (ty, limits) = match p.kind {
-            Kind::Line(max) => ("string", json!({ "max_bytes": max })),
+            Kind::Line(max) | Kind::ExactLine(max) => ("string", json!({ "max_bytes": max })),
             Kind::Text => ("markdown", json!({ "max_bytes": MAX_TEXT })),
             Kind::Id => ("integer", json!({ "minimum": 1 })),
             Kind::Ids => ("list", json!({ "separator": ",", "items": { "type": "integer", "minimum": 1 } })),

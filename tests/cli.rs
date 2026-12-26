@@ -1549,6 +1549,46 @@ fn linked_transcripts_hide_secrets_and_paginate_live() {
     }
     let prompts = read(&["--kind", "prompt"]);
     assert_eq!((&prompts["data"][0]["text"], prompts["data"][1]["text"].as_str().map(str::len)), (&json!(task), Some(8000)));
+
+    let marker = "fixture needle inside";
+    let at = lalia::store::stamp(chrono::Utc::now());
+    for (index, command) in [marker, "fixture-needle.", "fixture-needle/path", "fixture-needle\nnext", "fixture Needle inside"].into_iter().enumerate() {
+        let content = json!([{ "type": "tool_use", "id": format!("literal-{index}"), "name": "Bash", "input": { "command": command } }]);
+        let mut record = line("assistant", content);
+        record["timestamp"] = json!(at);
+        writeln!(append, "{record}").unwrap();
+    }
+    for verb in ["read", "around"] {
+        let prefix = ["--as", "owner", "session", verb];
+        let check = |query: &str, json_input: bool| {
+            let mut args = json!({"username": "atlas-1", "link_id": link_id, "kind": "call", "text": query});
+            let cli = ["atlas-1", "--link-id", link_id, "--kind", "call", "--text", query];
+            if json_input {
+                if verb == "around" {
+                    args["at"] = json!(at);
+                }
+                run(&[&prefix[..], &["--json", &args.to_string()]].concat())
+            } else if verb == "around" {
+                run(&[&prefix[..], &cli, &["--at", &at]].concat())
+            } else {
+                run(&[&prefix[..], &cli].concat())
+            }
+        };
+        for json_input in [false, true] {
+            for query in ["needle ", " needle"] {
+                let result = check(query, json_input);
+                assert_eq!(result.code, 0, "{verb}: {}", result.err);
+                let page = if verb == "around" { &result.out["page"] } else { &result.out };
+                let entries = page["data"].as_array().unwrap();
+                assert_eq!(entries.len(), 1, "{verb} {query:?}: {page}");
+                assert_eq!(entries[0]["text"], marker);
+            }
+            for query in ["", "  ", "needle\n", "\nneedle", &format!(" {} ", "é".repeat(100))] {
+                assert_eq!(check(query, json_input).err["error"]["argument"], "text", "{verb} {query:?}");
+            }
+        }
+    }
+
     // Text that is far from the end is found too.
     for _ in 0..3 {
         writeln!(append, "{}", line("assistant", json!([{ "type": "text", "text": "y".repeat(5 << 20) }]))).unwrap();
