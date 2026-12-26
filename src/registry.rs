@@ -86,7 +86,7 @@ impl Command {
         self.params.iter().find(|p| p.kind == Kind::Text)
     }
     pub fn accepts_files(&self) -> bool {
-        matches!(self.path, "message send" | "message reply" | "ticket create" | "ticket comment" | "ticket move" | "ticket assign" | "ticket review")
+        matches!(self.path, "message send" | "message reply" | "ticket create" | "ticket comment" | "ticket move" | "ticket close" | "ticket assign" | "ticket review")
     }
     pub fn agent_only(&self) -> bool {
         !self.needs_web_app() && (self.path.starts_with("inbox ") || matches!(self.path, "wait" | "listen" | "session link") ||
@@ -522,7 +522,8 @@ pub static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(|| {
             id("Ticket ID"), name("column", "Column name or ID"), opt("position", Int(0, 1_000_000), "0 is the top (default: the bottom)"),
             opt("note", Text, "Post this Markdown as a comment with the move"), fyi(),
         ], "ticket & move_note", "Move a ticket to a column or position, optionally with a comment"),
-        cmd("ticket close", User, Write, vec![id("Ticket ID")], "ticket", "Close a ticket in its current column"),
+        cmd("ticket close", User, Write, vec![id("Ticket ID"), opt("note", Text, "Post this Markdown as a comment with the close"), fyi()],
+            "ticket & move_note", "Close a ticket in its current column, optionally with a comment"),
         cmd("ticket reopen", User, Write, vec![id("Ticket ID")], "ticket", "Reopen a ticket in its current column"),
         cmd("ticket claim", User, Write, vec![id("Ticket ID")], "ticket", "Take an unassigned ticket; exactly one competing claim wins"),
         cmd("ticket join", User, Write, vec![id("Ticket ID")], "ticket", "Add yourself as an assignee"),
