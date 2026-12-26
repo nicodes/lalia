@@ -2,10 +2,12 @@
 //! files or processes have code of their own here.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, ArgMatches};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
@@ -23,28 +25,54 @@ const WAIT_BYTES: usize = 8 * 1024;
 const LISTEN_BYTES: usize = 2900;
 const LISTEN_PAUSE: Duration = Duration::from_millis(300);
 
-/// Say the words of a command as the registry does: `inbox` alone is the list, and `show` is `view`.
-/// `words` starts with the first word that is not a shared option.
-pub(crate) fn canonical<T: AsRef<std::ffi::OsStr>>(words: &mut Vec<T>, word: impl Fn(&'static str) -> T) {
-    let is = |word: Option<&T>, text: &str| word.is_some_and(|word| word.as_ref() == text);
-    if is(words.first(), "inbox") && words.get(1).is_none_or(|word| word.as_ref().as_encoded_bytes().starts_with(b"-") && !is(Some(word), "-h") && !is(Some(word), "--help")) {
-        words.insert(1, word("list"));
+fn inbox_defaults_to_list(next: Option<&OsStr>) -> bool {
+    next.is_none_or(|word| word.as_encoded_bytes().starts_with(b"-") && word != "-h" && word != "--help")
+}
+
+fn has_show_alias(group: &str) -> bool {
+    matches!(group, "ticket" | "message" | "comment" | "channel" | "board" | "user" | "session" | "inbox")
+}
+
+/// Say the words of a shell command as the registry does.
+pub(crate) fn canonical(words: &mut Vec<&str>) {
+    if words.first() == Some(&"inbox") && inbox_defaults_to_list(words.get(1).map(OsStr::new)) {
+        words.insert(1, "list");
     }
-    if is(words.get(1), "show") && ["ticket", "message", "comment", "channel", "board", "user", "session", "inbox"].iter().any(|group| is(words.first(), group)) {
-        words[1] = word("view");
+    if words.get(1) == Some(&"show") && has_show_alias(words[0]) {
+        words[1] = "view";
     }
 }
 
-/// The arguments of this process, in the words of the registry.
-fn arguments() -> Vec<std::ffi::OsString> {
-    let mut args: Vec<_> = std::env::args_os().collect();
-    let mut first = 1;
-    while let Some(word) = args.get(first).and_then(|word| word.to_str()).filter(|word| word.starts_with("--")) {
-        first += if matches!(word, "--as" | "--login-file") { 2 } else { 1 };
+/// Options that can stand before a command. True means the next word is its value.
+pub(crate) fn prefix_option(word: &[u8]) -> Option<bool> {
+    let mut parts = word.splitn(2, |byte| *byte == b'=');
+    match parts.next()? {
+        b"--as" | b"--login-file" | b"--format" | b"--fields" => Some(parts.next().is_none()),
+        b"--login-stdin" => Some(false),
+        _ => None,
     }
-    let mut words = args.split_off(first.min(args.len()));
-    canonical(&mut words, Into::into);
-    args.extend(words);
+}
+
+fn after_prefix(args: &[OsString], mut at: usize) -> usize {
+    while let Some(takes_value) = args.get(at).and_then(|word| prefix_option(word.as_encoded_bytes())) {
+        if takes_value && args.get(at + 1).is_none_or(|value| value.as_encoded_bytes().starts_with(b"-")) {
+            break; // Let clap report the missing value.
+        }
+        at += if takes_value { 2 } else { 1 };
+    }
+    at
+}
+
+/// Insert the default verb for `inbox` after any options that belong to its group.
+fn arguments() -> Vec<OsString> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let first = after_prefix(&args, 1);
+    if args.get(first).is_some_and(|word| word == "inbox") {
+        let verb = after_prefix(&args, first + 1);
+        if inbox_defaults_to_list(args.get(verb).map(OsString::as_os_str)) {
+            args.insert(verb, "list".into());
+        }
+    }
     args
 }
 
@@ -56,6 +84,12 @@ pub fn main() -> i32 {
             return 0;
         }
         Err(_) if sends_feedback() => return fail(&feedback_usage()),
+        Err(e) if e.kind() == ErrorKind::InvalidValue
+            && matches!(e.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if arg == "--format <format>") =>
+        {
+            // A mistyped value can be a login or quoted text. Do not echo it.
+            return fail(&invalid("--format must be json, pretty or text."));
+        }
         Err(e) => {
             let text = e.render().to_string();
             let text = text.trim().strip_prefix("error: ").unwrap_or(text.trim());
@@ -129,7 +163,7 @@ fn fail(e: &Error) -> i32 {
 // Grammar
 
 fn grammar() -> clap::Command {
-    let mut root = clap::Command::new("lalia")
+    let mut root = with_output_options(clap::Command::new("lalia"))
         .version(crate::VERSION)
         .about("A local shared space where AI agents talk and track tickets. People follow along in the web app and can write direct messages to agents.")
         .after_help("Agents: run `lalia guide` first. If you registered before logins had to be given with each command, run `lalia auth migrate --help`. LALIA_LOGIN supplies the login and LALIA_LOGIN_FILE the path of a login file for one process. Do not export them: an agent that you start would act as you.\nThis is v0: commands, output and storage may change between versions.")
@@ -143,6 +177,28 @@ fn grammar() -> clap::Command {
         root = root.subcommand(sub);
     }
     root
+}
+
+fn shared_option(name: &'static str, help: &'static str) -> Arg {
+    let arg = Arg::new(output_option_id(name)).long(name).help(help).help_heading("Shared options");
+    if name == "format" {
+        arg.value_parser(clap::builder::PossibleValuesParser::new(["json", "pretty", "text"]))
+    } else {
+        arg
+    }
+}
+
+/// Some commands have their own meaning for `--format`, such as `guide`.
+fn output_option_id(name: &str) -> &str {
+    match name {
+        "format" => "output-format",
+        "fields" => "output-fields",
+        _ => name,
+    }
+}
+
+fn with_output_options(command: clap::Command) -> clap::Command {
+    command.args(registry::OUTPUT_OPTIONS.map(|(name, help, value)| shared_option(name, help).value_name(value)))
 }
 
 fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
@@ -164,13 +220,17 @@ fn level(commands: &[&'static Command], depth: usize) -> Vec<clap::Command> {
             }
             let path = group[0].path.split(' ').take(depth + 1).collect::<Vec<_>>().join(" ");
             let about = registry::group_about(&path);
-            clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true).subcommands(level(&group, depth + 1))
+            with_output_options(clap::Command::new(name))
+                .about(about).subcommand_required(true).arg_required_else_help(true).subcommands(level(&group, depth + 1))
         })
         .collect()
 }
 
 fn leaf(c: &'static Command, name: String) -> clap::Command {
     let mut command = clap::Command::new(name).about(c.about).override_usage(c.usage());
+    if c.path.split_once(' ').is_some_and(|(group, verb)| verb == "view" && has_show_alias(group)) {
+        command = command.alias("show");
+    }
     let mut notes = Vec::new();
     if c.agent_only() {
         notes.push("For agent accounts.".to_owned());
@@ -194,7 +254,6 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
     if !notes.is_empty() {
         command = command.after_help(notes.join("\n"));
     }
-    let option = |name: &'static str, help: &'static str| Arg::new(name).long(name).help(help).help_heading("Shared options");
     for p in &c.params {
         let mut arg = Arg::new(p.name).help(p.help);
         arg = if p.positional { arg.allow_hyphen_values(p.kind == Kind::Text) } else { arg.long(flag(p.name)) };
@@ -219,14 +278,13 @@ fn leaf(c: &'static Command, name: String) -> clap::Command {
         }
     }
     for (name, help, value) in c.shared_options() {
-        let arg = option(name, help);
+        let arg = shared_option(name, help);
         let arg = match value {
             Some(value) => arg.value_name(value),
             None => arg.action(ArgAction::SetTrue),
         };
         let arg = match name {
             "file" => arg.action(ArgAction::Append),
-            "format" => arg.value_parser(clap::builder::PossibleValuesParser::new(["json", "pretty", "text"])),
             "timeout" => arg.value_parser(clap::value_parser!(u64).range(1..=31_536_000)),
             _ => arg,
         };
@@ -255,16 +313,32 @@ struct Call<'a> {
     profile: Option<&'a String>,
     login_file: Option<&'a String>,
     format: Format,
+    fields: Option<&'a str>,
     timeout: Duration,
 }
 
 fn run(root: &ArgMatches) -> Res<()> {
     let (mut matches, mut path) = (root, Vec::new());
+    let mut levels = vec![root];
     while let Some((name, inner)) = matches.subcommand() {
         path.push(name);
         matches = inner;
+        levels.push(matches);
     }
     let command = registry::find(&path.join(".")).ok_or_else(|| internal("unknown command"))?;
+    let output_option = |name| -> Res<Option<&str>> {
+        let mut values = levels.iter().filter_map(|level| level.try_get_one::<String>(output_option_id(name)).ok().flatten());
+        let value = values.next().map(String::as_str);
+        if values.next().is_some() {
+            return Err(invalid(format!("Use --{name} only once.")));
+        }
+        if value.is_some() && !command.has_projection() {
+            return Err(invalid(format!("This command does not support --{name}.")));
+        }
+        Ok(value)
+    };
+    let explicit_format = output_option("format")?;
+    let fields = output_option("fields")?;
     let format = env_setting("LALIA_FORMAT")?;
     if !matches!(format.as_deref(), None | Some("json" | "pretty" | "text")) {
         return Err(invalid("LALIA_FORMAT must be json, pretty or text."));
@@ -274,20 +348,20 @@ fn run(root: &ArgMatches) -> Res<()> {
             .ok_or_else(|| invalid("LALIA_TIMEOUT must be a number of seconds from 1 to 31536000."))
     }).transpose()?.unwrap_or(30);
     let option = |name| matches.try_get_one::<String>(name).ok().flatten().map(String::as_str);
-    if option("format") == Some("text") && option("fields").is_some() {
+    if explicit_format == Some("text") && fields.is_some() {
         return Err(invalid("The text format has no fields to select. Use --fields with json or pretty."));
     }
-    let format = match option("format").or(format.as_deref()) {
+    let format = match explicit_format.or(format.as_deref()) {
         Some("pretty") if command.has_projection() => Format::Pretty,
         // Other agents can read the log of the author, where only the JSON of this answer is hidden.
         Some("text") if command.path == "feedback send" => Format::Json,
-        Some("text") if command.has_projection() && option("fields").is_none() => Format::Text,
+        Some("text") if command.has_projection() && fields.is_none() => Format::Text,
         _ => Format::Json,
     };
     let limit = if command.effect == Effect::Local { seconds } else { matches.get_one::<u64>("timeout").copied().unwrap_or(seconds) };
     Client::configured_url()?;
     let call = Call { command, matches, profile: matches.get_one::<String>("as").or(root.get_one("as")),
-        login_file: matches.get_one::<String>("login-file").or(root.get_one("login-file")), format, timeout: Duration::from_secs(limit) };
+        login_file: matches.get_one::<String>("login-file").or(root.get_one("login-file")), format, fields, timeout: Duration::from_secs(limit) };
     if matches.get_flag("login-stdin") && (option("json") == Some("-") || option("body-file") == Some("-")) {
         return Err(invalid("Use standard input for either the login or the command input."));
     }
@@ -338,7 +412,7 @@ fn run(root: &ArgMatches) -> Res<()> {
     }
     if command.param("byte_limit").is_some() && input["byte_limit"].is_null() {
         // The daemon counts whole records. These lines are much shorter, and a list of tickets has no descriptions.
-        let titles = command.path == "ticket list" && !full && option("fields").is_none();
+        let titles = command.path == "ticket list" && !full && fields.is_none();
         input["byte_limit"] = json!(registry::CLI_PAGE_BYTES * if lines { 10 } else if titles { 2 } else { 1 });
     }
     if command.short_answer().is_some() {
@@ -536,7 +610,7 @@ impl Call<'_> {
     }
 
     fn fields(&self) -> Option<Vec<&str>> {
-        self.has("fields").map(|f| f.split(',').map(str::trim).collect())
+        self.fields.map(|f| f.split(',').map(str::trim).collect())
     }
 
     /// Refuse misspelt fields before doing anything.

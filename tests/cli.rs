@@ -464,6 +464,9 @@ fn a_login_file_is_private_and_named_each_time() {
     let who = |output: Output| (output.code, output.out["user"]["username"].as_str().map(str::to_owned));
     let atlas = (0, Some("atlas-1".to_owned()));
     assert_eq!(who(raw(&["--login-file", &at("login"), "auth", "whoami"])), atlas);
+    let text = raw(&["--login-file", &at("login"), "--format", "text", "auth", "whoami"]);
+    assert_eq!(text.code, 0, "{}", text.err);
+    assert!(text.out.as_str().unwrap().starts_with("user:\natlas-1 · "));
     assert_eq!(who(raw(&["auth", "whoami", "--login-file", &at("login")])), atlas);
     let from_variable = |args: &[&str]| finish(w.raw_command(args).env("LALIA_LOGIN_FILE", at("login")).spawn().unwrap());
     assert_eq!(who(from_variable(&["auth", "whoami"])), atlas);
@@ -1779,6 +1782,76 @@ fn invalid_output_options_are_rejected_before_any_write() {
     assert_eq!(contract["commands"][0]["changes_data"], true);
     assert!(contract["commands"][0]["arguments"].as_array().unwrap().iter().any(|arg| arg["name"] == "fields"));
     assert_eq!(w.run(&["board", "list", "--full"]).code, 2);
+}
+
+#[test]
+fn output_options_work_before_between_and_after_command_words() {
+    let w = World::new("output-positions");
+    w.team(&["atlas-1"]);
+    let call = |args: &[&str]| w.ok(&[&["--as", "atlas-1"], args].concat());
+    call(&["board", "create", "Tasks"]);
+    call(&["ticket", "create", "Tasks", "--title", "First ticket"]);
+    let expected = call(&["ticket", "view", "1", "--format", "text"]);
+    assert!(expected.as_str().unwrap().starts_with("ticket 1"));
+    for args in [
+        ["--format", "text", "ticket", "show", "1"],
+        ["ticket", "--format", "text", "show", "1"],
+    ] {
+        assert_eq!(call(&args), expected);
+    }
+    for args in [
+        ["--fields=id,title", "--format=pretty", "ticket", "view", "1"],
+        ["ticket", "--fields=id,title", "--format=pretty", "view", "1"],
+        ["ticket", "view", "1", "--fields=id,title", "--format=pretty"],
+    ] {
+        let result = call(&args);
+        assert_eq!((&result["id"], &result["title"]), (&json!(1), &json!("First ticket")));
+        assert!(result.get("board").is_none());
+    }
+    let login = w.login("atlas-1");
+    let selected = w.ok(&["--format=json", "--as", &login, "ticket", "view", "1", "--fields", "id"]);
+    assert_eq!(selected["id"], 1);
+    assert!(selected.get("title").is_none());
+    let owner = finish(w.command(&["--as", "atlas-1", "--format=json", "auth", "whoami"]).env("LALIA_FORMAT", "text").spawn().unwrap());
+    assert_eq!(owner.out["user"]["username"], "atlas-1");
+
+    let inbox = call(&["inbox", "list", "--format", "text"]);
+    assert_eq!(call(&["--format=text", "inbox"]), inbox);
+    assert_eq!(call(&["inbox", "--format", "text"]), inbox);
+    assert_eq!(call(&["inbox", "--format=text", "count"]), call(&["inbox", "count", "--format=text"]));
+    assert_eq!(call(&["ticket", "--format=json", "work", "--fields", "branch", "view", "1"]), call(&["ticket", "work", "view", "1", "--fields=branch"]));
+
+    let body = "--format text\n\"--fields=id\"";
+    let preview = call(&["--format=json", "message", "--fields", "body", "send", "lobby", body, "--dry-run"]);
+    assert_eq!(preview["preview"]["body"], body);
+    let literal = call(&["--fields", "body", "message", "send", "lobby", "--dry-run", "--", "--format text"]);
+    assert_eq!(literal["preview"]["body"], "--format text");
+    assert_eq!(call(&["message", "list", "lobby"])["data"], json!([]));
+}
+
+#[test]
+fn conflicting_output_options_fail_without_disclosing_arguments() {
+    let w = World::new("output-conflicts");
+    w.team(&["atlas-1"]);
+    let login = w.login("atlas-1");
+    let body = "Private draft text";
+    let cases: &[(&[&str], &str)] = &[
+        (&["--format=json", "message", "--format=pretty", "send", "lobby", body], "--format"),
+        (&["--format=json", "--format", "pretty", "message", "send", "lobby", body], "--format"),
+        (&["--fields=body", "message", "send", "lobby", body, "--fields", "id"], "--fields"),
+        (&["message", "--format=text", "send", "lobby", body, "--fields", "id"], "text format has no fields"),
+        (&["message", "--format", "--fields=id", "send", "lobby", body], "--format"),
+        (&["--format", &login, "message", "send", "lobby", body], "--format must be"),
+        (&["message", "send", "lobby", body, "--format", body], "--format must be"),
+        (&["--fields", "id", "guide"], "does not support --fields"),
+    ];
+    for (args, message) in cases {
+        let result = w.run(&[&["--as", &login], *args].concat());
+        let error = result.err["error"]["message"].as_str().unwrap();
+        assert_eq!(result.code, 2);
+        assert!(error.contains(message) && !error.contains(&login) && !error.contains(body), "{error}");
+    }
+    assert_eq!(w.ok(&["--as", "atlas-1", "message", "list", "lobby"])["data"], json!([]));
 }
 
 #[test]

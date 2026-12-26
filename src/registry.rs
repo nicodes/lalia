@@ -180,8 +180,7 @@ impl Command {
             options.push(("file", "Attach a local file; repeat for up to eight files", Some("path")));
         }
         if self.has_projection() {
-            options.push(("fields", "Select comma-separated result fields", Some("csv")));
-            options.push(("format", "Output format: json (default), pretty, or text: short lines to read", Some("format")));
+            options.extend(OUTPUT_OPTIONS.map(|(name, help, value)| (name, help, Some(value))));
         }
         options
     }
@@ -221,6 +220,11 @@ impl Command {
         s + " [options]"
     }
 }
+
+pub const OUTPUT_OPTIONS: [(&str, &str, &str); 2] = [
+    ("fields", "Select comma-separated result fields", "csv"),
+    ("format", "Output format: json (default), pretty, or text: short lines to read", "format"),
+];
 
 pub fn flag(name: &str) -> String {
     name.replace('_', "-")
