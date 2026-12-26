@@ -652,19 +652,25 @@ fn set_status(ctx: &mut Ctx, ticket: &Ticket, closed: bool) -> Res<()> {
         json!({ "column_id": ticket.column }))
 }
 
-fn change_status(ctx: &mut Ctx, id: i64, closed: bool) -> Res<Value> {
-    let ticket = load(ctx, id)?;
+fn change_status(ctx: &mut Ctx, args: &Args, closed: bool) -> Res<Value> {
+    let ticket = load(ctx, args.id())?;
     ticket.require_active()?;
+    let body = args.opt("note");
+    if body.is_some() && ticket.json["finished"] == true {
+        return Err(Error::new("CONFLICT", "This ticket is already closed. Use `ticket comment` to post a follow-up."));
+    }
+    // Queue the status change first so it can arrive with the comment in one notification.
     set_status(ctx, &ticket, closed)?;
-    Ok(load(ctx, id)?.json)
+    let note = body.map(|body| post_comment(ctx, &ticket, body, false, vec![])).transpose()?;
+    Ok(with_note(load(ctx, ticket.id)?.json, note))
 }
 
 pub fn close_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    change_status(ctx, args.id(), true)
+    change_status(ctx, args, true)
 }
 
 pub fn reopen_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {
-    change_status(ctx, args.id(), false)
+    change_status(ctx, args, false)
 }
 
 pub fn move_ticket(ctx: &mut Ctx, args: &Args) -> Res<Value> {

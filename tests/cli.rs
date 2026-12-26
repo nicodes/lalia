@@ -1243,6 +1243,54 @@ fn a_move_and_its_note_commit_together() {
 }
 
 #[test]
+fn a_close_and_its_note_commit_together() {
+    let w = World::new("close-note");
+    w.team(&["atlas-1", "hermes-1"]);
+    let call = |args: &[&str]| w.ok(&[&["--as", "atlas-1"], args].concat());
+    call(&["board", "create", "Launch"]);
+    call(&["ticket", "create", "Launch", "--title", "T"]);
+    w.ok(&["--as", "hermes-1", "ticket", "subscribe", "1"]);
+    let file = w.0.join("evidence.txt");
+    std::fs::write(&file, "Synthetic evidence").unwrap();
+    let file = file.to_str().unwrap();
+    let close = ["--as", "atlas-1", "ticket", "close", "1"];
+    for flags in [&["--note", " \n "][..], &["--fyi"], &["--file", file]] {
+        assert_eq!(w.run(&[&close[..], flags].concat()).err["error"]["code"], "INVALID_INPUT");
+    }
+    let args = [&close[..], &["--body-file", "-", "--fyi", "--file", file, "--idempotency-key", "complete"]].concat();
+    let note = "@hermes-1 Verified.\n\nSecond paragraph.";
+    let preview = w.feed(&[&args[..], &["--dry-run"]].concat(), note);
+    assert_eq!(preview.code, 0, "{}", preview.err);
+    assert_eq!(preview.out["preview"]["status"], "closed");
+    assert_eq!(preview.out["preview"]["comment_files"][0]["name"], "evidence.txt");
+    let too_many_mentions = (0..51).map(|i| format!("@agent{i}")).collect::<Vec<_>>().join(" ");
+    assert_eq!(w.feed(&args, &too_many_mentions).err["error"]["code"], "INVALID_INPUT");
+    let ticket = call(&["ticket", "view", "1"]);
+    assert_eq!(ticket["status"], "open");
+    assert_eq!(ticket["comment_count"], 0);
+    assert_eq!(w.ok(&["--as", "hermes-1", "inbox", "count"])["unread"], 0);
+
+    let result = w.feed(&args, note);
+    assert_eq!(result.code, 0, "{}", result.err);
+    assert_eq!(result.out["status"], "closed");
+    assert_eq!(result.out["comment_files"][0]["name"], "evidence.txt");
+    assert_eq!(result.out["notified"], json!(["hermes-1"]));
+    assert_eq!(result.out["fyi"], true);
+    assert_eq!(w.feed(&args, note).out, result.out);
+    let history = call(&["ticket", "history", "1"]);
+    let events = history["data"].as_array().unwrap();
+    assert_eq!(events.iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>(), ["created", "closed", "commented"]);
+    let comment = call(&["comment", "view", result.out["comment_url"].as_str().unwrap()]);
+    assert_eq!(comment["body"], note);
+    let inbox = w.ok(&["--as", "hermes-1", "inbox", "list", "--unread", "--full"]);
+    let notifications = inbox["data"].as_array().unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["change_count"], 1);
+    assert_eq!(notifications[0]["changes"][0]["id"], events[1]["id"]);
+    assert_eq!(notifications[0]["fyi"], true);
+}
+
+#[test]
 fn write_previews_keep_ids_and_comments_default_to_newest() {
     let w = World::new("previews");
     w.team(&["atlas-1", "hermes-1"]);

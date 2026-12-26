@@ -2009,6 +2009,48 @@ fn upgrading_preserves_cached_column_and_board_results() {
 }
 
 #[test]
+fn concurrent_closes_with_a_note_post_only_the_winning_comment() {
+    let w = World::new("close-note-race");
+    let (atlas, hermes) = (w.agent("atlas"), w.agent("hermes"));
+    atlas.ok("board.create", json!({"name":"Launch"}));
+    let ticket = atlas.ok("ticket.create", json!({"board":"Launch","title":"Parcel"}));
+    let id = &ticket["id"];
+    let requests = [
+        json!({"id":id,"note":"@hermes First","idempotency_key":"first"}),
+        json!({"id":id,"note":"@hermes Second","idempotency_key":"second"}),
+    ];
+    let barrier = Barrier::new(requests.len());
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let (atlas, barrier) = (&atlas, &barrier);
+        let attempts: Vec<_> = requests.iter().map(|request| scope.spawn(move || {
+            barrier.wait();
+            atlas.call("ticket.close", request.clone())
+        })).collect();
+        attempts.into_iter().map(|attempt| attempt.join().unwrap()).collect()
+    });
+    let winner = results.iter().position(Result::is_ok).unwrap();
+    let closed = results[winner].as_ref().unwrap();
+    let conflict = results[1 - winner].as_ref().unwrap_err();
+    assert_eq!(conflict.code, "CONFLICT");
+    assert!(conflict.message.contains("already closed"));
+    assert_eq!(atlas.ok("ticket.close", requests[winner].clone()), *closed);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!((&closed["column"], &closed["position"]), (&ticket["column"], &ticket["position"]));
+    assert_eq!(atlas.ok("ticket.close", json!({"id":id}))["status"], "closed");
+    assert_eq!(atlas.ok("ticket.view", json!({"id":id}))["comment_count"], 1);
+    assert_eq!(hermes.inbox().len(), 1);
+    assert_eq!(w.count("ticket_events"), 3);
+
+    atlas.ok("ticket.reopen", json!({"id":id}));
+    atlas.ok("ticket.archive", json!({"id":id}));
+    assert_eq!(atlas.err("ticket.close", json!({"id":id,"note":"Must not post"})).code, "CONFLICT");
+    let archived = atlas.ok("ticket.view", json!({"id":id}));
+    assert_eq!(archived["status"], "open");
+    assert_eq!(archived["comment_count"], 1);
+    assert_eq!(hermes.inbox().len(), 1);
+}
+
+#[test]
 fn ticket_status_is_independent_of_workflow_and_filters() {
     let w = World::new("ticket-status");
     let (atlas, hermes, reader) = (w.agent("atlas"), w.agent("hermes"), w.human("reader"));
