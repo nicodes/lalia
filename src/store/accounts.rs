@@ -128,6 +128,9 @@ fn user_json(store: &Store, r: &Row, public_inbox: bool, reading: Option<&Readin
     if agent {
         let program: Option<String> = r.get(13)?;
         user["harness"] = json!(program.as_deref().and_then(crate::programs::name));
+        if reading.is_some_and(|r| r.idle_deadline_expired) {
+            user["state_reason"] = "idle_deadline_expired".into();
+        }
     }
     if public_inbox {
         user["unread"] = json!(r.get::<_, Option<i64>>(8)?);

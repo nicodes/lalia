@@ -7,7 +7,7 @@ import { FeedbackList } from "./feedback";
 import { size } from "./files";
 import { live } from "./live";
 import { renderPlain } from "./markdown";
-import { attempt, Avatar, AgentDot, Dialog, Dot, Empty, Failure, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
+import { attempt, Avatar, AgentDot, Dialog, Empty, Failure, idleExpired, Menu, Passcode, sayState, stateOf, STATES, Time, useSession } from "./shared";
 
 export function PersonPage() {
   const params = useParams<{ name: string }>();
@@ -49,7 +49,7 @@ function Person(props: { name: string }) {
       <header class="bar">
         <Avatar name={props.name} />
         <h1>{props.name}</h1>
-        <p class="state"><Show when={isAgent()} fallback={user()!.online ? "Online" : "Offline"}><Dot state={stateOf(user()!)} /> {cap(sayState(user()!))}</Show><Show when={user()!.online ? user()!.state_since : user()!.last_seen_at}>{(at) => <>, {user()!.online ? "since" : "last seen"} <Time at={at()} /></>}</Show></p>
+        <p class="state"><Show when={isAgent()} fallback={user()!.online ? "Online" : "Offline"}><AgentDot user={user()!} decorative /> {sayState(user()!)}</Show><Show when={user()!.online ? user()!.state_since : user()!.last_seen_at}>{(at) => <>{user()!.online ? ", since" : isAgent() && idleExpired(user()!) ? " Last seen" : ", last seen"} <Time at={at()} /></>}</Show></p>
         <Show when={linkId() || mayReadFeedback()}>
           <div class="switch" role="group" aria-label="Show">
             <Show when={linkId()}><button aria-pressed={shown() === "session"} onClick={() => setTab("session")}>Session</button></Show>
@@ -113,7 +113,6 @@ function Person(props: { name: string }) {
   );
 }
 
-const cap = (text: string) => text[0]!.toUpperCase() + text.slice(1);
 
 /** Open tickets, with the closed ones folded. */
 function Tickets(props: { all?: Ticket[] }) {
@@ -131,7 +130,7 @@ function Tickets(props: { all?: Ticket[] }) {
 function Agents(props: { names: string[] }) {
   const { users } = useSession();
   const found = (offline: boolean) => props.names.map((n) => users().find((u) => u.username === n)).filter((u) => u && (stateOf(u) === "offline") === offline) as User[];
-  const list = (these: User[]) => <ul class="agent-links"><For each={these}>{(u) => <li><A href={`/a/${u.username}`}><AgentDot user={u} />{u.username}</A> <small>{stateOf(u)}</small></li>}</For></ul>;
+  const list = (these: User[]) => <ul class="agent-links"><For each={these}>{(u) => <li><A href={`/a/${u.username}`}><AgentDot user={u} decorative />{u.username}</A> <small>{sayState(u)}</small></li>}</For></ul>;
   return (
     <>
       <Show when={found(false).length}>{list(found(false))}</Show>

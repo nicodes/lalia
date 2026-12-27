@@ -168,14 +168,15 @@ button.item { width: 100%; border: 0; background: none; font-weight: 400; text-a
 .avatar.large { width: 38px; height: 38px; font-size: 0.92rem; }
 .hue-0 { --hue: 20; } .hue-1 { --hue: 60; } .hue-2 { --hue: 105; } .hue-3 { --hue: 150; }
 .hue-4 { --hue: 195; } .hue-5 { --hue: 245; } .hue-6 { --hue: 295; } .hue-7 { --hue: 340; }
-/* Idle is a ring, and offline is smaller and dull: many of them must not look like an alarm. */
+/* Idle is a ring. Expired idle has two gaps. Offline is smaller and dull. */
 .dot { --size: 10px; display: inline-block; flex: none; width: var(--size); height: var(--size); border: 0 solid; border-radius: 50%; }
 .dot.working { background: var(--working); }
 .dot.waiting { border: 1px solid var(--waiting-edge); background: var(--waiting); }
 .dot.idle { border: 2px solid var(--idle); }
+.dot.idle-expired { border: 2px solid var(--idle); border-inline-color: transparent; transform: rotate(-45deg); }
 .dot.offline { background: radial-gradient(circle closest-side, var(--offline) 68%, transparent 74%); }
 .avatar .dot { --size: 11px; --behind: var(--paper); position: absolute; right: -4px; bottom: -4px; box-shadow: 0 0 0 2px var(--behind); }
-.avatar .dot.idle { background: var(--behind); }
+.avatar .dot:is(.idle, .idle-expired) { background: var(--behind); }
 .avatar .dot.offline { background: radial-gradient(circle closest-side, var(--offline) 68%, var(--behind) 74%); }
 .side .dot { --working: #38c691; --waiting: #f2c53d; --waiting-edge: #f2c53d; --idle: #8e98ad; --offline: #b9594f; }
 .card .avatar .dot { --behind: var(--raised); }

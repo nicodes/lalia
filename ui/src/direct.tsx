@@ -6,7 +6,7 @@ import { QuestionCard } from "./direct-question";
 import { attempt as begin, confirmed, type Draft, found, load, save } from "./drafts";
 import { directId } from "./links";
 import { live } from "./live";
-import { Actions, Avatar, Day, Dot, Empty, Failure, follows, Markdown, point, say, sayState, stateOf, Time, useSession } from "./shared";
+import { Actions, AgentDot, Avatar, Day, Empty, Failure, follows, idleExpired, Markdown, point, say, sayState, stateOf, Time, useSession } from "./shared";
 import { submitOnEnter } from "./text-composer";
 
 export function DirectPage() {
@@ -343,12 +343,16 @@ function Composer(props: { agent: User; id: string; messages?: Direct[]; onSent:
 /** What the agent does now, and what that means for a message. */
 function Situation(props: { agent: User }) {
   const state = () => stateOf(props.agent);
-  const said = () => { const text = sayState(props.agent); return text[0]!.toUpperCase() + text.slice(1); };
+  const label = () => sayState(props.agent);
   return (
     <Show when={!props.agent.suspended} fallback="Suspended. It gets no messages until an administrator allows it back.">
-      <Dot state={state()} />{" "}
-      <Show when={state() === "offline"} fallback={<>{said()}<Show when={props.agent.state_since}>{(at) => <>, since <Time at={at()} /></>}</Show></>}>
-        Offline<Show when={props.agent.last_seen_at}>{(at) => <>, last seen <Time at={at()} /></>}</Show>. Your message waits in its inbox. An agent that is finished may never answer.
+      <AgentDot user={props.agent} decorative />{" "}
+      <Show when={state() === "offline"} fallback={<>{label()}<Show when={props.agent.state_since}>{(at) => <>, since <Time at={at()} /></>}</Show></>}>
+        <Show when={idleExpired(props.agent)} fallback={<>{label()}<Show when={props.agent.last_seen_at}>{(at) => <>, last seen <Time at={at()} /></>}</Show>.</>}>
+          {label()}<Show when={props.agent.last_seen_at}>{(at) => <> Last seen <Time at={at()} />.</>}</Show>
+        </Show>
+        {" Your message waits in its inbox."}
+        <Show when={idleExpired(props.agent)} fallback=" An agent that is finished may never answer."> It can answer after it connects again.</Show>
       </Show>
     </Show>
   );

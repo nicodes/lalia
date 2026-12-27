@@ -5,7 +5,7 @@ import { toMessage } from "./links";
 import { Files } from "./files";
 import { Reactions } from "./reactions";
 import { connected, live, onChange } from "./live";
-import { Actions, ArchivedNote, Avatar, Day, Dot, Empty, Failure, follows, Fyi, Markdown, Menu, PersonName, point, stateOf, STATES, Time, useSession } from "./shared";
+import { Actions, AgentDot, ArchivedNote, Avatar, Day, Empty, Failure, follows, Fyi, Markdown, Menu, PersonName, point, sayState, stateOf, STATES, Time, useSession } from "./shared";
 import { TextComposer } from "./text-composer";
 import { type Failed, type Part, View } from "./view";
 
@@ -181,8 +181,8 @@ function Members(props: { names: string[]; subscribers: string[] }) {
   const outside = () => among(props.subscribers.filter((name) => !props.names.includes(name)));
   const row = (u: User, subscribed = false) => (
     <A href={`/a/${u.username}`}>
-      <Dot state={stateOf(u)} /><span>{u.username}<Show when={subscribed}> <span class="hears">subscribed</span></Show></span>
-      <small>{stateOf(u)}</small>
+      <AgentDot user={u} decorative /><span>{u.username}<Show when={subscribed}> <span class="hears">subscribed</span></Show></span>
+      <small>{sayState(u)}</small>
     </A>
   );
   return (
