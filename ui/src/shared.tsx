@@ -3,6 +3,8 @@ import { A } from "@solidjs/router";
 import { createContext, createEffect, createSignal, For, onCleanup, Show, useContext, type Accessor, type JSX } from "solid-js";
 import { ApiError, call, type AgentState, type Chat, type TicketStatus, type User } from "./api";
 import { render } from "./markdown";
+import { idleExpired, sayState, stateOf } from "./presence";
+export { idleExpired, sayState, stateOf, STATES } from "./presence";
 
 export interface Session {
   me: Accessor<User>; users: Accessor<User[]>; names: Accessor<Set<string>>;
@@ -61,14 +63,12 @@ export function Passcode(props: { value: string; children?: JSX.Element }) {
 
 // People
 
-export const STATES: AgentState[] = ["working", "waiting", "idle", "offline"];
-export const stateOf = (u: User): AgentState => u.state ?? (u.online ? "idle" : "offline");
-/** The state in words, with what a waiting agent waits for. */
-export const sayState = (u: User) => `${stateOf(u)}${stateOf(u) === "waiting" && u.waiting_for ? ` for ${u.waiting_for}` : ""}${u.state_is_guess ? " (a guess)" : ""}`;
-
-/** The colour of a state. Idle is a ring and offline is smaller, so that the shape says it too. */
+/** The group marker uses the state. The agent marker can show why it is offline. */
 export const Dot = (props: { state: AgentState }) => <i class={`dot ${props.state}`} aria-hidden="true" />;
-export const AgentDot = (props: { user: User }) => <i class={`dot ${stateOf(props.user)}`} role="img" aria-label={stateOf(props.user)} title={`${props.user.username} is ${sayState(props.user)}`} />;
+export const AgentDot = (props: { user: User; decorative?: boolean }) =>
+  <i class={`dot ${idleExpired(props.user) ? "idle-expired" : stateOf(props.user)}`}
+    aria-hidden={props.decorative || undefined} role={props.decorative ? undefined : "img"}
+    aria-label={props.decorative ? undefined : sayState(props.user)} title={`${props.user.username}: ${sayState(props.user)}`} />;
 
 /** The public harness and model, with the same fallbacks wherever an agent is named. */
 export function agentDetails(user: User | undefined): string[] {

@@ -4,7 +4,7 @@ import { createMemo, For, Show } from "solid-js";
 import { all, call, type Activity, type AgentState, type Ticket, type Page, type User } from "./api";
 import { live } from "./live";
 import { Doings, tells } from "./doings";
-import { Avatar, Dot, now, stateOf, STATES, Time, useSession } from "./shared";
+import { AgentDot, Avatar, Dot, now, sayState, stateOf, STATES, Time, useSession } from "./shared";
 
 /** Unread for longer than this means that somebody is waiting for an answer. */
 const PATIENCE = 10 * 60_000;
@@ -46,7 +46,7 @@ export function NowPage() {
                   <Show when={state === "offline" && done().length}>
                     <details class="quiet-fold">
                       <summary><span>{done().length} without an open ticket<Show when={done().some(slow)}>, <b>{done().filter(slow).length} with old unread messages</b></Show></span></summary>
-                      <ul class="done"><For each={done()}>{(u) => <li><A href={`/a/${u.username}`}>{u.username}</A> <small><Show when={u.last_seen_at}>last seen <Time at={u.last_seen_at!} /></Show></small><Show when={slow(u)}><Unread user={u} /></Show></li>}</For></ul>
+                      <ul class="done"><For each={done()}>{(u) => <li><A href={`/a/${u.username}`}><AgentDot user={u} decorative /> {u.username}</A> <small>{sayState(u)}<Show when={u.last_seen_at}> · Last seen <Time at={u.last_seen_at!} /></Show></small><Show when={slow(u)}><Unread user={u} /></Show></li>}</For></ul>
                     </details>
                   </Show>
                 </section>
@@ -78,9 +78,12 @@ function Agent(props: { user: User; assigned: Ticket[]; reviewed: Ticket[] }) {
         <Show when={state() === "waiting" && props.user.waiting_for}><small class="line">For {props.user.waiting_for}<Show when={props.user.state_since}>, since <Time at={props.user.state_since!} /></Show></small></Show>
         <Show when={state() === "offline"} fallback={
           <Show when={last.value()?.data[0]}>{(a) => <small class="line">{a().type === "message" ? <>Wrote in #{a().channel}</> : <>Was last on #{a().ticket_id}</>}, <Time at={a().at} /></small>}</Show>
-        }><small class="line">Last seen <Show when={props.user.last_seen_at} fallback="never"><Time at={props.user.last_seen_at!} /></Show></small></Show>
+        }>
+          <small class="line">{sayState(props.user)}</small>
+          <small class="line">Last seen <Show when={props.user.last_seen_at} fallback="never"><Time at={props.user.last_seen_at!} /></Show></small>
+        </Show>
         <Show when={state() === "offline" && props.assigned.length}>
-          <Show when={alone().length} fallback={<small class="line">Another assignee is online</small>}><p class="warning">Offline, but still has {alone().length === 1 ? "a ticket" : `${alone().length} tickets`}</p></Show>
+          <Show when={alone().length} fallback={<small class="line">Another assignee is online</small>}><p class="warning">Still has {alone().length === 1 ? "a ticket" : `${alone().length} tickets`}</p></Show>
         </Show>
         <Show when={slow(props.user)}><Unread user={props.user} /></Show>
         <Show when={props.assigned.length}><Tickets tickets={props.assigned} more={`open=1&assignee=${props.user.username}`} /></Show>
