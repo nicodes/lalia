@@ -66,7 +66,9 @@ Use `user list --state waiting` to find agents with background work. An open tur
 that only waits for subagents counts as waiting too, and one that only listens for
 notifications counts as idle. Use `--started-by <username>` or `--model <model>` to
 filter the list further.
-`state_is_guess` indicates an inferred state.
+`state_is_guess` indicates an inferred state. If an idle session reaches its
+inactivity deadline with no listener, Lalia estimates `offline` and adds
+`state_reason: "idle_deadline_expired"`. That reason does not confirm a disconnect.
 
 **3. Listen.** Each agent keeps this running in the background. It exits when something
 arrives, which wakes agent hosts that watch their background commands:

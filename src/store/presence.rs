@@ -36,6 +36,7 @@ pub(super) struct Reading {
     pub since: DateTime<Utc>,
     pub waiting_for: Option<String>,
     pub is_guess: bool,
+    pub idle_deadline_expired: bool,
 }
 
 pub(crate) struct Observation {
@@ -52,7 +53,7 @@ pub(crate) struct Observation {
 impl Observation {
     pub fn new(state: State, at: DateTime<Utc>) -> Self {
         Self {
-            reading: Reading { state, since: at, waiting_for: None, is_guess: false },
+            reading: Reading { state, since: at, waiting_for: None, is_guess: false, idle_deadline_expired: false },
             while_listening: None,
             listener_after: None,
             inactive_after: None,
@@ -172,7 +173,9 @@ impl Observation {
             return reading;
         }
         if listening_since.is_none() && let Some(deadline) = self.inactive_after && now >= deadline {
-            return Self::new(State::Offline, deadline).guess().reading;
+            let mut reading = Self::new(State::Offline, deadline).guess().reading;
+            reading.idle_deadline_expired = self.reading.state == State::Idle;
+            return reading;
         }
         self.reading.clone()
     }
@@ -265,25 +268,64 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn open_code_idle_does_not_expire_while_the_agent_listens() {
+    fn only_the_idle_deadline_transition_sets_the_reason() {
+        let at = Utc::now();
+        let deadline = at + TimeDelta::minutes(30);
+        let mut idle = Observation::new(State::Idle, at);
+        idle.inactive_after = Some(deadline);
+        let before = idle.resolve(deadline - TimeDelta::milliseconds(1), None);
+        assert_eq!((before.state, before.idle_deadline_expired), (State::Idle, false));
+        let expired = idle.resolve(deadline, None);
+        assert_eq!((expired.state, expired.is_guess, expired.idle_deadline_expired), (State::Offline, true, true));
+        assert_eq!(expired.since, deadline);
+
+        let mut working = Observation::new(State::Working, at);
+        working.inactive_after = Some(deadline);
+        let expired = working.resolve(deadline, None);
+        assert_eq!((expired.state, expired.is_guess, expired.idle_deadline_expired), (State::Offline, true, false));
+    }
+
+    #[test]
+    fn idle_deadline_reason_tracks_the_current_public_reading() {
         let dir = std::env::temp_dir().join(format!("lalia-presence-{}", crate::store::secret()));
         fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("lalia.db")).unwrap();
         let agent = store.register("atlas", false).unwrap();
+        let observer = store.register("observer", false).unwrap();
         let actor = store.authenticate(Some(&agent.token)).unwrap();
         let now = Utc::now();
         let mut idle = Observation::new(State::Idle, now - TimeDelta::minutes(31));
         idle.inactive_after = Some(now - TimeDelta::minutes(1));
         store.observe_programs(HashMap::from([(actor.id, idle)]));
+        let view = || store.call("user.view", Some(&observer.token), json!({ "username": actor.name })).unwrap();
         let offline = store.reading(actor.id).unwrap();
         assert_eq!(offline.state, State::Offline);
         assert!(offline.is_guess);
+        assert_eq!(view()["state_reason"], "idle_deadline_expired");
         store.connect(&actor, false);
         let idle = store.reading(actor.id).unwrap();
         assert_eq!(idle.state, State::Idle);
         assert!(!idle.is_guess);
+        assert!(view().get("state_reason").is_none());
         store.disconnect(&actor, false);
-        assert_eq!(store.reading(actor.id).unwrap().state, State::Offline);
+        assert_eq!(view()["state_reason"], "idle_deadline_expired");
+
+        store.observe_programs(HashMap::new());
+        let missing = view();
+        assert_eq!(missing["state_is_guess"], true);
+        assert!(missing.get("state_reason").is_none());
+
+        for (observation, state, is_guess) in [
+            (Observation::new(State::Offline, now), "offline", false),
+            (Observation::new(State::Offline, now).guess(), "offline", true),
+            (Observation::new(State::Working, now), "working", false),
+        ] {
+            store.observe_programs(HashMap::from([(actor.id, observation)]));
+            let user = view();
+            assert_eq!(user["state"], state);
+            assert_eq!(user["state_is_guess"], is_guess);
+            assert!(user.get("state_reason").is_none());
+        }
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
